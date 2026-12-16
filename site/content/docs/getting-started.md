@@ -8,7 +8,7 @@ aliases = ["/docs/reliability/"]
 
 ```toml
 [dependencies]
-asx = "0.21"
+asx = "0.22"
 ```
 
 The package is `asx`; the library is `asx`. Features are additive and none

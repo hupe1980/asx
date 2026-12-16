@@ -91,7 +91,7 @@ type Pool = hyper_util::client::legacy::Client<
     http_body_util::Full<bytes::Bytes>,
 >;
 
-/// The built-in client (D92): two pooled hyper clients over the crate's
+/// The built-in client: two pooled hyper clients over the crate's
 /// connector — one for messages (HTTPS only, the client identity, the
 /// profile's TLS policy, under BDEW the server-chain revocation check) and
 /// one for revocation fetches (HTTP or HTTPS, no identity, platform roots).

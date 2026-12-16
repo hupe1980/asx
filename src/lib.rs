@@ -131,7 +131,9 @@ pub(crate) mod revocation;
 #[cfg(any(feature = "as2", feature = "as4"))]
 mod verified;
 
-pub use audit::{AuditDurability, AuditOutcome, AuditRecord, AuditSink};
+pub use audit::{
+    AuditDurability, AuditOutcome, AuditRecord, AuditSink, Direction, Protocol, SignedReference,
+};
 #[cfg(any(feature = "as2", feature = "as4"))]
 pub use builder::Builder;
 #[doc(hidden)]

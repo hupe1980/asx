@@ -1,4 +1,4 @@
-//! The built-in client's TLS (D92): OpenSSL, because BDEW's transport is
+//! The built-in client's TLS: OpenSSL, because BDEW's transport is
 //! BrainpoolP256r1 end to end and no other stack in reach speaks it.
 //!
 //! - **BDEW** (BDEW AS4-Profil 1.2 Kap. 2.2.6.1, 2.3.4.4; BSI TR-03116-3 §4):

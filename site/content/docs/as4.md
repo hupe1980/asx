@@ -1,6 +1,6 @@
 +++
 title = "AS4"
-description = "Send and receive AS4 messages, verify receipts, the BDEW path switch and Peppol SMP lookup."
+description = "Send and receive AS4 (ebMS3) messages in Rust: verified receipts, ping and the 4ÜNB Fahrplan test, the BDEW path switch and Peppol SMP lookup."
 aliases = ["/docs/transport/"]
 +++
 
@@ -73,16 +73,23 @@ async fn send_utilmd(as4: &As4, partner: &Partner, interchange: Vec<u8>) -> asx:
   `http://docs.oasis-open.org/ebxml-msg/as4/200902/action`.
 - **Message id and timestamp.** Fresh by default; set both from your outbox
   for [retries](@/docs/getting-started.md#retrying).
-- **Ping.** `Message::ping(&partner)` sends a test-service message
-  (eDelivery 1.15 §3.2.4, BDEW Kap. 2.3.6): receipted, never delivered. It still
-  needs a payload.
+- **Ping.** `Message::ping(&partner)` sends a test message: receipted, never
+  delivered, recorded with `is_test()`. By default the ebMS3 test service
+  (ebMS3 §5.2.2.9, BDEW Kap. 2.3.6), with or without a payload. Under
+  `Profile::bdew()`, `.service(FP)` sends the **4ÜNB Fahrplan connectivity
+  test** (Regelungen Fahrplanprozess 2.3 §4.3.1, §5.3): no payload. A
+  payload-less ping is signed only and needs no encryption certificate.
 
 ```rust
-use asx::{as4::{As4, Message}, Partner, Payload};
+use asx::{as4::{As4, Message}, Partner};
 
-async fn ping(as4: &As4, partner: &Partner) -> asx::Result<()> {
-    as4.send(Message::ping(partner).payload(Payload::new(b"ping".to_vec(), "text/plain"))).await?;
-    Ok(())
+const FP: &str = "https://www.bdew.de/as4/communication/services/FP";
+
+/// Test the connection to a TSO: Ok means its gateway answered with a
+/// signed, non-repudiable receipt.
+async fn fahrplan_test(as4: &As4, tso: &Partner) -> asx::Result<bool> {
+    let receipt = as4.send(Message::ping(tso).service(FP)).await?;
+    Ok(receipt.is_nrr())
 }
 ```
 
@@ -210,7 +217,7 @@ fn endpoint(as4: &As4, store: impl DedupStore) -> Inbound {
 | Decryption failed (any cause, one indistinguishable answer) | HTTP 400 + `EBMS:0102` | no | — |
 | Attachment digest mismatch | HTTP 400 + `EBMS:0101` | no | — |
 | Decompression failed, or output above `max_message_bytes` | HTTP 400 + `EBMS:0303` | no | — |
-| Test-service message | HTTP 200 + signed receipt (recorded, `accepted`) | no | — |
+| Test message (ebMS3 test service, or the Fahrplan service, with the ebMS3 test action; with or without a payload, which is never opened) | HTTP 200 + signed receipt (recorded, `accepted`, `is_test()`) | no | — |
 | Duplicate (`Claim::Duplicate`) | HTTP 200 + a fresh signed receipt (recorded, `duplicate`) | no | unchanged |
 | In flight (`Claim::InFlight`) | HTTP 503 | no | unchanged |
 | `claim` failed | HTTP 500 + `EBMS:0004` | no | — |

@@ -17,6 +17,44 @@ Versioning follows the [SemVer policy](#semver-policy) below.
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-12-16
+
+Stored records read as typed evidence, and the 4ÜNB Fahrplan connectivity
+test is sent and received. A hard cut; see the
+[migration page](https://hupe1980.github.io/asx/docs/migration/).
+
+### Wire / crypto
+
+- **Payload-less ping.** `Message::ping` without a payload is one signed
+  `application/soap+xml` envelope, neither encrypted nor compressed (AS4
+  Profile 1.0 §5.1.6: nothing to encrypt), so it needs no encryption
+  certificate.
+- **Fahrplan connectivity test** (4ÜNB Regelungen zum sicheren Austausch im
+  Fahrplanprozess 2.3 §4.3.1, §5.3). `Message::ping(..).service(FP)` under
+  `Profile::bdew()` sends Service `https://www.bdew.de/as4/communication/services/FP`
+  with the ebMS3 test action and no payload. A received test, ebMS3 or FP, is
+  receipted and recorded as a test and never delivered, under every profile.
+- **Payload-less test with encryption refused.** A test without payload parts
+  that carries `xenc:*` is refused: it has nothing to encrypt.
+- **Ping refusals.** An action, a service other than the ebMS3 test service
+  (or FP under `bdew()`), and a payload on the FP test are refused before
+  anything is sent; 0.21 ignored them silently.
+- Witnessed against phase4 4.8.1 in both directions
+  (`interop_phase4_connectivity`).
+
+### API
+
+- **`AuditRecord`**: `local_party()`, `protocol()`, `direction()`,
+  `is_test()`, `signer()` (the stored certificate) and `references()` (the
+  signed receipt's `ds:Reference`s).
+- **`Receipt::is_nrr()`**: a signed receipt with non-repudiation (AS4 NRR
+  references, AS2 MIC).
+- **`Protocol`, `Direction`, `SignedReference`** are public.
+- **Issued AS4 receipt records carry their NRR references** (0.21 stored
+  none).
+- **Outbound `local_party`** is always the configured local party id, never
+  the session id.
+
 ## [0.21.0] — 2026-11-27
 
 Every positive receipt identified, timed and recorded: the receipt's own id
@@ -1758,7 +1796,7 @@ rather than exhaustive lists. `0.11.0` onward are written at release time.
 
 ## SemVer policy
 
-`asx-rs` is pre-`1.0`, so under Cargo's rules a **minor** bump (`0.x` → `0.x+1`)
+`asx` is pre-`1.0`, so under Cargo's rules a **minor** bump (`0.x` → `0.x+1`)
 is the compatibility-breaking one. This project uses that slot deliberately:
 
 | Change | Version bump |
@@ -1777,11 +1815,11 @@ Two consequences worth stating explicitly:
    "Wire / crypto behaviour" entry above.
 2. **Security defaults tighten in minor releases, not patches.** If a release
    starts rejecting something it previously accepted, it is a minor bump and the
-   entry says so — pin exactly (`asx-rs = "=0.11.0"`) if you need to schedule
+   entry says so — pin exactly (`asx = "=0.22.0"`) if you need to schedule
    that.
 
-Pinning guidance: `asx-rs = "0.11"` tracks patches only. Read the wire/crypto
+Pinning guidance: `asx = "0.22"` tracks patches only. Read the wire/crypto
 entries before moving between minor versions.
 
-The `testing` feature is exempt from all of the above — it is never for
+The `test-util` feature (`asx::testkit`) is exempt from all of the above — it is never for
 production builds and its API may change in any release.

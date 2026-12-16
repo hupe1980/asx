@@ -28,6 +28,7 @@ pub(crate) mod views {
             service_type: "example".into(),
             action: "urn:example:action".into(),
             conversation_id: None,
+            payload_less: false,
         })
     }
 

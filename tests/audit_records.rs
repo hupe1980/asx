@@ -892,3 +892,169 @@ async fn record_ids_are_unique_across_clients() {
     assert_eq!(ids.len(), 2 * PER_CLIENT);
     assert!(ids.iter().all(|id| &id[14..15] == "7"));
 }
+
+// ── Typed evidence (spec 050) ───────────────────────────────────────────────
+
+const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+
+/// The SOAP envelope of an AS4 message or signal (plain or the root part of a
+/// multipart), cut out of the bytes without the library.
+fn soap_envelope(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let open = text.find(":Envelope").expect("an envelope");
+    let start = text[..open].rfind('<').expect("its start tag");
+    let end = start + text[start..].find(":Envelope>").expect("its end tag") + ":Envelope>".len();
+    text[start..end].to_string()
+}
+
+/// `(URI, digest algorithm, digest)` of every `ds:Reference` under an element
+/// named `parent` (`SignedInfo`, `MessagePartNRInformation`), in document
+/// order, by an independent parse.
+fn ds_references(soap: &str, parent: &str) -> Vec<(String, String, Vec<u8>)> {
+    let doc = roxmltree::Document::parse(soap).expect("the envelope parses");
+    doc.descendants()
+        .filter(|n| n.has_tag_name((DS, "Reference")))
+        .filter(|n| n.parent().is_some_and(|p| p.tag_name().name() == parent))
+        .map(|r| {
+            let child = |name: &str| {
+                r.children()
+                    .find(|c| c.has_tag_name((DS, name)))
+                    .unwrap_or_else(|| panic!("ds:{name}"))
+            };
+            (
+                r.attribute("URI").expect("URI").to_owned(),
+                child("DigestMethod")
+                    .attribute("Algorithm")
+                    .unwrap()
+                    .to_owned(),
+                base64::engine::general_purpose::STANDARD
+                    .decode(child("DigestValue").text().unwrap().trim())
+                    .unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn typed_references(record: &AuditRecord) -> Vec<(String, String, Vec<u8>)> {
+    record
+        .references()
+        .iter()
+        .map(|r| {
+            (
+                r.uri().to_owned(),
+                r.digest_algorithm().to_owned(),
+                r.digest().to_vec(),
+            )
+        })
+        .collect()
+}
+
+/// A store proves delivery from typed calls only, and every value equals what
+/// an independent parse reads from the wire; a serde round trip answers the
+/// same (SR-005, US1).
+#[tokio::test]
+async fn typed_evidence_of_a_delivered_send() {
+    let p = pair(Preset::Bdew);
+    let receipt = p
+        .sender
+        .send(
+            Preset::Bdew
+                .message(&p.to_b, b"typed")
+                .message_id("typed@asx.test"),
+        )
+        .await
+        .expect("delivered");
+    let sent = soap_envelope(p.loopback.last_request().unwrap().body());
+    let doc = roxmltree::Document::parse(&sent).unwrap();
+    let from = doc
+        .descendants()
+        .find(|n| n.has_tag_name((EB, "From")))
+        .and_then(|f| f.children().find(|c| c.has_tag_name((EB, "PartyId"))))
+        .and_then(|n| n.text())
+        .expect("eb:From/eb:PartyId");
+
+    let stored: AuditRecord =
+        serde_json::from_value(serde_json::to_value(receipt.evidence()).unwrap()).unwrap();
+    for record in [receipt.evidence(), &stored] {
+        assert_eq!(record.protocol(), asx::Protocol::As4);
+        assert_eq!(record.direction(), asx::Direction::Outbound);
+        assert_eq!(record.local_party(), p.a.id.as_str());
+        assert_eq!(record.local_party(), from);
+        assert_eq!(record.partner(), p.b.id.as_str());
+        assert!(!record.is_test());
+        assert_eq!(record.signer(), Some(p.b.signing.certificate()));
+        let signed = ds_references(&sent, "SignedInfo");
+        assert!(signed.len() >= 3, "messaging, body, attachment: {signed:?}");
+        assert_eq!(typed_references(record), signed);
+        let typed = record.receipt().expect("a positive receipt");
+        assert!(typed.is_nrr());
+        assert_eq!(typed, *receipt);
+    }
+    assert!(receipt.is_nrr());
+}
+
+/// The receipts the library issues record the digests they echo and read as
+/// NRR: accepted, duplicate and test legs (SR-002, US2).
+#[tokio::test]
+async fn an_issued_receipt_records_its_nrr() {
+    let p = pair(Preset::Bdew);
+    p.sender
+        .send(Preset::Bdew.message(&p.to_b, b"x"))
+        .await
+        .expect("delivered");
+    let request = p.loopback.last_request().unwrap();
+    let inbound = ported::accepting_inbound(&p.receiver, peers::SharedDedup(p.dedup.clone()));
+    let (status, _) = ported::post(&inbound, request).await;
+    assert_eq!(status, http::StatusCode::OK);
+    p.sender
+        .send(asx::as4::Message::ping(&p.to_b))
+        .await
+        .expect("a payload-less ping is receipted");
+
+    let records = p.receiver_audit.records();
+    let outcomes: Vec<_> = records.iter().map(|r| r.outcome()).collect();
+    use asx::AuditOutcome::{Accepted, Duplicate};
+    assert_eq!(outcomes, [Accepted, Duplicate, Accepted]);
+    assert_eq!(
+        records.iter().map(AuditRecord::is_test).collect::<Vec<_>>(),
+        [false, false, true]
+    );
+    for record in &records {
+        assert_eq!(record.direction(), asx::Direction::Inbound);
+        assert_eq!(record.local_party(), p.b.id.as_str());
+        let receipt_soap = soap_envelope(record.signal().expect("the issued receipt"));
+        let echoed = ds_references(&receipt_soap, "MessagePartNRInformation");
+        assert!(!echoed.is_empty(), "the receipt echoes the digests");
+        assert_eq!(typed_references(record), echoed, "{:?}", record.outcome());
+        let json = serde_json::to_value(record).unwrap();
+        let stored: Vec<(String, String, Vec<u8>)> = triples(&json["signal"]["nrr"])
+            .into_iter()
+            .map(|(u, a, d)| {
+                (
+                    u,
+                    a,
+                    base64::engine::general_purpose::STANDARD.decode(d).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(stored, echoed, "the stored NRR is the echoed list");
+        assert!(record.receipt().unwrap().is_nrr());
+    }
+}
+
+/// `signer()` is the stored certificate; a store that corrupted it gets `None`,
+/// never an error or a certificate the library did not verify (SR-009).
+#[tokio::test]
+async fn signer_reads_the_stored_certificate_and_none_when_corrupt() {
+    let p = pair(Preset::Bdew);
+    let receipt = p
+        .sender
+        .send(Preset::Bdew.message(&p.to_b, b"x"))
+        .await
+        .expect("delivered");
+    let mut json = serde_json::to_value(receipt.evidence()).unwrap();
+    json["signer"]["certificate_der"] = Value::String(b64(b"not a certificate"));
+    let corrupt: AuditRecord = serde_json::from_value(json).unwrap();
+    assert_eq!(corrupt.signer(), None);
+    assert_eq!(receipt.evidence().signer(), Some(p.b.signing.certificate()));
+}

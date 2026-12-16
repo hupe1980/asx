@@ -51,8 +51,12 @@ Inbound AS4, in order; a failing step stops the pipeline:
 4. `eb:To` is the local party (`message_for_another_party_is_refused`);
 5. revocation (below);
 6. `eb:Timestamp`: at most 300 s in the future, at most 7 days in the past;
-7. the ebMS3 test service is receipted here and never delivered
-   (`ping_is_receipted_without_a_claim`);
+7. a test message — the ebMS3 test service or the Fahrplan service with the
+   ebMS3 test action — is receipted here and never claimed, decrypted or
+   delivered; a payload-less one may carry no `xenc:` element
+   (`ping_is_receipted_without_a_claim`,
+   `tests/as4_path_switch.rs::{a_fahrplan_test_with_a_payload_is_not_opened,
+   a_payload_less_test_with_xenc_is_refused}`);
 8. the payload set equals the signed `eb:PartInfo` set (a part property
    repeated in one `eb:PartInfo` is refused; each payload carries its
    `MimeType`), the encryption envelope is well-formed and uses the profile's

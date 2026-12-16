@@ -88,6 +88,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Verified<T> {
 pub struct Receipt {
     message_id: Option<String>,
     timestamp: Option<std::time::SystemTime>,
+    nrr: bool,
 }
 
 impl Receipt {
@@ -107,6 +108,23 @@ impl Receipt {
         self.timestamp
     }
 
+    /// Whether the receipt is Non-Repudiation of Receipt: the signer cannot
+    /// deny having received exactly the message it acknowledges. AS4: the
+    /// receipt is signed and its `ebbpsig:NonRepudiationInformation` echoed
+    /// every `ds:Reference` of the message with a matching digest
+    /// ([`AuditRecord::references`]). AS2: the MDN is signed and its MIC
+    /// matched (RFC 4130 §7.3).
+    ///
+    /// Every receipt the library issues is NRR. A partner's receipt is NRR
+    /// unless the partner was configured with
+    /// [`Quirk::ReceiptWithoutNonRepudiation`](crate::Quirk::ReceiptWithoutNonRepudiation)
+    /// or [`Quirk::UnsignedMdn`](crate::Quirk::UnsignedMdn) and used it:
+    /// then the message was acknowledged, but the receipt is not evidence a
+    /// third party can check.
+    pub fn is_nrr(&self) -> bool {
+        self.nrr
+    }
+
     /// The positive receipt a record carries: outcome delivered, accepted or
     /// duplicate with a signal; `None` otherwise.
     pub(crate) fn from_record(record: &AuditRecord) -> Option<Self> {
@@ -118,6 +136,7 @@ impl Receipt {
         Some(Self {
             message_id: message_id.map(str::to_owned),
             timestamp: timestamp.and_then(crate::time_utils::parse_xsd_datetime),
+            nrr: record.signal_is_nrr(),
         })
     }
 
@@ -128,6 +147,7 @@ impl Receipt {
         Self::from_record(record).unwrap_or(Self {
             message_id: None,
             timestamp: None,
+            nrr: false,
         })
     }
 }

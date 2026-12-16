@@ -59,13 +59,13 @@ interop:
     set -euo pipefail
     export ASX_PHASE4_IMAGE="${ASX_PHASE4_IMAGE:-$(docker build -q --provenance=false tests/fixtures/phase4)}"
     for t in interop_openssl_smime_oracle interop_openssl_tls_oracle interop_xmlsec_oracle interop_redis_storage_conformance \
-             interop_phase4_counterparty interop_phase4_encryption interop_phase4_path_switch; do
+             interop_phase4_counterparty interop_phase4_encryption interop_phase4_path_switch interop_phase4_connectivity; do
         echo "── $t"
         cargo test --locked --all-features --test "$t" -- --ignored --test-threads=1
     done
 
 # `bash scripts/public-api-check.sh --update` rewrites tests/public-api.txt.
-[doc('Public-API gate: snapshot, at most 172 items, no deleted name (nightly + cargo-public-api)')]
+[doc('Public-API gate: snapshot, at most 189 items, no deleted name (nightly + cargo-public-api)')]
 public-api:
     bash scripts/public-api-check.sh
 

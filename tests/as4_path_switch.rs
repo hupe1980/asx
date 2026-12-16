@@ -1,6 +1,8 @@
 #![cfg(feature = "as4")]
-//! The BDEW transmission-path-switch service (BDEW AS4-Profil 1.2 Kap. 2.2.8,
-//! §2.3.7): receive and send.
+//! Payload-less AS4 messages: the BDEW transmission-path-switch service (BDEW
+//! AS4-Profil 1.2 Kap. 2.2.8, §2.3.7) and the test messages — the ebMS3 ping
+//! and the 4ÜNB Fahrplan connectivity test („Regelungen zum sicheren
+//! Austausch im Fahrplanprozess" 2.3 §4.3.1, §5.3): receive and send.
 //!
 //! `a` sends through the testkit `Loopback` to an `Inbound` of `b` whose
 //! handler records `UserMessage::path_switch()` and whose decrypter counts
@@ -13,10 +15,11 @@ mod inbound_harness;
 mod peers;
 
 use asx::as4::{As4, Message, PathSwitch, UserMessage};
+use asx::testkit::audit::MemoryAuditSink;
 use asx::testkit::keys::CountingKeys;
 use asx::{ErrorKind, LocalParty, MemoryDedup, Partner, Payload, Reject, Verified};
 use bytes::Bytes;
-use inbound_harness::{Answer, genuine_with, post, request, resign};
+use inbound_harness::{Answer, genuine, genuine_with, post, request, resign};
 use peers::{A_URL, B_URL, Pair, Preset, pair, pair_with};
 use std::sync::{Arc, Mutex};
 
@@ -60,6 +63,7 @@ struct Switchboard {
     keys: CountingKeys,
     seen: Arc<Mutex<Vec<Seen>>>,
     inbound: asx::Inbound,
+    audit: MemoryAuditSink,
 }
 
 impl Switchboard {
@@ -77,11 +81,13 @@ impl Switchboard {
         if let Some(t) = &b.party_type {
             local = local.party_type(t);
         }
+        let audit = MemoryAuditSink::new();
         let client = As4::builder(pair.preset.profile())
             .local(local)
             .trust_anchor(pair.ca.anchor())
             .partner(pair.a.partner(A_URL))
             .http_client(pair.loopback.clone())
+            .audit(audit.clone())
             .build()
             .expect("b builds");
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -101,6 +107,7 @@ impl Switchboard {
             keys,
             seen,
             inbound,
+            audit,
         }
     }
 
@@ -682,4 +689,227 @@ async fn other_profiles_never_classify_a_switch() {
         assert_eq!(seen[0].service, SERVICE);
         assert_eq!(seen[0].path_switch, None, "{preset:?}");
     }
+}
+
+// ── Test messages (spec 050) ────────────────────────────────────────────────
+
+const FP: &str = "https://www.bdew.de/as4/communication/services/FP";
+const TEST_SERVICE: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service";
+const TEST_ACTION: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test";
+
+/// The URIs of the `ds:Reference`s in `soap`, in order.
+fn reference_uris(soap: &str) -> Vec<String> {
+    soap.match_indices("<ds:Reference URI=\"")
+        .map(|(i, m)| {
+            let rest = &soap[i + m.len()..];
+            rest[..rest.find('"').expect("URI end")].to_string()
+        })
+        .collect()
+}
+
+/// The Fahrplan connectivity test, both ways in-process: payload-less,
+/// signed only, FP + the ebMS3 test action on the wire; receipted with NRR;
+/// recorded as a test on both sides; never delivered, never claimed, no key
+/// used (US3, US4; SR-001, SR-004).
+#[tokio::test]
+async fn the_fahrplan_test_is_payload_less_receipted_and_never_delivered() {
+    let board = Switchboard::new(Preset::Bdew);
+    let ping = || {
+        Message::ping(&board.pair.to_b)
+            .service(FP)
+            .message_id("fp-test@asx.test")
+    };
+    let receipt = board.pair.sender.send(ping()).await.expect("receipted");
+    let request = board.pair.loopback.last_request().expect("captured");
+    assert_eq!(
+        content_type(&request),
+        "application/soap+xml; charset=UTF-8"
+    );
+    let soap = soap_of(&request);
+    for literal in [
+        format!("<ebms:Service>{FP}</ebms:Service>"),
+        format!("<ebms:Action>{TEST_ACTION}</ebms:Action>"),
+    ] {
+        assert!(soap.contains(&literal), "{literal} in {soap}");
+    }
+    for absent in ["PayloadInfo", "PartInfo", "PartProperties", "xenc:", "cid:"] {
+        assert!(!soap.contains(absent), "no {absent}: {soap}");
+    }
+    assert_eq!(reference_uris(&soap), ["#as4-messaging", "#as4-body"]);
+    assert!(
+        receipt.is_nrr(),
+        "the receiver answers with NRR (4ÜNB §4.3.1)"
+    );
+    assert!(receipt.evidence().is_test());
+    assert_eq!(receipt.evidence().outcome(), asx::AuditOutcome::Delivered);
+
+    // Again, same id: a claimed message would now be a duplicate.
+    board
+        .pair
+        .sender
+        .send(ping())
+        .await
+        .expect("receipted again");
+    assert!(board.seen().is_empty(), "never delivered");
+    assert_eq!(board.keys.decrypts(), 0);
+    let records = board.audit.records();
+    assert_eq!(records.len(), 2);
+    for record in &records {
+        assert_eq!(
+            record.outcome(),
+            asx::AuditOutcome::Accepted,
+            "never claimed"
+        );
+        assert!(record.is_test());
+        assert_eq!(record.handed_off_at(), None);
+        assert!(record.receipt().unwrap().is_nrr());
+        // Classified from the stored fields: a record read back from storage agrees.
+        let stored: asx::AuditRecord =
+            serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+        assert!(stored.is_test());
+    }
+    let sent: asx::AuditRecord =
+        serde_json::from_value(serde_json::to_value(receipt.evidence()).unwrap()).unwrap();
+    assert!(sent.is_test() && sent.receipt().unwrap().is_nrr());
+}
+
+/// The ebMS3 ping may go without a payload under every profile; it is then
+/// signed only, like the Fahrplan test (US3 scenario 4).
+#[tokio::test]
+async fn a_payload_less_ebms3_ping_is_receipted_under_every_profile() {
+    for preset in [
+        Preset::Bdew,
+        Preset::Edelivery,
+        Preset::Peppol,
+        Preset::Entsog,
+    ] {
+        let board = Switchboard::new(preset);
+        let receipt = board
+            .pair
+            .sender
+            .send(Message::ping(&board.pair.to_b))
+            .await
+            .unwrap_or_else(|e| panic!("{preset:?}: {e}"));
+        let soap = soap_of(&board.pair.loopback.last_request().unwrap());
+        assert!(soap.contains(TEST_SERVICE), "{preset:?}");
+        assert!(
+            !soap.contains("xenc:") && !soap.contains("PayloadInfo"),
+            "{preset:?}"
+        );
+        assert!(receipt.evidence().is_test(), "{preset:?}");
+        let stored: asx::AuditRecord =
+            serde_json::from_value(serde_json::to_value(receipt.evidence()).unwrap()).unwrap();
+        assert!(stored.is_test(), "read back from storage: {preset:?}");
+        assert!(board.seen().is_empty(), "{preset:?}");
+        assert_eq!(board.audit.records().len(), 1, "{preset:?}");
+    }
+}
+
+/// A partner's Fahrplan test that carries an encrypted payload (4ÜNB §4.3.1:
+/// „wird dieser nicht weiterverarbeitet") is receipted and recorded as a
+/// test; the payload is never decrypted and never delivered (SR-001).
+#[tokio::test]
+async fn a_fahrplan_test_with_a_payload_is_not_opened() {
+    let g = genuine(Preset::Bdew).await;
+    let request = g.resigned(|soap| {
+        set_text(
+            &set_text(&soap, "ebms:Service", FP),
+            "ebms:Action",
+            TEST_ACTION,
+        )
+    });
+    let board = Switchboard::over(g.pair);
+    let answer = board.post(request).await;
+    assert!(answer.is_receipt(), "{answer:?}");
+    assert!(board.seen().is_empty(), "never delivered");
+    assert_eq!(board.keys.decrypts(), 0, "the payload is never decrypted");
+    let records = board.audit.records();
+    assert_eq!(records.len(), 1);
+    assert!(records[0].is_test());
+    assert_eq!(records[0].outcome(), asx::AuditOutcome::Accepted);
+}
+
+/// A Fahrplan test is answered only after authentication: unsigned, it is
+/// refused and leaves no record (SR-006).
+#[tokio::test]
+async fn an_unsigned_fahrplan_test_is_refused_unrecorded() {
+    let board = Switchboard::new(Preset::Bdew);
+    let captured = soap_of(&board.send(PathSwitch::Request).await);
+    board.seen.lock().unwrap().clear();
+    let before = board.audit.records().len();
+    let soap = set_text(
+        &set_text(&captured, "ebms:Service", FP),
+        "ebms:Action",
+        TEST_ACTION,
+    );
+    let unsigned = strip(
+        &set_text(&soap, "ebms:MessageId", "unsigned-fp@asx"),
+        "ds:Signature",
+        |_| true,
+    );
+    let answer = board.post(plain(&unsigned)).await;
+    board.assert_refused(
+        &answer,
+        "EBMS:0103",
+        "signature is required but not present",
+    );
+    assert_eq!(board.audit.records().len(), before, "nothing recorded");
+}
+
+/// A payload-less test with an encryption structure is refused like a
+/// payload-less path switch (D85): nothing to encrypt (SR-007).
+#[tokio::test]
+async fn a_payload_less_test_with_xenc_is_refused() {
+    let board = Switchboard::new(Preset::Bdew);
+    let captured = soap_of(&board.send(PathSwitch::Request).await);
+    board.seen.lock().unwrap().clear();
+    let before = board.audit.records().len();
+    let key = "<xenc:EncryptedKey xmlns:xenc=\"http://www.w3.org/2001/04/xmlenc#\" Id=\"EK-1\">\
+               <xenc:EncryptionMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#kw-aes128\"/>\
+               <xenc:CipherData><xenc:CipherValue>AAAA</xenc:CipherValue></xenc:CipherData>\
+               </xenc:EncryptedKey>";
+    for (service, n) in [(FP, 1), (TEST_SERVICE, 2)] {
+        let soap = set_text(&captured, "ebms:MessageId", &format!("xenc-test-{n}@asx"));
+        let soap = resigned_with(&board.pair, &soap, service, TEST_ACTION);
+        let at = soap.find("<wsse:Security").expect("Security");
+        let at = at + soap[at..].find('>').expect(">") + 1;
+        let soap = format!("{}{key}{}", &soap[..at], &soap[at..]);
+        let answer = board.post(plain(&soap)).await;
+        board.assert_refused(&answer, "EBMS:0103", "xenc:EncryptedKey");
+    }
+    assert_eq!(board.audit.records().len(), before, "nothing recorded");
+}
+
+/// `send` refuses before any I/O what it would otherwise ignore or what the
+/// source forbids (SR-008).
+#[tokio::test]
+async fn refused_ping_shapes_never_reach_the_wire() {
+    let board = Switchboard::new(Preset::Bdew);
+    let to_b = &board.pair.to_b;
+    let payload = || Payload::new(b"x".to_vec(), "application/octet-stream");
+    for (message, needle) in [
+        (Message::ping(to_b).service(FP).payload(payload()), "§4.3.1"),
+        (
+            Message::ping(to_b).service("https://www.bdew.de/as4/communication/services/MP"),
+            "has no test",
+        ),
+        (Message::ping(to_b).action(TEST_ACTION), "Message::action"),
+    ] {
+        let err = board.pair.sender.send(message).await.expect_err(needle);
+        assert_eq!(err.kind(), ErrorKind::Config, "{needle}: {err}");
+        assert!(err.to_string().contains(needle), "{needle}: {err}");
+    }
+    assert_eq!(board.pair.loopback.requests(), 0, "nothing sent");
+
+    // The Fahrplan test exists only under BDEW.
+    let board = Switchboard::new(Preset::Edelivery);
+    let err = board
+        .pair
+        .sender
+        .send(Message::ping(&board.pair.to_b).service(FP))
+        .await
+        .expect_err("not under eDelivery");
+    assert_eq!(err.kind(), ErrorKind::Config);
+    assert!(err.to_string().contains("has no test"), "{err}");
+    assert_eq!(board.pair.loopback.requests(), 0, "nothing sent");
 }

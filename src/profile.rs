@@ -20,7 +20,7 @@ pub(crate) const BDEW_PARTY_TYPES: &[&str] = &[
 
 pub(crate) const BDEW_SERVICES: &[&str] = &[
     "https://www.bdew.de/as4/communication/services/MP",
-    "https://www.bdew.de/as4/communication/services/FP",
+    FP_SERVICE,
     "https://www.bdew.de/as4/communication/services/RD",
     "https://www.bdew.de/as4/communication/services/KW",
     "https://www.bdew.de/as4/communication/services/SO",
@@ -45,11 +45,9 @@ pub(crate) const INITIATOR_ROLE: &str =
     "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/initiator";
 pub(crate) const RESPONDER_ROLE: &str =
     "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/responder";
-/// ebMS3 Core §5.2.2.9 test service and action.
-pub(crate) const TEST_SERVICE: &str =
-    "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service";
-pub(crate) const TEST_ACTION: &str =
-    "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test";
+/// The ebMS3 test service and action, and the Fahrplan service whose test
+/// the 4ÜNB rules define (one rule: `audit::is_test_message`).
+pub(crate) use crate::audit::{FP_SERVICE, TEST_ACTION, TEST_SERVICE};
 
 /// A network profile: every security and wire setting, cited. Opaque;
 /// obtained only from a preset. There is no `Default` and no method that
@@ -176,7 +174,7 @@ impl Profile {
     /// | ConversationId | always empty (B Kap. 2.3.1.2.4) |
     /// | AgreementRef | `https://www.bdew.de/as4/communication/agreement`, no `pmode`/`type` (B Kap. 2.3.2) |
     /// | Inbound senders | any sender whose verified SM-PKI subject carries the claimed MP-ID, plus the pins of a configured partner (B Kap. 2.3.2, 2.3.4.4) |
-    /// | Test service | receipted, never delivered (B Kap. 2.3.6) |
+    /// | Test service | the ebMS3 test service and the Fahrplan test (Service `…/services/FP` with the ebMS3 test action, payload-less; 4ÜNB Regelungen Fahrplanprozess 2.3 §4.3.1): receipted, never delivered (B Kap. 2.3.6); sent with [`Message::ping`](crate::as4::Message::ping) |
     /// | Path switch | B Kap. 2.2.8 "MUSS zusätzlich einen AS4-Übertragungspfadänderungsdienst (Kapitel 2.3.7) implementieren": Service `https://www.bdew.de/as4/communication/services/pathSwitch`, Actions `https://www.bdew.de/as4/communication/actions/requestSwitch` and `…/actions/confirmSwitch` (B Kap. 2.3.1.2.1, 2.3.1.2.2, 2.3.7); payload-less, signed, not encrypted; sent with [`Message::path_switch`](crate::as4::Message::path_switch), recognised by [`UserMessage::path_switch`](crate::as4::UserMessage::path_switch) |
     /// | Duplicate detection | required (B Kap. 2.2.5) |
     /// | Revocation | CRL from each certificate's CRL distribution point only, no OCSP (CP SM-PKI §4.9, §7.3); `nextUpdate` required (BSI TR-03109-4 Anhang B); refetched after 24 h, the last known CRL used while a fetch fails (CP Tabelle 10, §4.8.3); a certificate without CDP refused (TR Anhang A item 10); the three-day rule below (RzÜ AS4 2.6 Kap. 5.4) |
@@ -606,6 +604,8 @@ pub(crate) struct SendHeader {
     pub(crate) service_type: String,
     pub(crate) action: String,
     pub(crate) conversation_id: Option<String>,
+    /// No payload part (a path switch, a payload-less ping): signed only.
+    pub(crate) payload_less: bool,
 }
 
 impl PartnerPolicy {
@@ -617,11 +617,10 @@ impl PartnerPolicy {
     #[cfg(feature = "as4")]
     pub(crate) fn send_view(&self, header: &SendHeader) -> crate::as4::As4SendPolicy {
         use crate::crypto::wssec::WsSecOutboundKeyInfoProfile;
-        // A path-switch message has no payload part: nothing to encrypt or
-        // compress (AS4 §5.1.6; B P-Mode `Encrypt.Element[]` empty).
-        // It is still signed.
-        let payload_less = self.profile.path_switch()
-            && crate::as4::classify_path_switch(&header.service, &header.action).is_some();
+        // A payload-less message (a path switch, a payload-less ping) has
+        // nothing to encrypt or compress (AS4 §5.1.6; B P-Mode
+        // `Encrypt.Element[]` empty). It is still signed.
+        let payload_less = header.payload_less;
         let view = crate::as4::As4SendPolicy {
             outbound_key_info_profile: match self.profile.token_ref() {
                 TokenRef::PkiPath => WsSecOutboundKeyInfoProfile::X509PKIPathv1,
@@ -936,13 +935,14 @@ mod tests {
         );
     }
 
-    /// A path-switch message is signed, never encrypted or compressed: it has
-    /// no payload part (AS4 §5.1.6).
+    /// A payload-less message (path switch, payload-less ping) is signed,
+    /// never encrypted or compressed: it has no payload part (AS4 §5.1.6).
+    /// `check_message` decides it from the message, not from the URIs.
     #[test]
-    fn a_path_switch_send_view_signs_only() {
+    fn a_payload_less_send_view_signs_only() {
         let partner = Partner::new("9900000000002");
         let policy = resolve(&Profile::bdew(), &partner, &crate::clock::system());
-        let header = |action: &str, service: &str| SendHeader {
+        let header = |action: &str, service: &str, payload_less: bool| SendHeader {
             from_party: "9900000000001".into(),
             from_type: None,
             to_party: "9900000000002".into(),
@@ -951,15 +951,21 @@ mod tests {
             service_type: String::new(),
             action: action.into(),
             conversation_id: Some(String::new()),
+            payload_less,
         };
-        for action in [REQUEST_SWITCH_ACTION, CONFIRM_SWITCH_ACTION] {
-            let view = policy.send_view(&header(action, PATH_SWITCH_SERVICE));
+        for (action, service) in [
+            (REQUEST_SWITCH_ACTION, PATH_SWITCH_SERVICE),
+            (CONFIRM_SWITCH_ACTION, PATH_SWITCH_SERVICE),
+            (TEST_ACTION, FP_SERVICE),
+            (TEST_ACTION, TEST_SERVICE),
+        ] {
+            let view = policy.send_view(&header(action, service, true));
             assert!(view.sign && !view.encrypt && !view.compress, "{action}");
         }
-        let business = policy.send_view(&header(DEFAULT_ACTION, BDEW_SERVICES[0]));
+        let business = policy.send_view(&header(DEFAULT_ACTION, BDEW_SERVICES[0], false));
         assert!(business.sign && business.encrypt && business.compress);
-        let mixed = policy.send_view(&header(REQUEST_SWITCH_ACTION, BDEW_SERVICES[0]));
-        assert!(mixed.encrypt, "both URIs must match (D45)");
+        let ping = policy.send_view(&header(TEST_ACTION, TEST_SERVICE, false));
+        assert!(ping.encrypt, "a ping with a payload is encrypted");
     }
 
     /// ebMS3 §5.2.2 specifies the Test Service URIs exactly; a typo here is
@@ -993,6 +999,7 @@ mod tests {
             service_type: String::new(),
             action: DEFAULT_ACTION.into(),
             conversation_id: None,
+            payload_less: false,
         });
         assert!(view.sign && view.encrypt && view.compress);
         assert_eq!(

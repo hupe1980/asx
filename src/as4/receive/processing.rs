@@ -200,10 +200,13 @@ pub(crate) fn open_inbound(
     let xml = crate::core::bytes_to_utf8_str(soap_bytes, "as4_receive_push", session)?;
     let doc = super::super::parser::parse_as4_user_message_document(xml, session)?;
 
-    // The test service is answered here; its parts are never opened.
-    if parsed.service.as_deref() == Some(crate::profile::TEST_SERVICE)
-        && parsed.action == crate::profile::TEST_ACTION
-    {
+    // A test (ebMS3 or Fahrplan) is answered here; its parts are never
+    // opened. A payload-less one passes the path switch's envelope check:
+    // no encryption structure without a part to encrypt.
+    if crate::audit::is_test_message(parsed.service.as_deref(), &parsed.action) {
+        if declared.is_empty() {
+            payload::check_payload_less(session, &message_id, &doc, multipart.as_ref())?;
+        }
         return Ok(VerifiedInbound {
             parsed,
             payloads: Vec::new(),

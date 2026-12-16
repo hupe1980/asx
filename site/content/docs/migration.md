@@ -1,7 +1,25 @@
 +++
 title = "Migrating"
-description = "Every 0.20 to 0.21, 0.19 to 0.20, 0.18 to 0.19, 0.17 to 0.18, 0.16 to 0.17 and 0.15 to 0.16 wire change and API replacement, grouped by task."
+description = "Upgrading asx: every wire change and API replacement from 0.15 to 0.22, grouped by task."
 +++
+
+## 0.21 to 0.22: typed evidence and the Fahrplan test
+
+Stored records read as typed evidence, and the 4ÜNB Fahrplan connectivity test
+(Regelungen zum sicheren Austausch im Fahrplanprozess 2.3 §4.3.1, §5.3) is sent
+and received.
+
+| Change | 0.21 | 0.22 | Consequence |
+|---|---|---|---|
+| **Payload-less ping** | refused: every user message needed a payload | sent as one signed SOAP envelope, not encrypted, not compressed | the partner needs no encryption certificate for it |
+| **Fahrplan test** | `ping(..).service(FP)` silently sent the ebMS3 test service | sends Service `…/services/FP` with the ebMS3 test action, payload-less, under `Profile::bdew()` | a received FP test is receipted and recorded as a test, never handed to your handler |
+| **Ping refusals** | `action` and `service` ignored on a ping | an action, any other service, FP under another profile and FP with a payload are refused (`ErrorKind::Config`) | drop the setter calls |
+| **Payload-less test with `xenc:*`** | | refused | |
+| **Issued AS4 receipt record** | `signal.nrr` empty | the receipt's `ds:Reference`s | `references()` reads them |
+| **Outbound `local_party`** | the session id when unset | always the configured local party id | |
+| **`AuditRecord`** | serde fields only | `local_party()`, `protocol()`, `direction()`, `is_test()`, `signer()`, `references()` | drop your own serde reader for these fields |
+| **`Receipt::is_nrr()`** | | signed receipt with non-repudiation (AS4 NRR, AS2 MIC) | false only under `Quirk::ReceiptWithoutNonRepudiation` or `Quirk::UnsignedMdn` |
+| **Types** | crate-private | `Protocol`, `Direction`, `SignedReference` public | |
 
 ## 0.20 to 0.21: receipt evidence
 

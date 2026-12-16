@@ -1,7 +1,7 @@
 //! `As4::send`: construction, the signer `await`, packaging, the HTTP
 //! exchange and receipt verification.
 
-use super::client::{As4, Message, MessageKind, as4_receipt, check_message, check_validity_at_use};
+use super::client::{As4, Message, as4_receipt, check_message, check_validity_at_use};
 use super::receipt_verify::{As4SyncSignal, outbound_record, verify_signal};
 use super::send::{DraftInputs, PrimaryPartOverrides, draft_send, finish_send};
 use super::types::As4SendOutput;
@@ -41,21 +41,20 @@ pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Rece
             message.partner.id()
         )));
     };
-    // A path-switch message has nothing to encrypt.
-    let payload_less = matches!(message.kind, MessageKind::PathSwitch(_));
+    let checked = check_message(config, &policy, &message)?;
+    // A payload-less message (path switch, ping) has nothing to encrypt.
     let recipient = policy.encryption_cert.clone();
-    if recipient.is_none() && !payload_less {
+    if recipient.is_none() && !checked.header.payload_less {
         return Err(Error::config(format!(
             "Partner({})::encryption_cert: no certificate to encrypt to",
             message.partner.id()
         )));
     }
     check_validity_at_use(config, &policy)?;
-    let checked = check_message(config, &policy, &message)?;
     let view = policy.send_view(&checked.header);
     let profile = &config.profile;
 
-    // Only a path-switch message has no primary part.
+    // Only a payload-less message has no primary part.
     let mut parts = message.payloads.into_iter();
     let primary = parts.next();
     let filename = |name: Option<&str>| -> Result<Option<PayloadFilename>> {
@@ -260,9 +259,17 @@ async fn exchange(
         let session = session.clone();
         let sent = sent.clone();
         let signer_der = signer.der;
+        let local_party = config.local.id.clone();
         crate::runtime::spawn_crypto("as4_receipt_record", &session.clone(), move || {
-            let record =
-                outbound_record(&session, &sent, &body, &receipt_policy, &result, signer_der);
+            let record = outbound_record(
+                &session,
+                &local_party,
+                &sent,
+                &body,
+                &receipt_policy,
+                &result,
+                signer_der,
+            );
             Ok((result, record))
         })
         .await
