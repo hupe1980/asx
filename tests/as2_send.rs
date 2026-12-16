@@ -51,6 +51,18 @@ async fn sync_processed_mdn_is_verified_and_recorded() {
     assert_eq!(json["protocol"], "as2");
     assert_eq!(json["mic"]["algorithm"], "sha-256");
     assert_eq!(json["quirks"], serde_json::json!([]));
+    // A signed MDN whose MIC matched: NRR, on both sides; typed evidence.
+    assert!(mdn.is_nrr());
+    let record = mdn.evidence();
+    assert_eq!(record.protocol(), asx::Protocol::As2);
+    assert_eq!(record.direction(), asx::Direction::Outbound);
+    assert_eq!(record.local_party(), as2_peers::A_ID);
+    assert!(!record.is_test());
+    assert!(record.references().is_empty(), "AS2 evidence is the MIC");
+    assert_eq!(record.signer().as_ref(), Some(mdn.signer()));
+    let issued = &p.receiver_audit.records()[0];
+    assert_eq!(issued.direction(), asx::Direction::Inbound);
+    assert!(issued.receipt().expect("the issued MDN").is_nrr());
     let delivered = p.delivered.lock().unwrap();
     assert_eq!(delivered.len(), 1);
     assert_eq!(delivered[0].0, "m1@test");
@@ -261,6 +273,9 @@ async fn unsigned_mdn_quirk_accepts_an_absent_signature_and_records_it() {
     assert_eq!(json["signer"], serde_json::Value::Null);
     assert_eq!(json["signal"]["signed"], false);
     assert_eq!(p.sender_audit.records()[0], *mdn.evidence());
+    // The MIC matched, but an unsigned MDN is not Non-Repudiation of Receipt.
+    assert!(!mdn.is_nrr());
+    assert!(!mdn.evidence().receipt().unwrap().is_nrr());
 }
 
 #[tokio::test]

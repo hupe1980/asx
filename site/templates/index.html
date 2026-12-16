@@ -72,7 +72,7 @@
         <li>WS-Security signatures with XML Signature Wrapping defences; ECDSA as XMLDSig 1.1 <code>r ‖ s</code></li>
         <li>WSS SwA encryption: RSA-OAEP or ECDH-ES + ConcatKDF, AES-GCM</li>
         <li>Signed receipts verified as non-repudiation evidence</li>
-        <li>One-Way/Push, the ebMS3 test service, the BDEW path switch</li>
+        <li>One-Way/Push, the BDEW path switch, the ebMS3 test service and the 4ÜNB Fahrplan connectivity test</li>
         <li>BDEW: SM-PKI mutual TLS with BrainpoolP256r1 (BSI TR-03116-3)</li>
         <li>Peppol dynamic discovery (BDXL, SMP)</li>
       </ul>
@@ -137,6 +137,17 @@ async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: 
       <p>
         Yes — RFC 4130: S/MIME signing and encryption, signed MDNs (synchronous,
         or asynchronous on send), duplicate detection.
+      </p>
+    </details>
+    <details>
+      <summary>How do I prove a message was delivered?</summary>
+      <p>
+        <code>send</code> returns the partner's signed receipt;
+        <code>receipt.is_nrr()</code> says it carries non-repudiation (AS4
+        NRR, AS2 MIC), and <code>receipt.timestamp()</code> is the time of
+        receipt. Every leg is stored as an
+        <a href="{{ get_url(path='@/docs/observability.md') | safe }}">audit record</a>
+        with the raw signed evidence.
       </p>
     </details>
     <details>

@@ -201,7 +201,15 @@ pub(crate) fn verify_with_evidence(
 ) -> (Result<As4SyncSignal>, Option<crate::audit::AuditRecord>) {
     let (result, signer) =
         verify_signal(session, sent, response_body, response_content_type, policy);
-    let record = outbound_record(session, sent, response_body, policy, &result, signer.der);
+    let record = outbound_record(
+        session,
+        "local",
+        sent,
+        response_body,
+        policy,
+        &result,
+        signer.der,
+    );
     (result, record)
 }
 
@@ -589,6 +597,7 @@ fn verify_receipt_signature(
 /// built, which is logged: the verification result stands either way.
 pub(crate) fn outbound_record(
     session: &SessionContext,
+    local_party: &str,
     sent: &As4SendOutput,
     response_body: &[u8],
     policy: &As4ReceiptPolicy,
@@ -599,9 +608,6 @@ pub(crate) fn outbound_record(
 
     let facts = sent_message_facts(session, sent);
     let parsed = facts.as_ref().map(|(p, _)| p);
-    let local_party = parsed
-        .map(|p| p.sender_party_id().to_owned())
-        .unwrap_or_else(|| session.session_id().to_owned());
     let builder = RecordBuilder::new(
         session.clock(),
         Protocol::As4,

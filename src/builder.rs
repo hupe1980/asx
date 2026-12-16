@@ -959,7 +959,7 @@ fn check_pins(
 }
 
 /// The built-in client, when it is the one in use: its TLS policy comes from
-/// the profile, never from the peer (D92).
+/// the profile, never from the peer.
 #[cfg(feature = "http-client")]
 type Builtin = Option<crate::http_client::BuiltinClient>;
 #[cfg(not(feature = "http-client"))]

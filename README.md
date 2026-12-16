@@ -26,7 +26,7 @@ stay yours.
 
 ```toml
 [dependencies]
-asx = "0.21"
+asx = "0.22"
 ```
 
 Features are additive and none changes security behaviour:
@@ -184,7 +184,13 @@ the old and the new key side by side.
 - **BDEW end to end.** `build()` checks the SM-PKI certificate triple (MP-ID
   in the OU, exactly one URI subjectAltName, the partner endpoint taken from
   it: RzÜ AS4 2.6 Kap. 2, 5.2); the built-in client speaks BSI TR-03116-3
-  mutual TLS (details under Status).
+  mutual TLS (details under Status). `Message::ping` sends the ebMS3 test and
+  the payload-less 4ÜNB Fahrplan connectivity test; received tests are
+  receipted, recorded and never delivered.
+- **Evidence you can query.** Every leg's `AuditRecord` reads as typed
+  evidence (`protocol()`, `direction()`, `is_test()`, `signer()`,
+  `references()`); `Receipt::is_nrr()` says whether the receipt proves
+  delivery with non-repudiation.
 - **Keys can live in an HSM or KMS.** `Signer` and `Decrypter` are async traits
   for the private-key operation; `KeyPair` is the in-memory implementation.
 - **Integration points are traits.** `DedupStore`, `AuditSink` and

@@ -38,7 +38,7 @@ public system under test plus a *SUT Controller* (`Submit`, `Deliver`,
 | Signing, encryption, compression (eDelivery AS4 1.15) | yes, `Profile::edelivery_1_15()` |
 | One-Way/Push send and receive with signed NRR receipts | yes |
 | Multi-payload messages | yes, but Content-IDs are derived from the message id; the test bed's fixed Content-IDs (`xmlpayload@gitb`, …) cannot be reproduced |
-| `PING` (ebMS3 test service) | yes, `Message::ping`; inbound pings are receipted and never delivered |
+| `PING` (ebMS3 test service) | yes, `Message::ping`, with or without a payload; inbound pings (and the 4ÜNB Fahrplan test, FP + test action) are receipted and never delivered |
 | `ONEWAY_RETRY` | the application's outbox, resending the same message (see [retrying](@/docs/getting-started.md#retrying)) |
 | `SIMPLE_TWOWAY` | not modelled as one MEP |
 | A runnable access point at a public URL, and a SUT Controller | not shipped: built around the library by the deployer |

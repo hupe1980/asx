@@ -11,7 +11,7 @@ use crate::dedup::{Claim, ClaimToken, DedupProtocol, DedupStore, dedup_key};
 use crate::error::BoxFuture;
 use crate::inbound::{Fault, Handler, Inbound, InboundCore, empty, run_handler, with_body};
 use crate::keys::{Certificate, KeyPair, OwnedKeyOp};
-use crate::profile::{SenderRule, TEST_ACTION, TEST_SERVICE, TokenRef};
+use crate::profile::{SenderRule, TokenRef};
 use crate::telemetry::{ReceiveOutcome, finish_receive_coded, receive_span};
 use crate::verified::{Payload, Verified};
 use bytes::Bytes;
@@ -130,9 +130,10 @@ impl As4Inbound {
 
         // The test service is receipted and recorded, never delivered or
         // claimed.
-        if verified.parsed.service.as_deref() == Some(TEST_SERVICE)
-            && verified.parsed.action == TEST_ACTION
-        {
+        if crate::audit::is_test_message(
+            verified.parsed.service.as_deref(),
+            &verified.parsed.action,
+        ) {
             let builder = self.leg_builder(&verified);
             let response = match self
                 .issue_and_record(&verified, builder, AuditOutcome::Accepted)
@@ -229,6 +230,18 @@ impl As4Inbound {
     ) -> Result<Vec<u8>, String> {
         let config = self.client.config();
         let issued = self.receipt(verified).await?;
+        // The references the receipt echoes, exactly as it writes them.
+        let nrr: Vec<(&str, &str, &str)> = verified
+            .nri
+            .iter()
+            .map(|r| {
+                (
+                    r.uri.as_str(),
+                    r.digest_method_uri.as_str(),
+                    r.digest_value_b64.as_str(),
+                )
+            })
+            .collect();
         let record = builder
             .signal(crate::audit::Signal {
                 bytes: &issued.bytes,
@@ -236,7 +249,7 @@ impl As4Inbound {
                 ref_to_message_id: Some(&verified.parsed.message_id),
                 timestamp: Some(&issued.timestamp),
                 signed: true,
-                nrr: &[],
+                nrr: &nrr,
             })
             .disposition(Some("receipt"))
             .finish(outcome, None)

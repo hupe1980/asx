@@ -209,6 +209,22 @@ fn with_audit(builder: asx::Builder<asx::as4::As4>) -> asx::Builder<asx::as4::As
 }
 ```
 
+A store proves that an outbound business message was delivered with
+Non-Repudiation of Receipt from typed calls only:
+
+```rust
+use asx::{AuditRecord, Direction};
+
+fn proves_delivery(record: &AuditRecord) -> bool {
+    record.direction() == Direction::Outbound
+        && !record.is_test()
+        && record.receipt().is_some_and(|receipt| receipt.is_nrr())
+}
+```
+
+`local_party()`, `partner()`, `signer()` and `references()` say who sent it,
+to whom, who signed the receipt and which digests it covers.
+
 `durability()` decides what a failure means:
 
 - `Durable`: the error fails the exchange. On receive no receipt goes out and

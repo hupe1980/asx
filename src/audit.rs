@@ -16,6 +16,18 @@
 //!
 //! The sink is set with `Builder::audit`; without one nothing is recorded.
 //!
+//! Proving that an outbound business message was delivered with
+//! Non-Repudiation of Receipt takes typed calls only:
+//!
+//! ```
+//! # #[cfg(any(feature = "as2", feature = "as4"))]
+//! fn proves_delivery(record: &asx::AuditRecord) -> bool {
+//!     record.direction() == asx::Direction::Outbound
+//!         && !record.is_test()
+//!         && record.receipt().is_some_and(|receipt| receipt.is_nrr())
+//! }
+//! ```
+//!
 //! ```
 //! use asx::{AuditDurability, AuditRecord, AuditSink, BoxFuture};
 //!
@@ -104,6 +116,9 @@ impl AuditDurability {
 
 /// One exchange leg's evidence.
 ///
+/// The receipt or MDN of a leg always acknowledges [`message_id`](Self::message_id):
+/// the library cannot build a record whose signal names another message.
+///
 /// Opaque: the library alone builds it. `Serialize`/`Deserialize` produce and
 /// read the stored-data contract (byte fields standard padded base64, digests
 /// lowercase hex, `recorded_at` RFC 3339 UTC with milliseconds, `null` for an
@@ -131,7 +146,7 @@ pub struct AuditRecord {
     message_timestamp: Option<String>,
     signer: Option<SignerEvidence>,
     #[serde(default)]
-    references: Vec<ReferenceDigest>,
+    references: Vec<SignedReference>,
     mic: Option<Mic>,
     signal: Option<SignalEvidence>,
     disposition: Option<String>,
@@ -152,9 +167,60 @@ impl AuditRecord {
         &self.message_id
     }
 
-    /// The counterparty's id as configured on the session.
+    /// The counterparty's id: the configured partner on a send, the
+    /// sender's `eb:From` PartyId (AS4) or `AS2-From` on a receive.
     pub fn partner(&self) -> &str {
         &self.partner
+    }
+
+    /// The local party's configured id ([`LocalParty`](crate::LocalParty)):
+    /// the sender on a send, the receiver on a receive.
+    pub fn local_party(&self) -> &str {
+        &self.local_party
+    }
+
+    /// AS2 or AS4.
+    pub fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// Whether this leg sent or received the user message.
+    pub fn direction(&self) -> Direction {
+        self.direction
+    }
+
+    /// Whether the user message was an AS4 test message, receipted and never
+    /// delivered: the ebMS3 test action with the ebMS3 test service (ebMS3
+    /// Core §5.2.2.9) or with the BDEW Fahrplan service (4ÜNB „Regelungen zum
+    /// sicheren Austausch im Fahrplanprozess" 2.3 §4.3.1, §5.3). Read from
+    /// the stored service and action, so a stored record answers the same.
+    pub fn is_test(&self) -> bool {
+        is_test_message(
+            self.service.as_deref(),
+            self.action.as_deref().unwrap_or_default(),
+        )
+    }
+
+    /// The `ds:Reference`s the user message's signature committed to, in
+    /// document order: on a send, what the library signed; on a receive,
+    /// what the sender signed and the issued receipt echoes. A receipt that
+    /// [`is_nrr`](crate::Receipt::is_nrr) echoes each of them with a matching
+    /// digest. Empty for AS2, whose CMS signature is evidenced by the MIC.
+    pub fn references(&self) -> &[SignedReference] {
+        &self.references
+    }
+
+    /// The counterparty certificate whose signature the library verified on
+    /// this leg: the receipt or MDN signer on a send, the message signer on a
+    /// receive. `None` when nothing verified (an indeterminate send, an
+    /// unsigned partner error) or when the stored certificate does not parse.
+    /// It is the certificate as stored: the library verified it when it
+    /// recorded the leg; the store's integrity is the embedder's.
+    #[cfg(any(feature = "as2", feature = "as4"))]
+    pub fn signer(&self) -> Option<crate::keys::Certificate> {
+        self.signer
+            .as_ref()
+            .and_then(|s| crate::keys::Certificate::from_der(&s.certificate_der).ok())
     }
 
     /// The receipt, MDN or `eb:Error` exactly as on the wire, if this leg has one.
@@ -207,6 +273,19 @@ impl AuditRecord {
         self.quirks = quirks;
     }
 
+    /// Whether the leg's signal is Non-Repudiation of Receipt: signed, and
+    /// (AS4) echoing the message's digests or (AS2) carrying the matched MIC.
+    #[cfg_attr(not(any(feature = "as2", feature = "as4")), allow(dead_code))]
+    pub(crate) fn signal_is_nrr(&self) -> bool {
+        self.signal.as_ref().is_some_and(|s| {
+            s.signed
+                && match self.protocol {
+                    Protocol::As4 => !s.nrr.is_empty(),
+                    Protocol::As2 => self.mic.is_some(),
+                }
+        })
+    }
+
     pub(crate) fn signal_sha256(&self) -> Option<&str> {
         self.signal.as_ref().map(|s| s.sha256.as_str())
     }
@@ -219,12 +298,32 @@ pub(crate) struct SignerEvidence {
     fingerprint_sha256: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ReferenceDigest {
+/// One `ds:Reference` of a signature: what it points at, how it was
+/// digested, and the digest ([`AuditRecord::references`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SignedReference {
     uri: String,
     digest_algorithm: String,
     #[serde(with = "b64")]
     digest: Vec<u8>,
+}
+
+impl SignedReference {
+    /// The reference's `URI`: `#id` for a signed header or the Body,
+    /// `cid:…` for an attachment.
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// The `ds:DigestMethod` algorithm URI.
+    pub fn digest_algorithm(&self) -> &str {
+        &self.digest_algorithm
+    }
+
+    /// The raw `ds:DigestValue`.
+    pub fn digest(&self) -> &[u8] {
+        &self.digest
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,7 +343,7 @@ pub(crate) struct SignalEvidence {
     timestamp: Option<String>,
     signed: bool,
     #[serde(default)]
-    nrr: Vec<ReferenceDigest>,
+    nrr: Vec<SignedReference>,
 }
 
 /// What happened on one exchange leg ([`AuditRecord::outcome`]). The stored
@@ -273,18 +372,46 @@ impl AuditOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The protocol of a leg ([`AuditRecord::protocol`]). Stored as `as2` /
+/// `as4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Protocol {
+#[non_exhaustive]
+pub enum Protocol {
+    /// AS2 (RFC 4130).
     As2,
+    /// AS4 (ebMS 3.0 and the AS4 profile).
     As4,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Which way a leg's user message went ([`AuditRecord::direction`]). Stored
+/// as `outbound` / `inbound`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Direction {
+#[non_exhaustive]
+pub enum Direction {
+    /// Sent by the local party; the signal is the partner's.
     Outbound,
+    /// Received by the local party; the signal is the one the library issued.
     Inbound,
+}
+
+/// The ebMS3 test service (ebMS3 Core §5.2.2.9; BDEW AS4-Profil 1.2 Kap.
+/// 2.3.6).
+pub(crate) const TEST_SERVICE: &str =
+    "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/service";
+/// The ebMS3 test action (ebMS3 Core §5.2.2.9).
+pub(crate) const TEST_ACTION: &str =
+    "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/test";
+/// The BDEW Fahrplan service (BDEW AS4-Profil 1.2 Kap. 2.3.1.2.1), whose
+/// test is FP with the ebMS3 test action (4ÜNB 2.3 §4.3.1, §5.3).
+pub(crate) const FP_SERVICE: &str = "https://www.bdew.de/as4/communication/services/FP";
+
+/// The one test rule: the ebMS3 test action with the ebMS3 test service or
+/// the BDEW Fahrplan service. A test is receipted and recorded, never
+/// claimed, decrypted or delivered.
+pub(crate) fn is_test_message(service: Option<&str>, action: &str) -> bool {
+    action == TEST_ACTION && matches!(service, Some(TEST_SERVICE | FP_SERVICE))
 }
 
 // ── Building ────────────────────────────────────────────────────────────────
@@ -487,11 +614,11 @@ pub(crate) struct Signal<'a> {
 
 fn reference_digests<'a>(
     references: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
-) -> Vec<ReferenceDigest> {
+) -> Vec<SignedReference> {
     use base64::Engine as _;
     references
         .into_iter()
-        .map(|(uri, algorithm, digest_b64)| ReferenceDigest {
+        .map(|(uri, algorithm, digest_b64)| SignedReference {
             uri: uri.to_owned(),
             digest_algorithm: algorithm.to_owned(),
             digest: base64::engine::general_purpose::STANDARD

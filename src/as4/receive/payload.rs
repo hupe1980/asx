@@ -82,9 +82,10 @@ pub(super) fn declared_parts(
 }
 
 /// The shape of an accepted payload-less message:
-/// no XML Encryption structure anywhere — there is nothing the profile lets
-/// be encrypted (AS4 Profile 1.0 §5.1.6; B P-Mode `Encrypt.Element[]` is
-/// empty), so any `xenc:*` is refused with EBMS:0103 before a key could be
+/// no XML Encryption structure anywhere — AS4 encrypts only payload parts and
+/// never `eb:Messaging` (AS4 Profile 1.0 §5.1.6, every profile; BDEW's
+/// path-switch P-Mode agrees: `Encrypt.Element[]` is empty), so any `xenc:*`
+/// is refused with EBMS:0103 before a key could be
 /// used — an empty SOAP Body, and no MIME part besides the SOAP root.
 pub(super) fn check_payload_less(
     session: &SessionContext,
@@ -102,8 +103,8 @@ pub(super) fn check_payload_less(
         return Err(AsxError::new(
             ErrorCode::PolicyViolation,
             format!(
-                "a payload-less path-switch message carries xenc:{}; it has nothing to \
-                 encrypt (AS4 Profile 1.0 §5.1.6, BDEW AS4-Profil 1.2 Kap. 2.3.7)",
+                "a payload-less message carries xenc:{}; AS4 encrypts only payload parts \
+                 and never eb:Messaging, so it has nothing to encrypt (AS4 Profile 1.0 §5.1.6)",
                 xenc.tag_name().name()
             ),
             context(),

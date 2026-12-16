@@ -6,8 +6,9 @@ use crate::error::{Error, ErrorKind, Result, Stage};
 use crate::keys::Certificate;
 use crate::party::Partner;
 use crate::profile::{
-    CONFIRM_SWITCH_ACTION, DEFAULT_ACTION, PATH_SWITCH_SERVICE, PartnerPolicy, PartyTypeRule,
-    Profile, REQUEST_SWITCH_ACTION, SendHeader, ServiceRule, TEST_ACTION, TEST_SERVICE,
+    CONFIRM_SWITCH_ACTION, DEFAULT_ACTION, FP_SERVICE, PATH_SWITCH_SERVICE, PartnerPolicy,
+    PartyTypeRule, Profile, REQUEST_SWITCH_ACTION, SendHeader, ServiceRule, TEST_ACTION,
+    TEST_SERVICE,
 };
 use crate::verified::{Payload, Receipt, Verified};
 use std::collections::HashMap;
@@ -203,15 +204,36 @@ impl Message {
         }
     }
 
-    /// An ebMS3 test-service message (eDelivery AS4 1.15 §3.2.4, BDEW
-    /// Kap. 2.3.6). The receiver answers it with a receipt, records it and
-    /// never delivers it. Like every user message it needs a
-    /// [`payload`](Self::payload) (any content: BDEW Kap. 2.3.5 lifts the
-    /// schema rules for test payloads).
+    /// A test message: the receiver authenticates it, answers with a signed
+    /// receipt, records it and never delivers it
+    /// ([`AuditRecord::is_test`](crate::AuditRecord::is_test)).
+    ///
+    /// - **ebMS3 test service** (default; ebMS3 Core §5.2.2.9, eDelivery AS4
+    ///   1.15 §3.2.4, BDEW AS4-Profil 1.2 Kap. 2.3.6), with or without a
+    ///   [`payload`](Self::payload) (any content: BDEW Kap. 2.3.5 lifts the
+    ///   schema rules for test payloads).
+    /// - **Fahrplan connectivity test**, under [`Profile::bdew()`]:
+    ///   `.service("https://www.bdew.de/as4/communication/services/FP")`,
+    ///   without a payload (4ÜNB „Regelungen zum sicheren Austausch im
+    ///   Fahrplanprozess" 2.3 §4.3.1, §5.3; in force since 01.10.2026, and the
+    ///   only test the Fahrplan process allows).
+    ///
+    /// Without a payload the message is one signed `application/soap+xml`
+    /// envelope, neither encrypted nor compressed (nothing to encrypt, AS4
+    /// Profile 1.0 §5.1.6), so the partner needs no encryption certificate.
+    /// `send` refuses with [`ErrorKind::Config`](crate::ErrorKind) an
+    /// [`action`](Self::action), any other service, the Fahrplan service under
+    /// another profile, and a payload on the Fahrplan test.
     ///
     /// ```
-    /// # fn f(partner: &asx::Partner) -> asx::as4::Message {
-    /// asx::as4::Message::ping(partner).payload(asx::Payload::new(&b"ping"[..], "text/plain"))
+    /// # fn f(partner: &asx::Partner) -> [asx::as4::Message; 2] {
+    /// // The Fahrplan connectivity test toward a TSO (Profile::bdew()).
+    /// let fahrplan = asx::as4::Message::ping(partner)
+    ///     .service("https://www.bdew.de/as4/communication/services/FP");
+    /// // The ebMS3 ping, here with a payload.
+    /// let ebms3 = asx::as4::Message::ping(partner)
+    ///     .payload(asx::Payload::new(&b"ping"[..], "text/plain"));
+    /// [fahrplan, ebms3]
     /// # }
     /// ```
     pub fn ping(partner: &Partner) -> Message {
@@ -241,7 +263,8 @@ impl Message {
         }
     }
 
-    /// `eb:Service`.
+    /// `eb:Service`. On a [`ping`](Self::ping) it selects the test (only the
+    /// Fahrplan service, under `Profile::bdew()`).
     pub fn service(self, service: impl Into<String>) -> Message {
         Message {
             service: Some(service.into()),
@@ -249,7 +272,8 @@ impl Message {
         }
     }
 
-    /// `eb:Action`.
+    /// `eb:Action`. Refused on a [`ping`](Self::ping), whose action is the
+    /// ebMS3 test action.
     pub fn action(self, action: impl Into<String>) -> Message {
         Message {
             action: Some(action.into()),
@@ -421,7 +445,10 @@ pub(crate) fn check_message(
     let (service, action) = if let MessageKind::PathSwitch(kind) = message.kind {
         (PATH_SWITCH_SERVICE.to_string(), kind.action().to_string())
     } else if message.kind == MessageKind::Ping {
-        (TEST_SERVICE.to_string(), TEST_ACTION.to_string())
+        (
+            check_ping(profile, message)?.to_string(),
+            TEST_ACTION.to_string(),
+        )
     } else {
         let service = match (profile.service_rule(), message.service.as_deref()) {
             (_, None) => {
@@ -460,8 +487,9 @@ pub(crate) fn check_message(
             "2.3.1.2.4",
         ));
     }
-    // A path-switch message carries no payload.
-    if message.payloads.is_empty() && !matches!(message.kind, MessageKind::PathSwitch(_)) {
+    // A path switch carries no payload, a ping may carry none.
+    let payload_less = message.payloads.is_empty();
+    if payload_less && message.kind == MessageKind::Business {
         return Err(refuse(
             profile,
             "payload",
@@ -546,6 +574,7 @@ pub(crate) fn check_message(
             } else {
                 Some(String::new())
             },
+            payload_less,
         },
         message_id,
         timestamp,
@@ -587,6 +616,44 @@ pub(crate) fn check_properties(profile: &Profile, payload: &Payload) -> Result<(
         seen.push(name);
     }
     Ok(())
+}
+
+/// A ping's service: the ebMS3 test service, or the Fahrplan service under a
+/// profile that has it (`Profile::bdew()`), which then carries no payload
+/// (4ÜNB 2.3 §4.3.1, §5.3). The action is always the ebMS3 test action, so
+/// setting one is refused rather than ignored.
+fn check_ping(profile: &Profile, message: &Message) -> Result<&'static str> {
+    if message.action.is_some() {
+        return Err(Error::config(
+            "Message::action: a ping's action is the ebMS3 test action (ebMS3 Core §5.2.2.9); \
+             it cannot be set",
+        ));
+    }
+    let fp_allowed = matches!(profile.service_rule(), ServiceRule::OneOf(allowed) if allowed.contains(&FP_SERVICE));
+    match message.service.as_deref() {
+        None | Some(TEST_SERVICE) => Ok(TEST_SERVICE),
+        Some(FP_SERVICE) if fp_allowed => {
+            if message.payloads.is_empty() {
+                Ok(FP_SERVICE)
+            } else {
+                Err(Error::config(
+                    "Message::payload: the Fahrplan connectivity test carries no payload and no part \
+                     properties (4ÜNB Regelungen zum sicheren Austausch im Fahrplanprozess 2.3 §4.3.1)",
+                ))
+            }
+        }
+        Some(service) => Err(Error::config(format!(
+            "Message::service: a ping uses the ebMS3 test service (ebMS3 Core §5.2.2.9{}); {service:?} \
+             has no test under {}",
+            if fp_allowed {
+                ", BDEW AS4-Profil 1.2 Kap. 2.3.6) or the Fahrplan service \
+                 https://www.bdew.de/as4/communication/services/FP (4ÜNB 2.3 §5.3"
+            } else {
+                ""
+            },
+            profile.citation()
+        ))),
+    }
 }
 
 /// A path-switch message exists only under BDEW, and its header is the

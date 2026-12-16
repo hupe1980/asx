@@ -296,6 +296,10 @@ async fn receipt_without_nri_needs_the_quirk() {
             let receipt = result.expect("accepted under the quirk");
             let json = serde_json::to_value(receipt.evidence()).unwrap();
             assert_eq!(json["quirks"][0], "receipt_without_non_repudiation");
+            // Acknowledged, but not Non-Repudiation of Receipt.
+            assert!(!receipt.is_nrr());
+            assert!(!receipt.evidence().receipt().unwrap().is_nrr());
+            assert_eq!(receipt.evidence().outcome(), asx::AuditOutcome::Delivered);
         } else {
             assert_eq!(
                 result.expect_err("refused").kind(),

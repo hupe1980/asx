@@ -51,7 +51,7 @@ Sources: **B** BDEW AS4-Profil 1.2 (01.04.2026); **RzÜ** Regelungen zum
 | ConversationId | always empty; setting one fails (B Kap. 2.3.1.2.4) | caller-set | caller-set | caller-set |
 | AgreementRef | `https://www.bdew.de/as4/communication/agreement`, no `pmode`/`type` (B Kap. 2.3.2) | `urn:fdc:peppol.eu:2017:agreements:tia:ap_provider` (P §4.3) | none | per G4 §2.3.2 |
 | Who may send to you | any sender whose verified certificate chains to an anchor, carries the claimed MP-ID as the subject's OU and exactly one URI subjectAltName and, for a configured partner, does not certify its encryption key, plus the pins of a configured partner (B Kap. 2.3.2, 2.3.4.4; RzÜ AS4 2.6 Kap. 5.2) | any AP whose certificate chains to an anchor and whose CN equals `eb:From/PartyId`, plus pins (P §4.5, §4.7) | configured partners with pinned certificates only | configured partners with pinned certificates only |
-| Test service | receipted, never delivered (B Kap. 2.3.6) | as eDelivery | receipted, never delivered (E §3.2.4, §3.4.3) | as eDelivery |
+| Test service | ebMS3 test service (B Kap. 2.3.6); the Fahrplan test FP + test action, payload-less (4ÜNB Fahrplan 2.3 §4.3.1, §5.3); both receipted, never delivered | as eDelivery | ebMS3 test service, receipted, never delivered (E §3.2.4, §3.4.3) | as eDelivery |
 | Path switch | requestSwitch / confirmSwitch, payload-less (B Kap. 2.2.8, 2.3.7) | — | — | — |
 
 Common to all four: sign, then encrypt, `eb:Messaging` never encrypted
