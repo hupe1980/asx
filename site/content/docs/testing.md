@@ -9,7 +9,7 @@ throw-away keys.
 
 ```toml
 [dev-dependencies]
-asx = { version = "0.23", features = ["test-util"] }
+asx = { version = "0.24", features = ["test-util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 ```
 

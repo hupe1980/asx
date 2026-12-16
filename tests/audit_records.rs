@@ -1130,6 +1130,7 @@ async fn a_changed_stored_receipt_is_not_evidence() {
 
     let absent = edited(record, |j| j["signal"]["ref_to_message_id"] = Value::Null);
     assert_eq!(absent.receipt().unwrap().ref_to_message_id(), None);
+    assert!(!nrr(&absent), "a receipt that names no message");
 
     let echo_len = record.receipt().unwrap().references().len();
     assert!(echo_len >= 2);

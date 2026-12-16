@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 pub(crate) mod client;
 pub(crate) mod cms_keys;
+pub(crate) mod cms_seal;
 #[cfg(test)]
 pub(crate) use client::send_view;
 pub use client::{As2, Message, PendingMdn, Received};
@@ -16,10 +17,8 @@ pub(crate) mod mdn;
 mod mic;
 mod send_client;
 pub(crate) mod send_path;
-mod trust;
 pub(crate) mod types;
 
-pub(crate) use trust::{As2TrustVerifier, CmsSmimeTrustVerifier};
 pub(crate) use types::{
     As2MdnSigningCredentials, As2MicAlgorithm, As2SendPolicy, MimeEnvelope, ParsedMdn,
 };
@@ -142,3 +141,46 @@ fn split_mic(value: &str) -> Option<(&str, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests;
+
+/// The anchors an AS2 signature must chain to, from the session's cached
+/// store.
+pub(crate) fn chain_policy(
+    session: &SessionContext,
+) -> Result<crate::crypto::wssec::ChainPolicy<'_>> {
+    if session.cert_handle().trust_anchor_pems.is_empty() {
+        return Err(AsxError::new(
+            ErrorCode::SecurityVerificationFailed,
+            "AS2 signature verification needs at least one trust anchor",
+            ErrorContext::for_session("as2_smime_chain_policy", session),
+        ));
+    }
+    Ok(crate::crypto::wssec::ChainPolicy {
+        trust_anchor_pems: &session.cert_handle().trust_anchor_pems,
+        require_chain_validation: true,
+        pre_parsed_trust_anchors: Some(session.trust_anchors_x509()?),
+        pre_built_x509_store: Some(session.trust_anchor_x509_store()?),
+    })
+}
+
+/// Verify `signed` as signed by one of `policy`'s partner's pinned
+/// certificates, under the profile's algorithms.
+pub(crate) fn verify_signed(
+    session: &SessionContext,
+    policy: &crate::profile::PartnerPolicy,
+    signed: &[u8],
+) -> Result<crate::crypto::as2_smime::VerifiedSmimeEntity> {
+    let signers = policy
+        .partner
+        .as_ref()
+        .map(|p| p.signing_certs())
+        .unwrap_or_default();
+    crate::crypto::as2_smime::verify_smime_signed_payload(
+        signed,
+        crate::crypto::as2_smime::As2SmimeVerificationOptions {
+            signers,
+            algorithms: policy.profile.as2_algorithms(),
+            chain_policy: chain_policy(session)?,
+            intermediate_ca_pems: &session.cert_handle().intermediate_ca_pems,
+        },
+    )
+}

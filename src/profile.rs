@@ -76,6 +76,7 @@ pub(crate) enum ProfileId {
     Edelivery115,
     Entsog36,
     As2,
+    BdewAs2,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +137,14 @@ impl KeyRule {
         match self {
             KeyRule::EcCurve(nid) => format!("EC {}", nid.short_name().unwrap_or("?")),
             KeyRule::RsaMin(min) => format!("RSA >= {min}"),
-            KeyRule::RsaOrEc { rsa_min, .. } => format!("RSA >= {rsa_min} or EC P-256/P-384"),
+            KeyRule::RsaOrEc { rsa_min, curves } => format!(
+                "RSA >= {rsa_min} or EC {}",
+                curves
+                    .iter()
+                    .map(|c| c.short_name().unwrap_or("?"))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            ),
         }
     }
 }
@@ -157,6 +165,18 @@ pub(crate) enum ServiceRule {
 }
 
 const AS2_CURVES: &[Nid] = &[Nid::X9_62_PRIME256V1, Nid::SECP384R1];
+/// BSI TR-03116-4 (2025) Tabelle 22: the S/MIME curves.
+const TR_03116_4_CURVES: &[Nid] = &[
+    Nid::BRAINPOOL_P256R1,
+    Nid::BRAINPOOL_P384R1,
+    Nid::BRAINPOOL_P512R1,
+    Nid::X9_62_PRIME256V1,
+    Nid::SECP384R1,
+    Nid::SECP521R1,
+];
+/// RzÜ 1.11 Kap. 5.3: „Zertifikate müssen eine RSA-Schlüssellänge von
+/// mindestens 3072 Bit besitzen."
+const RZUE_RSA_MIN: u32 = 3072;
 
 impl Profile {
     /// **BDEW AS4-Profil 1.2** (01.04.2026) with **Regelungen zum
@@ -288,6 +308,29 @@ impl Profile {
         Self::preset(ProfileId::As2)
     }
 
+    /// **German energy-market AS2**: EDI@Energy **Regelungen zum
+    /// Übertragungsweg 1.11** (BNetzA Mitteilung Nr. 58, binding from
+    /// 01.04.2027) for EDIFACT market processes and Redispatch 2.0 over AS2,
+    /// with BSI TR-03116-4 (2025). `bdew()` is the AS4 preset.
+    ///
+    /// | Setting | Value |
+    /// |---|---|
+    /// | Signature | RSASSA-PSS, SHA-256, MGF1-SHA-256, salt 32 (Kap. 5.3; RFC 4056); the MDN too |
+    /// | Encryption | AES-128-GCM `AuthEnvelopedData` (RFC 5083/5084), `smime-type=authEnveloped-data`; key transport RSAES-OAEP SHA-256 (Kap. 5.3; RFC 8017) |
+    /// | Inbound | RSASSA-PSS (SHA-256/512) or ECDSA (SHA-256/384/512); AES-GCM; RSAES-OAEP (SHA-256/512) or ECDH with the X9.63 KDF and AES key wrap on the TR-03116-4 curves (Kap. 5.3: ECC receive since 01.10.2023, never sent). Anything else, PKCS#1 v1.5 and AES-CBC included, is answered `processed/error: insufficient-message-security` before a key is used |
+    /// | Keys | RSA >= 3072 (Kap. 5.3); a decrypter may also be EC for ECDH receive; partner signers RSA >= 3072 or EC |
+    /// | Certificates | every RSA certificate, local and partner, signed with RSASSA-PSS (Kap. 5.2); one certificate signs and decrypts („Kombizertifikat", Kap. 5.2, 7.2): the signing certificate is a decryption certificate and the partner's encryption certificate one of its signing certificates |
+    /// | AS2-ID | the 13-digit MP-ID without prefix or suffix, both sides (Kap. 7.1.1) |
+    /// | Endpoint | `https` on port 443 (Kap. 7.4) |
+    /// | TLS (built-in client) | TLS 1.2/1.3, ECDHE with AES-GCM, Brainpool groups first, the platform's roots (Kap. 7.4 → TR-03116-4 Kap. 2.2, 2.3) |
+    /// | MDN | requested synchronous and signed, MIC SHA-256 (Kap. 7.5) |
+    /// | Senders | configured partners with pinned certificates |
+    /// | Revocation | the signer's path: CRL-DP, then OCSP; a pinned certificate publishing neither is accepted and recorded (Kap. 5.5: daily CRL checks are the operator's) |
+    #[cfg(feature = "as2")]
+    pub fn bdew_as2() -> Profile {
+        Self::preset(ProfileId::BdewAs2)
+    }
+
     /// Lower the maximum inbound and outbound message size. A value above the
     /// preset's limit is refused by `build()` (tighten-only; never clamped).
     pub fn max_message_bytes(self, bytes: u64) -> Profile {
@@ -319,6 +362,7 @@ impl Profile {
             ProfileId::Edelivery115 => "edelivery-1.15",
             ProfileId::Entsog36 => "entsog-3.6",
             ProfileId::As2 => "as2",
+            ProfileId::BdewAs2 => "bdew-as2-1.11",
         }
     }
 
@@ -330,6 +374,7 @@ impl Profile {
             ProfileId::Edelivery115 => "eDelivery AS4 1.15",
             ProfileId::Entsog36 => "ENTSOG AS4 Usage Profile 3.6",
             ProfileId::As2 => "RFC 4130",
+            ProfileId::BdewAs2 => "RzÜ 1.11",
         }
     }
 
@@ -340,14 +385,14 @@ impl Profile {
     /// that cites the profile renders its citation here.
     pub(crate) fn cite(&self, section: &str) -> String {
         match self.id {
-            ProfileId::Bdew12 => format!("{} Kap. {section}", self.citation()),
+            ProfileId::Bdew12 | ProfileId::BdewAs2 => format!("{} Kap. {section}", self.citation()),
             _ => format!("{} §{section}", self.citation()),
         }
     }
 
     pub(crate) fn protocol(&self) -> Protocol {
         match self.id {
-            ProfileId::As2 => Protocol::As2,
+            ProfileId::As2 | ProfileId::BdewAs2 => Protocol::As2,
             _ => Protocol::As4,
         }
     }
@@ -392,20 +437,81 @@ impl Profile {
                 rsa_min: 2048,
                 curves: AS2_CURVES,
             },
+            // RzÜ 1.11 Kap. 5.3: ECDSA „dürfen … nicht verwendet werden" for
+            // sending.
+            ProfileId::BdewAs2 => KeyRule::RsaMin(RZUE_RSA_MIN),
             _ => KeyRule::RsaMin(2048),
+        }
+    }
+
+    /// The keys a partner's signing certificate may carry: the local rule,
+    /// except that under `bdew_as2()` a partner may sign with ECDSA, which we
+    /// must receive (RzÜ 1.11 Kap. 5.3).
+    pub(crate) fn partner_signer_keys(&self) -> KeyRule {
+        match self.id {
+            ProfileId::BdewAs2 => KeyRule::RsaOrEc {
+                rsa_min: RZUE_RSA_MIN,
+                curves: TR_03116_4_CURVES,
+            },
+            _ => self.signer_keys(),
         }
     }
 
     pub(crate) fn decrypter_keys(&self) -> KeyRule {
         match self.id {
             ProfileId::Bdew12 => KeyRule::EcCurve(Nid::BRAINPOOL_P256R1),
+            ProfileId::BdewAs2 => KeyRule::RsaOrEc {
+                rsa_min: RZUE_RSA_MIN,
+                curves: TR_03116_4_CURVES,
+            },
             _ => KeyRule::RsaMin(2048),
         }
+    }
+
+    /// The keys a partner's encryption certificate may carry: RSA (CMS key
+    /// transport) — we never send ECDH (RzÜ 1.11 Kap. 5.3).
+    pub(crate) fn partner_encryption_keys(&self) -> KeyRule {
+        match self.id {
+            ProfileId::BdewAs2 => KeyRule::RsaMin(RZUE_RSA_MIN),
+            _ => self.decrypter_keys(),
+        }
+    }
+
+    /// The CMS algorithms an AS2 profile sends and accepts.
+    #[cfg(feature = "as2")]
+    pub(crate) fn as2_algorithms(&self) -> crate::crypto::cms_alg::As2Algorithms {
+        use crate::crypto::cms_alg::As2Algorithms;
+        match self.id {
+            ProfileId::BdewAs2 => As2Algorithms::Rzue111,
+            _ => As2Algorithms::Rfc4130,
+        }
+    }
+
+    /// The CMS signature an AS2 profile makes with a key of `kind`.
+    #[cfg(feature = "as2")]
+    pub(crate) fn cms_signature(
+        &self,
+        kind: crate::keys::KeyKind,
+    ) -> crate::keys::SignatureAlgorithm {
+        use crate::keys::{KeyKind, SignatureAlgorithm};
+        match (self.id, kind) {
+            (ProfileId::BdewAs2, _) => SignatureAlgorithm::RsaPssSha256,
+            (_, KeyKind::Ec { .. }) => SignatureAlgorithm::EcdsaSha256,
+            _ => SignatureAlgorithm::RsaSha256,
+        }
+    }
+
+    /// The RzÜ rules around the AS2 preset's configuration: PSS-signed RSA
+    /// certificates, one certificate per side, the MP-ID as AS2-ID, `https`
+    /// on 443 (RzÜ 1.11 Kap. 5.2, 7.1.1, 7.2, 7.4).
+    pub(crate) fn rzue_as2(&self) -> bool {
+        self.id == ProfileId::BdewAs2
     }
 
     pub(crate) fn signature_algorithm(&self) -> crate::keys::SignatureAlgorithm {
         match self.id {
             ProfileId::Bdew12 => crate::keys::SignatureAlgorithm::EcdsaSha256,
+            ProfileId::BdewAs2 => crate::keys::SignatureAlgorithm::RsaPssSha256,
             _ => crate::keys::SignatureAlgorithm::RsaSha256,
         }
     }
@@ -784,7 +890,7 @@ mod tests {
             Option<&'static str>,
             bool,
         );
-        let table: [Row; 5] = [
+        let table: [Row; 6] = [
             (
                 Profile::bdew(),
                 SenderRule::AnchorAndSubject,
@@ -845,6 +951,18 @@ mod tests {
                 None,
                 true,
             ),
+            (
+                Profile::bdew_as2(),
+                SenderRule::RegisteredOnly,
+                RsaPssSha256,
+                TokenRef::X509v3,
+                false,
+                false,
+                true,
+                None,
+                None,
+                true,
+            ),
         ];
         for (p, rule, sig, token, separate, compress, filename, action, agreement, conv) in table {
             assert_eq!(p.sender_rule(), rule, "{}", p.name());
@@ -879,6 +997,7 @@ mod tests {
             "eDelivery AS4 1.15 §3.2.6"
         );
         assert_eq!(Profile::as2().cite("6.2"), "RFC 4130 §6.2");
+        assert_eq!(Profile::bdew_as2().cite("5.3"), "RzÜ 1.11 Kap. 5.3");
         assert_eq!(BDEW_SERVICES.len(), 5);
         // The revocation rule per preset.
         {

@@ -17,6 +17,44 @@ Versioning follows the [SemVer policy](#semver-policy) below.
 
 ## [Unreleased]
 
+## [0.24.0] — 2026-12-16
+
+German energy-market AS2: `Profile::bdew_as2()` implements the *Regelungen
+zum Übertragungsweg* 1.11 (binding from 01.04.2027). AS2 verification moves
+to OpenSSL's CMS code with a per-preset algorithm allowlist. See the
+[migration page](https://hupe1980.github.io/asx/docs/migration/).
+
+### Wire / crypto
+
+- **`Profile::bdew_as2()`** (RzÜ 1.11 Kap. 5.3): sends RSASSA-PSS (SHA-256)
+  and AES-128-GCM `AuthEnvelopedData` (RFC 5083/5084) under RSAES-OAEP
+  SHA-256; accepts PSS (SHA-256/512) or ECDSA, AES-GCM, OAEP (SHA-256/512) or
+  ECDH with the X9.63 KDF and AES key wrap. Anything else is
+  `insufficient-message-security`, an encryption algorithm before any key is
+  used. The MDN is requested synchronous and signed (Kap. 7.5); the built-in
+  client speaks BSI TR-03116-4 TLS (Kap. 7.4). Witnessed both ways by the
+  `openssl` CLI (`tests/interop_openssl_smime_oracle.rs`).
+- **AS2 inbound under `as2()`**: SHA-1 signatures are refused
+  (`insufficient-message-security`); RSASSA-PSS, AES-GCM `AuthEnvelopedData`,
+  RSAES-OAEP (SHA-256/512) and ECDH are accepted.
+- **AS2 signer**: exactly one `SignerInfo`, naming a pinned partner
+  certificate, is required before the signature is checked (was: any
+  embedded certificate that verified, compared afterwards). Verification
+  uses `CMS_verify` (which knows RSASSA-PSS) instead of `PKCS7_verify`.
+- **Stored AS4 receipts**: a receipt without `RefToMessageId` is no longer
+  NRR (`Receipt::is_nrr()` was true for a missing reference).
+
+### API
+
+- **`Profile::bdew_as2()`** with its `build()` rules: RSA ≥ 3072, every RSA
+  certificate RSASSA-PSS-signed (Kap. 5.2), one certificate for signing and
+  decryption on each side, the 13-digit MP-ID as AS2-ID (Kap. 7.1.1), `https`
+  on port 443 (Kap. 7.4); `send_async_mdn` is refused.
+- **`SignatureAlgorithm::RsaPssSha256`** and **`KeyOp::RsaOaepSha512`**: an
+  external `Signer` or `Decrypter` implements them for the preset.
+- **`testkit::pki::KeyAlg::RsaPss3072`** (a CA that signs with RSASSA-PSS) and
+  **`TestCa::bdew_as2_party`**.
+
 ## [0.23.0] — 2026-12-16
 
 BDEW transfer rules enforced, Peppol on the G3 PKI with Message Level

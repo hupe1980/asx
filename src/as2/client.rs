@@ -124,14 +124,17 @@ pub(crate) fn session_for(config: &ClientConfig, policy: &PartnerPolicy) -> Resu
 /// The AS2 send policy view of `policy`:
 /// signed (SHA-256) and encrypted (AES-256-CBC), not compressed.
 pub(crate) fn send_view(policy: &PartnerPolicy, local_id: &str) -> As2SendPolicy {
-    let _ = &policy.profile;
     let view = As2SendPolicy {
         sign: true,
         encrypt: true,
         compress: false,
         payload_content_type: None,
         mic_algorithm: As2MicAlgorithm::Sha256,
-        encryption_cipher: SmimeCipher::Aes256Cbc,
+        encryption_cipher: if policy.profile.as2_algorithms().seals_gcm() {
+            SmimeCipher::Aes128Gcm
+        } else {
+            SmimeCipher::Aes256Cbc
+        },
         as2_from_id: local_id.to_string(),
     };
     crate::profile::probe::record("as2.send", &view);

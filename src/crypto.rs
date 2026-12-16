@@ -3,6 +3,9 @@
 pub(crate) mod alg;
 #[cfg(feature = "as2")]
 pub mod as2_smime;
+/// The CMS algorithm table AS2 signs, seals, verifies and opens with.
+#[cfg(feature = "as2")]
+pub(crate) mod cms_alg;
 #[cfg(any(feature = "as2", feature = "as4"))]
 pub mod compression;
 pub mod fingerprint;

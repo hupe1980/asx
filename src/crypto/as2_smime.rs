@@ -1,6 +1,5 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
 use openssl::pkey::PKey;
@@ -11,28 +10,26 @@ use std::borrow::Cow;
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result};
 use crate::crypto::wssec;
 
+/// What a CMS signature is verified against.
 #[derive(Debug, Clone)]
 pub struct As2SmimeVerificationOptions<'a> {
-    pub expected_signer_fingerprint_sha256: Option<&'a str>,
+    /// The certificates the signer may be (the partner's pinned signing
+    /// certificates). The `SignerInfo`'s `sid` selects exactly one of them;
+    /// a certificate carried in the message never becomes the signer.
+    pub signers: &'a [crate::keys::Certificate],
+    /// The signature algorithms the profile accepts.
+    pub algorithms: crate::crypto::cms_alg::As2Algorithms,
     /// The anchors the signer must chain to (offline; revocation is the
     /// caller's, on [`VerifiedSmimeEntity`]'s path).
     pub chain_policy: wssec::ChainPolicy<'a>,
-    /// Optional intermediate CA certificates (PEM) to supplement chain building.
-    /// Use when the partner's CMS SignedData does not embed the full intermediate
-    /// chain and the intermediate is not present in `trust_anchor_pems`.
+    /// Intermediate CA certificates (PEM) for path building.
     pub intermediate_ca_pems: &'a [String],
 }
 
 /// # Cancel Safety
 ///
-/// This function is **synchronous** and not cancel-safe.  When invoked from a
-/// `tokio::task::spawn_blocking` closure, cancelling the outer Tokio task does
-/// **not** interrupt the blocking thread — OpenSSL operations run to completion
-/// and all temporary allocations (parsed certificates, etc.)
-/// are released only when the thread finishes naturally.
-///
-/// Do not call this function directly from an async context; always dispatch via
-/// `tokio::task::spawn_blocking` or an equivalent executor thread.
+/// Synchronous and CPU-bound: run it on a blocking thread
+/// (`crate::runtime::spawn_crypto`).
 pub fn verify_smime_signed_payload(
     payload: &[u8],
     options: As2SmimeVerificationOptions<'_>,
@@ -43,224 +40,248 @@ pub fn verify_smime_signed_payload(
     result
 }
 
+fn verify_failed(detail: impl Into<String>) -> AsxError {
+    AsxError::new(
+        ErrorCode::SecurityVerificationFailed,
+        detail,
+        ErrorContext::new("as2_smime_verify"),
+    )
+}
+
+/// The signature algorithm is outside the profile's set: a policy refusal
+/// (`insufficient-message-security`), decided before any signature work.
+fn algorithm_refused(detail: impl Into<String>) -> AsxError {
+    AsxError::new(
+        ErrorCode::PolicyViolation,
+        detail,
+        ErrorContext::new("as2_smime_verify_algorithm"),
+    )
+}
+
+/// Whether `sid` names `cert` (issuer-serial or SKI).
+fn sid_names(sid: &cms::signed_data::SignerIdentifier, cert: &crate::keys::Certificate) -> bool {
+    use cms::signed_data::SignerIdentifier;
+    use der::Decode as _;
+    match sid {
+        SignerIdentifier::IssuerAndSerialNumber(ias) => {
+            cms::cert::x509::Certificate::from_der(cert.der()).is_ok_and(|parsed| {
+                let tbs = &parsed.tbs_certificate;
+                ias.issuer == tbs.issuer && ias.serial_number == tbs.serial_number
+            })
+        }
+        SignerIdentifier::SubjectKeyIdentifier(ski) => cert
+            .ski_candidates()
+            .iter()
+            .any(|c| c.as_slice() == ski.0.as_bytes()),
+    }
+}
+
+/// The fields of the one `SignerInfo` that decide who signed and how.
+struct SignerFields {
+    sid: cms::signed_data::SignerIdentifier,
+    digest_alg: cms::cert::x509::spki::AlgorithmIdentifierOwned,
+    signature_algorithm: cms::cert::x509::spki::AlgorithmIdentifierOwned,
+}
+
+/// The one `SignerInfo` of a DER `ContentInfo` carrying `SignedData`
+/// (RFC 5652 §5.1, §5.3), read field by field: the certificate and CRL
+/// sets are left to OpenSSL, because senders put duplicates and unsorted
+/// members there, which a strict `SET OF` decoder refuses.
+fn one_signer_info(der: &[u8]) -> std::result::Result<SignerFields, String> {
+    use der::asn1::AnyRef;
+    use der::{Decode as _, Encode as _, Reader as _, Tag, TagNumber, Tagged as _};
+    let bad = |what: &str| format!("the CMS SignedData does not parse: {what}");
+    let info = cms::content_info::ContentInfo::from_der(der).map_err(|e| bad(&e.to_string()))?;
+    if info.content_type != crate::crypto::cms_alg::ID_SIGNED_DATA {
+        return Err("the CMS content is not SignedData".into());
+    }
+    let fields: Vec<AnyRef<'_>> = AnyRef::from(&info.content)
+        .sequence(|reader| {
+            let mut fields = Vec::new();
+            while !reader.is_finished() {
+                fields.push(reader.decode::<AnyRef<'_>>()?);
+            }
+            Ok(fields)
+        })
+        .map_err(|e| bad(&e.to_string()))?;
+    // version, digestAlgorithms, encapContentInfo, [0] certificates,
+    // [1] crls, signerInfos: the last field is the SignerInfo SET.
+    let signer_infos = fields
+        .last()
+        .filter(|f| f.tag() == Tag::Set && fields.len() >= 4)
+        .ok_or_else(|| bad("no signerInfos"))?;
+    let mut members =
+        der::SliceReader::new(signer_infos.value()).map_err(|e| bad(&e.to_string()))?;
+    let mut infos = Vec::new();
+    while !members.is_finished() {
+        infos.push(
+            members
+                .decode::<AnyRef<'_>>()
+                .map_err(|e| bad(&e.to_string()))?,
+        );
+    }
+    let [info] = infos.as_slice() else {
+        return Err("the CMS SignedData must carry exactly one SignerInfo".into());
+    };
+    let parts: Vec<AnyRef<'_>> = info
+        .sequence(|reader| {
+            let mut parts = Vec::new();
+            while !reader.is_finished() {
+                parts.push(reader.decode::<AnyRef<'_>>()?);
+            }
+            Ok(parts)
+        })
+        .map_err(|e| bad(&e.to_string()))?;
+    // version, sid, digestAlgorithm, [0] signedAttrs OPTIONAL,
+    // signatureAlgorithm, signature, [1] unsignedAttrs OPTIONAL.
+    let signed_attrs = parts.get(3).is_some_and(|p| {
+        p.tag()
+            == Tag::ContextSpecific {
+                constructed: true,
+                number: TagNumber::N0,
+            }
+    });
+    let at = |i: usize| -> std::result::Result<Vec<u8>, String> {
+        parts
+            .get(i)
+            .ok_or_else(|| bad("a SignerInfo field is missing"))?
+            .to_der()
+            .map_err(|e| bad(&e.to_string()))
+    };
+    let decode_err = |e: der::Error| bad(&e.to_string());
+    Ok(SignerFields {
+        sid: cms::signed_data::SignerIdentifier::from_der(&at(1)?).map_err(decode_err)?,
+        digest_alg: cms::cert::x509::spki::AlgorithmIdentifierOwned::from_der(&at(2)?)
+            .map_err(decode_err)?,
+        signature_algorithm: cms::cert::x509::spki::AlgorithmIdentifierOwned::from_der(&at(
+            if signed_attrs { 4 } else { 3 },
+        )?)
+        .map_err(decode_err)?,
+    })
+}
+
 fn verify_smime_signed_payload_inner(
     payload: &[u8],
     options: As2SmimeVerificationOptions<'_>,
 ) -> Result<VerifiedSmimeEntity> {
+    use crate::crypto::cms_alg::SignatureAlg;
+
     if options.chain_policy.trust_anchor_pems.is_empty() {
-        return Err(AsxError::new(
-            ErrorCode::SecurityVerificationFailed,
+        return Err(verify_failed(
             "AS2 CMS verification requires at least one trust anchor",
-            ErrorContext::new("as2_smime_verify"),
         ));
     }
 
     let (pkcs7, detached_content) = pkcs7_from_smime(payload).map_err(|err| {
-        // Produce a richer error for RFC 5652 CMS types that some legacy AS2
-        // partners send but that the AS2 receive path does not support.
-        // Header-based detection is cheap and runs before the OpenSSL parse.
-        let cms_type_hint = match detect_smime_format(payload) {
-            SmimeFormat::AuthenticatedData => Some(
-                "CMS AuthenticatedData (smime-type=authenticated-data) is not supported \
-                 for AS2 signed/encrypted message delivery; \
-                 partner must use SignedData or EnvelopedData (RFC 5652 §5/§6)",
-            ),
-            SmimeFormat::DigestedData => Some(
-                "CMS DigestedData (smime-type=digested-data) is not supported \
-                 for AS2 signed/encrypted message delivery; \
-                 partner must use SignedData or EnvelopedData (RFC 5652 §5/§6)",
-            ),
+        // RFC 5652 types a legacy partner may send but AS2 does not carry
+        // as its signature layer.
+        let hint = match detect_smime_format(payload) {
+            SmimeFormat::AuthenticatedData => Some("CMS AuthenticatedData"),
+            SmimeFormat::DigestedData => Some("CMS DigestedData"),
             _ => None,
         };
-        AsxError::new(
-            if cms_type_hint.is_some() {
-                ErrorCode::InteropViolation
-            } else {
-                ErrorCode::SecurityVerificationFailed
-            },
-            cms_type_hint.map_or_else(
-                || format!("failed to parse S/MIME payload: {err}"),
-                |hint| hint.to_string(),
+        match hint {
+            Some(kind) => AsxError::new(
+                ErrorCode::InteropViolation,
+                format!("{kind} is not supported for AS2; use SignedData (RFC 5652 §5)"),
+                ErrorContext::new("as2_smime_verify"),
             ),
-            ErrorContext::new("as2_smime_verify"),
-        )
-    })?;
-
-    // Parse trust-anchor PEMs once. Use pre-parsed anchors from the cache
-    // when available (zero PEM parse overhead on hot path).
-    let mut trust_anchor_certs: Vec<X509>;
-    if let Some(ref pre) = options.chain_policy.pre_parsed_trust_anchors {
-        trust_anchor_certs = pre.clone(); // O(n) refcount bumps — O(1) per cert
-    } else {
-        trust_anchor_certs = Vec::new();
-        for pem in options.chain_policy.trust_anchor_pems {
-            let certs = X509::stack_from_pem(pem.as_bytes()).map_err(|err| {
-                AsxError::new(
-                    ErrorCode::SecurityVerificationFailed,
-                    format!("invalid trust-anchor certificate PEM: {err}"),
-                    ErrorContext::new("as2_smime_verify"),
-                )
-            })?;
-            trust_anchor_certs.extend(certs);
+            None => verify_failed(format!("failed to parse S/MIME payload: {err}")),
         }
-    }
-
-    // Use the pre-built X509Store from CertHandle cache when available.
-    // This avoids rebuilding the store (O(n_anchors) OpenSSL allocations) on
-    // every inbound message — the most common hot-path for AS2 receive.
-    let fresh_store: Option<openssl::x509::store::X509Store>;
-    let store: &openssl::x509::store::X509StoreRef =
-        if let Some(ref pre) = options.chain_policy.pre_built_x509_store {
-            pre
-        } else {
-            fresh_store = Some(
-                crate::crypto::anchor_store(&trust_anchor_certs, None).map_err(|err| {
-                    AsxError::new(
-                        ErrorCode::SecurityVerificationFailed,
-                        format!("failed to build the X509 trust store: {err}"),
-                        ErrorContext::new("as2_smime_verify"),
-                    )
-                })?,
-            );
-            fresh_store.as_ref().unwrap()
-        };
-
-    // Build the intermediate-certificate stack.  OpenSSL's PKCS7_verify already
-    // searches certificates embedded in the CMS SignedData structure, but it
-    // cannot find intermediates that are neither embedded nor in the trust store.
-    // Providing them here (RFC 5280 §6 chain building) lets OpenSSL complete the
-    // path for certificates issued by an intermediate CA not present in the store.
-    let mut certs = Stack::new().map_err(|err| {
-        AsxError::new(
-            ErrorCode::SecurityVerificationFailed,
-            format!("failed to initialize certificate stack: {err}"),
-            ErrorContext::new("as2_smime_verify"),
-        )
     })?;
-    for pem in options.intermediate_ca_pems {
-        let chain = X509::stack_from_pem(pem.as_bytes()).map_err(|err| {
-            AsxError::new(
-                ErrorCode::SecurityVerificationFailed,
-                format!("invalid intermediate CA certificate PEM: {err}"),
-                ErrorContext::new("as2_smime_verify"),
-            )
-        })?;
-        for cert in chain {
-            certs.push(cert).map_err(|err| {
-                AsxError::new(
-                    ErrorCode::SecurityVerificationFailed,
-                    format!("failed to add intermediate CA certificate: {err}"),
-                    ErrorContext::new("as2_smime_verify"),
-                )
+    let der = pkcs7
+        .to_der()
+        .map_err(|e| verify_failed(format!("the CMS structure cannot be encoded: {e}")))?;
+
+    // The structure first: exactly one signer, an accepted algorithm, and a
+    // configured certificate it names — before any signature operation.
+    let signer_info = one_signer_info(&der).map_err(verify_failed)?;
+    let algorithm =
+        SignatureAlg::classify(&signer_info.digest_alg, &signer_info.signature_algorithm)
+            .ok_or_else(|| {
+                algorithm_refused(format!(
+                    "signature algorithm {} with digest {} is not accepted (SHA-2 only)",
+                    signer_info.signature_algorithm.oid, signer_info.digest_alg.oid
+                ))
             })?;
-        }
+    if !options.algorithms.accepts_signature(algorithm) {
+        return Err(algorithm_refused(format!(
+            "{algorithm:?} is not accepted by the profile"
+        )));
     }
-
-    let mut verified_payload = Vec::new();
-    // PKCS7_NOINTERN: prevent certificates embedded in the inbound CMS structure
-    // from being used during chain building.  OpenSSL will only use the explicitly
-    // supplied `certs` stack and the configured `store` to construct the path.
-    // This keeps a sender from influencing chain building with embedded
-    // certificates.  The explicit `certs` stack (built from
-    // `intermediate_ca_pems`) must include any intermediate CAs required to
-    // complete the path to a configured trust anchor.
-    let verify_flags = Pkcs7Flags::NOINTERN;
-
-    pkcs7
-        .verify(
-            &certs,
-            store,
-            detached_content.as_deref(),
-            Some(&mut verified_payload),
-            verify_flags,
-        )
-        .map_err(|err| {
-            AsxError::new(
-                ErrorCode::SecurityVerificationFailed,
-                format!("CMS signature verification failed: {err}"),
-                ErrorContext::new("as2_smime_verify"),
-            )
-        })?;
-
-    // Use Pkcs7Flags::empty() for signers() so that the signer certificate can
-    // be located from the message's embedded certificates even when PKCS7_NOINTERN
-    // was used for chain-validation above.  Chain-building is already complete at
-    // this point; we only need to identify the signer for fingerprint comparison.
-    let signer_lookup_flags = Pkcs7Flags::empty();
-    let signers = pkcs7.signers(&certs, signer_lookup_flags).map_err(|err| {
-        AsxError::new(
-            ErrorCode::SecurityVerificationFailed,
-            format!("failed to inspect CMS signer certificates: {err}"),
-            ErrorContext::new("as2_smime_verify"),
-        )
-    })?;
-
-    let signer = signers.get(0).ok_or_else(|| {
-        AsxError::new(
-            ErrorCode::SecurityVerificationFailed,
-            "CMS payload does not contain signer certificates",
-            ErrorContext::new("as2_smime_verify"),
-        )
-    })?;
-    if let Ok(der) = signer.to_der() {
-        tracing::Span::current().record(
-            "signer.fingerprint",
-            crate::telemetry::fingerprint(&der).as_str(),
-        );
-    }
-
-    // A non-empty pin that does not parse fails closed; it never means
-    // "verify unpinned".
-    let expected_fingerprint = match options
-        .expected_signer_fingerprint_sha256
-        .filter(|value| !value.trim().is_empty())
-    {
-        Some(raw) => Some(
-            crate::crypto::CertFingerprint::parse(raw)
-                .map_err(|err| {
-                    AsxError::new(
-                        ErrorCode::InvalidInput,
-                        format!("malformed signer pin: {}", err.message),
-                        ErrorContext::new("as2_smime_verify"),
-                    )
-                })?
-                .as_str()
-                .to_string(),
-        ),
-        None => None,
-    };
-    if let Some(expected_fingerprint) = expected_fingerprint {
-        let digest = signer.digest(MessageDigest::sha256()).map_err(|err| {
-            AsxError::new(
-                ErrorCode::SecurityVerificationFailed,
-                format!("failed to hash signer certificate: {err}"),
-                ErrorContext::new("as2_smime_verify"),
-            )
-        })?;
-        let actual = hex_lower(&digest);
-
-        if actual != expected_fingerprint {
-            return Err(AsxError::new(
-                ErrorCode::SecurityVerificationFailed,
-                "CMS signer certificate fingerprint mismatch",
-                ErrorContext::new("as2_smime_verify"),
+    let mut named = options
+        .signers
+        .iter()
+        .filter(|cert| sid_names(&signer_info.sid, cert));
+    let signer = match (named.next(), named.next()) {
+        (Some(one), None) => one,
+        (None, _) => {
+            return Err(verify_failed(
+                "the CMS signer is not a pinned certificate of the partner",
             ));
         }
+        (Some(_), Some(_)) => {
+            return Err(verify_failed(
+                "the CMS signer identifier names more than one pinned certificate",
+            ));
+        }
+    };
+    tracing::Span::current().record(
+        "signer.fingerprint",
+        crate::telemetry::fingerprint(signer.der()).as_str(),
+    );
+
+    let fresh_store;
+    let store: &openssl::x509::store::X509StoreRef =
+        match options.chain_policy.pre_built_x509_store.as_deref() {
+            Some(store) => store,
+            None => {
+                let mut anchors = Vec::new();
+                for pem in options.chain_policy.trust_anchor_pems {
+                    anchors.extend(X509::stack_from_pem(pem.as_bytes()).map_err(|e| {
+                        verify_failed(format!("invalid trust-anchor certificate PEM: {e}"))
+                    })?);
+                }
+                fresh_store = crate::crypto::anchor_store(&anchors, None)
+                    .map_err(|e| verify_failed(format!("the X509 trust store: {e}")))?;
+                &fresh_store
+            }
+        };
+    let mut certs = Stack::new().map_err(|e| verify_failed(format!("certificate stack: {e}")))?;
+    certs
+        .push(signer.x509().clone())
+        .map_err(|e| verify_failed(format!("certificate stack: {e}")))?;
+    for pem in options.intermediate_ca_pems {
+        for cert in X509::stack_from_pem(pem.as_bytes())
+            .map_err(|e| verify_failed(format!("invalid intermediate CA certificate PEM: {e}")))?
+        {
+            certs
+                .push(cert)
+                .map_err(|e| verify_failed(format!("certificate stack: {e}")))?;
+        }
     }
 
-    let signer_der = signer.to_der().ok();
-    // The path PKCS7_verify validated, for the caller's revocation check
-    // (every non-anchor certificate, not only the signer).
-    let signer_path = signer_path(store, signer, &certs)?;
+    // CMS_verify (PKCS7_verify cannot verify RSASSA-PSS). NOINTERN: the
+    // signer comes from `certs`, never from the message.
+    let mut cms = openssl::cms::CmsContentInfo::from_der(&der)
+        .map_err(|e| verify_failed(format!("failed to parse the CMS structure: {e}")))?;
+    let mut verified_payload = Vec::new();
+    cms.verify(
+        Some(&certs),
+        Some(store),
+        detached_content.as_deref(),
+        Some(&mut verified_payload),
+        openssl::cms::CMSOptions::NOINTERN | openssl::cms::CMSOptions::BINARY,
+    )
+    .map_err(|err| verify_failed(format!("CMS signature verification failed: {err}")))?;
 
-    // For a detached (`multipart/signed`) signature OpenSSL hands back the exact
-    // octets that were signed; for opaque `signed-data` it writes the
-    // encapsulated content into `verified_payload`.  Either way this is the MIME
-    // entity RFC 4130 §7.3.1 requires the MIC to be computed over — return it
-    // instead of discarding it.
+    let signer_path = signer_path(store, signer.x509(), &certs)?;
+    // Detached: the exact octets that were signed. Opaque: the encapsulated
+    // content. Either way the MIME entity RFC 4130 §7.3.1 computes the MIC
+    // over.
     let entity = detached_content.unwrap_or(verified_payload);
     let mut verified = VerifiedSmimeEntity::from_entity_bytes(entity);
-    verified.signer_der = signer_der;
+    verified.signer_der = Some(signer.der().to_vec());
     verified.signer_path = signer_path;
     Ok(verified)
 }
@@ -464,16 +485,6 @@ fn header_value(headers: &[u8], wanted_lower: &str) -> Result<Option<String>> {
     Ok(first)
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
 /// `Pkcs7::from_smime` that cannot panic: the `openssl` crate unwraps the
 /// UTF-8 decoding of OpenSSL's error data, and the MIME parser puts octets
 /// of hostile input there. Such input is unparseable, not a crash.
@@ -587,7 +598,8 @@ fn sign_smime_message_inner(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SmimeFormat {
-    /// `application/pkcs7-mime; smime-type=enveloped-data` — encrypted.
+    /// `application/pkcs7-mime; smime-type=enveloped-data` or
+    /// `authEnveloped-data` — encrypted.
     Enveloped,
     /// `application/pkcs7-mime; smime-type=signed-data` — opaque signed.
     OpaqueSignedData,
@@ -620,7 +632,9 @@ pub fn detect_smime_format(payload: &[u8]) -> SmimeFormat {
     let lower = header_str.to_ascii_lowercase();
     let header_hint = if lower.contains("multipart/signed") {
         SmimeFormat::MultipartSigned
-    } else if lower.contains("smime-type=enveloped-data") {
+    } else if lower.contains("smime-type=enveloped-data")
+        || lower.contains("smime-type=authenveloped-data")
+    {
         SmimeFormat::Enveloped
     } else if lower.contains("smime-type=signed-data") {
         SmimeFormat::OpaqueSignedData
@@ -657,78 +671,6 @@ fn detect_smime_format_from_pkcs7(payload: &[u8]) -> Option<SmimeFormat> {
     }
 }
 
-/// Decrypt an AS2 S/MIME `EnvelopedData` payload (RFC 5751 §3.3).
-///
-/// # Arguments
-/// - `payload`            — Raw MIME bytes with `Content-Type: application/pkcs7-mime;
-///                          smime-type=enveloped-data`.
-/// - `recipient_cert_pem` — PEM-encoded X.509 certificate matching the decryption key.
-/// - `recipient_key_pem`  — PEM-encoded PKCS#8 / PKCS#1 private key.
-///
-/// # Returns
-/// The decrypted inner MIME message bytes.
-///
-/// # Errors
-/// Returns [`crate::core::ErrorCode::DecryptionFailed`] on parse or decryption failure.
-pub fn decrypt_smime_enveloped_payload(
-    payload: &[u8],
-    recipient_cert_pem: &[u8],
-    recipient_key_pem: &[u8],
-) -> Result<Vec<u8>> {
-    let span = tracing::debug_span!(
-        target: "asx",
-        "asx.decrypt",
-        algorithm = "cms-enveloped-data",
-        outcome = tracing::field::Empty,
-    );
-    let result = span
-        .in_scope(|| decrypt_smime_enveloped_inner(payload, recipient_cert_pem, recipient_key_pem));
-    crate::telemetry::child_outcome(&span, &result);
-    result
-}
-
-fn decrypt_smime_enveloped_inner(
-    payload: &[u8],
-    recipient_cert_pem: &[u8],
-    recipient_key_pem: &[u8],
-) -> Result<Vec<u8>> {
-    use openssl::pkey::PKey;
-
-    let (pkcs7, _) = pkcs7_from_smime(payload).map_err(|err| {
-        AsxError::new(
-            ErrorCode::DecryptionFailed,
-            format!("failed to parse S/MIME EnvelopedData structure: {err}"),
-            ErrorContext::new("as2_smime_decrypt"),
-        )
-    })?;
-
-    let pkey = PKey::private_key_from_pem(recipient_key_pem).map_err(|err| {
-        AsxError::new(
-            ErrorCode::DecryptionFailed,
-            format!("failed to parse AS2 decryption private key: {err}"),
-            ErrorContext::new("as2_smime_decrypt"),
-        )
-    })?;
-
-    let cert = X509::from_pem(recipient_cert_pem).map_err(|err| {
-        AsxError::new(
-            ErrorCode::DecryptionFailed,
-            format!("failed to parse AS2 decryption certificate: {err}"),
-            ErrorContext::new("as2_smime_decrypt"),
-        )
-    })?;
-
-    pkcs7
-        .decrypt(&pkey, &cert, Pkcs7Flags::empty())
-        .map_err(|err| {
-            AsxError::new(
-                ErrorCode::DecryptionFailed,
-                format!("AS2 S/MIME EnvelopedData decryption failed: {err}"),
-                ErrorContext::new("as2_smime_decrypt"),
-            )
-        })
-}
-
 // ── Encryption ──────────────────────────────────────────────────────────────
 
 /// Symmetric cipher used for S/MIME (CMS EnvelopedData) encryption.
@@ -738,9 +680,12 @@ fn decrypt_smime_enveloped_inner(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum SmimeCipher {
-    /// AES-256-CBC (default). Required in strict mode.
+    /// AES-256-CBC `EnvelopedData` under RSAES-PKCS1-v1_5 (`Profile::as2()`).
     #[default]
     Aes256Cbc,
+    /// AES-128-GCM `AuthEnvelopedData` under RSAES-OAEP SHA-256
+    /// (`Profile::bdew_as2()`, RzÜ 1.11 Kap. 5.3).
+    Aes128Gcm,
 }
 
 pub fn encrypt_smime_message_preparsed(
@@ -748,23 +693,34 @@ pub fn encrypt_smime_message_preparsed(
     recipient_cert: &X509Ref,
     cipher: SmimeCipher,
 ) -> Result<Vec<u8>> {
-    let algorithm = match cipher {
-        SmimeCipher::Aes256Cbc => "aes256-cbc",
-    };
-    tracing::debug_span!(target: "asx", "asx.encrypt", algorithm, key_transport = "rsa")
-        .in_scope(|| encrypt_smime_message_inner(payload, recipient_cert, cipher))
+    match cipher {
+        SmimeCipher::Aes256Cbc => tracing::debug_span!(
+            target: "asx",
+            "asx.encrypt",
+            algorithm = "aes256-cbc",
+            key_transport = "rsa"
+        )
+        .in_scope(|| encrypt_smime_message_inner(payload, recipient_cert)),
+        SmimeCipher::Aes128Gcm => tracing::debug_span!(
+            target: "asx",
+            "asx.encrypt",
+            algorithm = "aes128-gcm",
+            key_transport = "rsa-oaep"
+        )
+        .in_scope(|| {
+            crate::as2::cms_seal::seal(payload, recipient_cert).map_err(|detail| {
+                AsxError::new(
+                    ErrorCode::SecurityVerificationFailed,
+                    format!("failed to create the AuthEnvelopedData: {detail}"),
+                    ErrorContext::new("as2_smime_encrypt"),
+                )
+            })
+        }),
+    }
 }
 
-fn encrypt_smime_message_inner(
-    payload: &[u8],
-    recipient_cert: &X509Ref,
-    cipher: SmimeCipher,
-) -> Result<Vec<u8>> {
-    use openssl::symm::Cipher;
-
-    let openssl_cipher = match cipher {
-        SmimeCipher::Aes256Cbc => Cipher::aes_256_cbc(),
-    };
+fn encrypt_smime_message_inner(payload: &[u8], recipient_cert: &X509Ref) -> Result<Vec<u8>> {
+    let openssl_cipher = openssl::symm::Cipher::aes_256_cbc();
 
     let mut recipients = Stack::new().map_err(|err| {
         AsxError::new(
@@ -963,7 +919,9 @@ mod tests {
         builder
             .append_extension(BasicConstraints::new().critical().build().expect("bc"))
             .expect("bc ext");
-        builder.sign(&pkey, MessageDigest::sha256()).expect("sign");
+        builder
+            .sign(&pkey, openssl::hash::MessageDigest::sha256())
+            .expect("sign");
         let cert = builder.build();
         (
             cert.to_pem().expect("cert pem"),
@@ -972,28 +930,83 @@ mod tests {
     }
 
     #[test]
-    fn as2_verify_with_malformed_pin_fails() {
+    fn only_a_configured_certificate_can_be_the_signer() {
         let (cert_pem, key_pem) = self_signed_rsa_pair("as2-pin");
+        let (other_pem, _) = self_signed_rsa_pair("as2-other");
         let entity = b"Content-Type: text/plain\r\n\r\nhello";
+        // The message embeds its signer; NOINTERN never takes it from there.
         let signed = sign_smime_message(entity, &key_pem, &cert_pem).expect("sign");
-        // PKCS7_NOINTERN: the signer certificate is supplied explicitly.
-        let anchors = vec![String::from_utf8(cert_pem).expect("utf8")];
-        let options = |pin: Option<&'static str>| As2SmimeVerificationOptions {
-            expected_signer_fingerprint_sha256: pin,
-            chain_policy: wssec::ChainPolicy {
-                trust_anchor_pems: &anchors,
-                require_chain_validation: true,
-                pre_parsed_trust_anchors: None,
-                pre_built_x509_store: None,
-            },
-            intermediate_ca_pems: &anchors,
+        let anchors = vec![String::from_utf8(cert_pem.clone()).expect("utf8")];
+        let verify = |signer: &[u8]| {
+            let signers = [crate::keys::Certificate::from_pem(signer).expect("cert")];
+            verify_smime_signed_payload(
+                &signed,
+                As2SmimeVerificationOptions {
+                    signers: &signers,
+                    algorithms: crate::crypto::cms_alg::As2Algorithms::Rfc4130,
+                    chain_policy: wssec::ChainPolicy {
+                        trust_anchor_pems: &anchors,
+                        require_chain_validation: true,
+                        pre_parsed_trust_anchors: None,
+                        pre_built_x509_store: None,
+                    },
+                    intermediate_ca_pems: &[],
+                },
+            )
         };
+        verify(&cert_pem).expect("the configured signer verifies");
+        let err = verify(&other_pem).expect_err("another certificate is not the signer");
+        assert!(
+            err.message.contains("not a pinned certificate"),
+            "{}",
+            err.message
+        );
+    }
 
-        // Control: the signature verifies unpinned.
-        verify_smime_signed_payload(&signed, options(None)).expect("unpinned verify");
-
-        let err = verify_smime_signed_payload(&signed, options(Some("zz-not-a-pin")))
-            .expect_err("a malformed pin must fail, not verify unpinned");
-        assert!(err.message.contains("malformed"), "{}", err.message);
+    /// SR-005: a second `SignerInfo` is refused before any signature is
+    /// verified.
+    #[test]
+    fn two_signer_infos_are_refused() {
+        use der::{Decode as _, Encode as _};
+        let (cert_pem, key_pem) = self_signed_rsa_pair("as2-two");
+        let signed = sign_smime_message(b"Content-Type: text/plain\r\n\r\nhi", &key_pem, &cert_pem)
+            .expect("sign");
+        let der = pkcs7_from_smime(&signed)
+            .expect("pkcs7")
+            .0
+            .to_der()
+            .expect("der");
+        assert!(one_signer_info(&der).is_ok());
+        // Re-encode the SignedData with its SignerInfo twice, the copy's
+        // signature changed (the certificate SET stays as OpenSSL wrote it).
+        use der::asn1::{Any, AnyRef};
+        use der::{Reader as _, Tag};
+        let info = cms::content_info::ContentInfo::from_der(&der).expect("content info");
+        let fields: Vec<Vec<u8>> = AnyRef::from(&info.content)
+            .sequence(|reader| {
+                let mut fields = Vec::new();
+                while !reader.is_finished() {
+                    fields.push(reader.decode::<AnyRef<'_>>()?.to_der()?);
+                }
+                Ok(fields)
+            })
+            .expect("fields");
+        let (set, rest) = fields.split_last().expect("signerInfos");
+        let member = AnyRef::from_der(set).expect("set").value().to_vec();
+        let mut copy = member.clone();
+        *copy.last_mut().expect("signature") ^= 1;
+        let set = Any::new(Tag::Set, [member, copy].concat())
+            .expect("set")
+            .to_der()
+            .expect("der");
+        let body: Vec<u8> = rest.iter().flatten().copied().chain(set).collect();
+        let two = cms::content_info::ContentInfo {
+            content_type: info.content_type,
+            content: Any::new(Tag::Sequence, body).expect("seq"),
+        }
+        .to_der()
+        .expect("der");
+        let err = one_signer_info(&two).err().expect("refused");
+        assert!(err.contains("exactly one SignerInfo"), "{err}");
     }
 }

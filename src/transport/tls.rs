@@ -9,6 +9,9 @@
 //!   Brainpool in TLS 1.3 (RFC 8734) exists from OpenSSL 3.2; below that the
 //!   policy caps at TLS 1.2, because a TLS 1.3 handshake with a Brainpool
 //!   certificate has no signature scheme and fails instead of downgrading.
+//! - **`bdew_as2()`** (RzÜ 1.11 Kap. 7.4; BSI TR-03116-4 Kap. 2): TLS ≥ 1.2,
+//!   the ECDHE-ECDSA and ECDHE-RSA AES-GCM suites, Brainpool groups first,
+//!   the platform's roots.
 //! - **Every other profile**: TLS ≥ 1.2 with OpenSSL's defaults and the
 //!   platform's roots.
 //!
@@ -41,6 +44,14 @@ const BDEW_SIGALGS_TLS12: &str =
 const BDEW_SIGALGS_TLS13: &str = "ecdsa_brainpoolP256r1tls13_sha256:\
                                   ecdsa_brainpoolP384r1tls13_sha384:\
                                   ecdsa_brainpoolP512r1tls13_sha512";
+/// TR-03116-4 Kap. 2.1.1 (Tabelle 1): ECDHE with AES-GCM, for ECDSA and RSA
+/// server certificates.
+const TR4_TLS12_CIPHERS: &str = "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:\
+                                 ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384";
+/// TR-03116-4 Kap. 2.1.2 (Tabelle 5, 8): Brainpool first, then the NIST
+/// curves.
+const TR4_GROUPS_TLS12: &str =
+    "brainpoolP256r1:brainpoolP384r1:brainpoolP512r1:prime256v1:secp384r1:secp521r1";
 /// OpenSSL 3.2.0: the first release with RFC 8734.
 const OPENSSL_3_2: i64 = 0x3020_0000;
 /// ALPN: HTTP/2, then HTTP/1.1 (RFC 7301 wire format).
@@ -52,6 +63,8 @@ const ALPN: &[u8] = b"\x02h2\x08http/1.1";
 pub(crate) enum TlsPolicy {
     /// BDEW: TR-03116-3, trust only these anchors (the SM-PKI root).
     Bdew { anchors: Vec<Certificate> },
+    /// `bdew_as2()`: TR-03116-4 suites and groups, the platform's roots.
+    Tr03116_4,
     /// Everything else: the platform's roots.
     Platform,
 }
@@ -63,6 +76,7 @@ impl std::fmt::Debug for TlsPolicy {
                 .debug_struct("Bdew")
                 .field("anchors", &anchors.len())
                 .finish(),
+            TlsPolicy::Tr03116_4 => f.write_str("Tr03116_4"),
             TlsPolicy::Platform => f.write_str("Platform"),
         }
     }
@@ -75,7 +89,7 @@ impl TlsPolicy {
     pub(crate) fn hostname_flags(&self) -> X509CheckFlags {
         match self {
             TlsPolicy::Bdew { .. } => X509CheckFlags::NO_WILDCARDS,
-            TlsPolicy::Platform => X509CheckFlags::NO_PARTIAL_WILDCARDS,
+            TlsPolicy::Tr03116_4 | TlsPolicy::Platform => X509CheckFlags::NO_PARTIAL_WILDCARDS,
         }
     }
 
@@ -161,6 +175,25 @@ pub(crate) fn connector(
                     .map_err(|e| ssl_err("trust anchor", e))?;
             }
         }
+        TlsPolicy::Tr03116_4 => {
+            builder
+                .set_cipher_list(TR4_TLS12_CIPHERS)
+                .map_err(|e| ssl_err("TR-03116-4 TLS 1.2 suites", e))?;
+            builder
+                .set_ciphersuites(BDEW_TLS13_SUITES)
+                .map_err(|e| ssl_err("TR-03116-4 TLS 1.3 suites", e))?;
+            let groups = if brainpool_tls13() {
+                format!("{TR4_GROUPS_TLS12}:{BDEW_GROUPS_TLS13}")
+            } else {
+                TR4_GROUPS_TLS12.to_string()
+            };
+            builder
+                .set_groups_list(&groups)
+                .map_err(|e| ssl_err("TR-03116-4 groups", e))?;
+            for root in platform_roots() {
+                let _ = store.add_cert(root.clone());
+            }
+        }
         TlsPolicy::Platform => {
             for root in platform_roots() {
                 // A duplicate in the platform store is not an error.
@@ -209,6 +242,7 @@ mod tests {
             anchors: Vec::new(),
         };
         connector(&policy, None, true).expect("BDEW policy");
+        connector(&TlsPolicy::Tr03116_4, None, true).expect("TR-03116-4 policy");
         connector(&TlsPolicy::Platform, None, true).expect("platform policy");
     }
 
@@ -223,5 +257,81 @@ mod tests {
                 .hostname_flags()
                 .contains(X509CheckFlags::NO_WILDCARDS)
         );
+    }
+
+    /// SR-006: the TR-03116-4 client completes a handshake only with
+    /// TLS ≥ 1.2 and an ECDHE AES-GCM suite.
+    #[test]
+    fn tr03116_4_negotiates_only_ecdhe_aes_gcm_from_tls_1_2() {
+        use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
+        let key =
+            openssl::pkey::PKey::from_rsa(openssl::rsa::Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "tr4").unwrap();
+        let name = name.build();
+        let mut b = X509::builder().unwrap();
+        b.set_version(2).unwrap();
+        b.set_subject_name(&name).unwrap();
+        b.set_issuer_name(&name).unwrap();
+        b.set_pubkey(&key).unwrap();
+        b.set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        b.set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        b.sign(&key, openssl::hash::MessageDigest::sha256())
+            .unwrap();
+        let cert = b.build();
+        let client = connector(&TlsPolicy::Tr03116_4, None, false).unwrap();
+        // The server's (version, TLS 1.2 cipher list); the cipher the client
+        // ends up with, or none.
+        let handshake = |max: SslVersion, min: SslVersion, ciphers: &str| -> Option<String> {
+            let mut server = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
+            server.set_private_key(&key).unwrap();
+            server.set_certificate(&cert).unwrap();
+            server.set_min_proto_version(Some(min)).unwrap();
+            server.set_max_proto_version(Some(max)).unwrap();
+            server.set_security_level(0);
+            server.set_cipher_list(ciphers).unwrap();
+            let server = server.build();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let thread = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = server.accept(stream);
+            });
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            let mut config = client.configure().unwrap();
+            config.set_verify(SslVerifyMode::NONE);
+            let result = config
+                .verify_hostname(false)
+                .connect("tr4", stream)
+                .ok()
+                .and_then(|s| s.ssl().current_cipher().map(|c| c.name().to_string()));
+            thread.join().unwrap();
+            result
+        };
+        let tls12 = SslVersion::TLS1_2;
+        assert_eq!(
+            handshake(tls12, tls12, "ECDHE-RSA-AES128-GCM-SHA256").as_deref(),
+            Some("ECDHE-RSA-AES128-GCM-SHA256")
+        );
+        assert_eq!(
+            handshake(tls12, tls12, "ECDHE-RSA-AES128-SHA256"),
+            None,
+            "CBC"
+        );
+        assert_eq!(
+            handshake(tls12, tls12, "AES128-GCM-SHA256"),
+            None,
+            "no ECDHE"
+        );
+        let tls11 = SslVersion::TLS1_1;
+        assert_eq!(
+            handshake(tls11, tls11, "ECDHE-RSA-AES128-SHA:@SECLEVEL=0"),
+            None,
+            "TLS 1.1"
+        );
+        let tls13 = SslVersion::TLS1_3;
+        assert!(handshake(tls13, tls13, "ECDHE-RSA-AES128-GCM-SHA256").is_some());
     }
 }

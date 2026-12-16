@@ -69,6 +69,9 @@ pub enum KeyAlg {
     Rsa2048,
     /// RSA 3072.
     Rsa3072,
+    /// RSA 3072 restricted to RSASSA-PSS (`id-RSASSA-PSS` key): a CA with it
+    /// signs certificates with RSASSA-PSS (RzÜ 1.11 Kap. 5.2).
+    RsaPss3072,
     /// NIST P-256.
     EcP256,
     /// BSI brainpoolP256r1 (BDEW AS4-Profil).
@@ -84,6 +87,13 @@ impl KeyAlg {
         match self {
             Self::Rsa2048 => PKey::from_rsa(Rsa::generate(2048).expect("rsa 2048")).expect("pkey"),
             Self::Rsa3072 => PKey::from_rsa(Rsa::generate(3072).expect("rsa 3072")).expect("pkey"),
+            Self::RsaPss3072 => {
+                let mut ctx =
+                    openssl::pkey_ctx::PkeyCtx::new_id(openssl::pkey::Id::RSA_PSS).expect("ctx");
+                ctx.keygen_init().expect("keygen");
+                ctx.set_rsa_keygen_bits(3072).expect("bits");
+                ctx.keygen().expect("rsa-pss 3072")
+            }
             Self::EcP256 => ec_key(Nid::X9_62_PRIME256V1),
             Self::EcBrainpoolP256r1 => ec_key(Nid::BRAINPOOL_P256R1),
             Self::EcP384 => ec_key(Nid::SECP384R1),
@@ -547,6 +557,23 @@ impl TestCa {
         }
     }
 
+    /// A German energy-market AS2 party for `Profile::bdew_as2()`: one
+    /// RSA 3072 certificate for signing and decryption (RzÜ 1.11 Kap. 5.2
+    /// „Kombizertifikat"), the MP-ID as CN. Issue from a
+    /// [`KeyAlg::RsaPss3072`] CA so the certificate is RSASSA-PSS-signed.
+    pub fn bdew_as2_party(&self, mp_id: &str) -> TestParty {
+        let pair = self.issue(mp_id, KeyAlg::Rsa3072);
+        TestParty {
+            endpoint: None,
+            id: mp_id.to_string(),
+            party_type: None,
+            signing: pair.clone(),
+            encryption: pair,
+            tls: self.issue(&format!("{mp_id} tls"), KeyAlg::Rsa3072),
+            anchor_pem: self.root_pem(),
+        }
+    }
+
     /// An AS2 party: one RSA 2048 pair for signing and decryption.
     pub fn as2_party(&self, as2_id: &str) -> TestParty {
         let pair = self.issue(as2_id, KeyAlg::Rsa2048);
@@ -801,17 +828,32 @@ impl TestCa {
     }
 
     fn signature_algorithm(&self) -> Vec<u8> {
-        if self.inner.key.ec_key().is_ok() {
+        if self.inner.key.id() == openssl::pkey::Id::RSA_PSS {
+            // RSASSA-PSS, SHA-256, MGF1-SHA-256, salt 32 (RFC 4055 §3.1).
+            der::RSASSA_PSS_SHA256.to_vec()
+        } else if self.inner.key.ec_key().is_ok() {
             der::seq(&[&der::oid(der::ECDSA_WITH_SHA256)])
         } else {
             der::seq(&[&der::oid(der::SHA256_WITH_RSA), &der::NULL])
         }
     }
 
-    /// SHA-256 with the CA key (PKCS#1 v1.5 or DER ECDSA), as X.509 signs.
+    /// SHA-256 with the CA key (PKCS#1 v1.5, RSASSA-PSS or DER ECDSA), as
+    /// X.509 signs.
     fn sign(&self, tbs: &[u8]) -> Vec<u8> {
         let mut signer =
             openssl::sign::Signer::new(MessageDigest::sha256(), &self.inner.key).expect("signer");
+        if self.inner.key.id() == openssl::pkey::Id::RSA_PSS {
+            signer
+                .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+                .expect("pss");
+            signer
+                .set_rsa_mgf1_md(MessageDigest::sha256())
+                .expect("mgf1");
+            signer
+                .set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::DIGEST_LENGTH)
+                .expect("salt");
+        }
         signer.sign_oneshot_to_vec(tbs).expect("sign")
     }
 }

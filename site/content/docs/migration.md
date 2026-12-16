@@ -1,7 +1,17 @@
 +++
 title = "Migrating"
-description = "Upgrading asx: every wire change and API replacement from 0.15 to 0.23, grouped by task."
+description = "Upgrading asx: every wire change and API replacement from 0.15 to 0.24, grouped by task."
 +++
+
+## 0.23 to 0.24: German energy-market AS2
+
+| Change | 0.23 | 0.24 | Consequence |
+|---|---|---|---|
+| **`Profile::bdew_as2()`** | | RzÜ 1.11 preset: RSASSA-PSS, AES-128-GCM `AuthEnvelopedData`, RSAES-OAEP, MP-ID as AS2-ID, https on 443, TR-03116-4 TLS | issue RSA-3072 certificates signed with RSASSA-PSS, one per side |
+| **AS2 inbound algorithms (`as2()`)** | what OpenSSL's PKCS#7 code verified; AES-CBC under RSA PKCS#1 v1.5 or OAEP-SHA-256 | SHA-1 refused (`insufficient-message-security`); RSASSA-PSS, AES-GCM `AuthEnvelopedData`, RSAES-OAEP and ECDH accepted | a partner still signing with SHA-1 must move to SHA-2 |
+| **AS2 signer** | any embedded certificate that verified, then compared with the pins | exactly one `SignerInfo`, naming a pinned certificate, before the signature is checked | |
+| **Stored AS4 receipt without `RefToMessageId`** | `is_nrr()` true | `is_nrr()` false | evidence must name the message |
+| **`SignatureAlgorithm::RsaPssSha256`, `KeyOp::RsaOaepSha512`** | | new variants | an external `Signer`/`Decrypter` matching exhaustively adds them |
 
 ## 0.22 to 0.23: BDEW transfer rules, Peppol G3 and MLS, stored evidence
 

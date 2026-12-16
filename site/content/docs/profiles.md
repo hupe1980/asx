@@ -16,6 +16,7 @@ no method that loosens a value: pick the preset your network publishes.
 | Peppol AS4 Profile 2.0.3 | `Profile::peppol()` | AS4 |
 | eDelivery AS4 1.15 Common Profile | `Profile::edelivery_1_15()` | AS4 |
 | ENTSOG AS4 Usage Profile 3.6 | `Profile::entsog()` | AS4 |
+| German energy market (MaKo, Redispatch 2.0) over AS2: *Regelungen zum Übertragungsweg* 1.11, binding from 01.04.2027 | `Profile::bdew_as2()` | AS2 |
 | AS2 (RFC 4130) | `Profile::as2()` | AS2 |
 
 `build()` refuses an AS2 preset on `As4::builder` and vice versa.
@@ -26,7 +27,8 @@ Sources: **B** BDEW AS4-Profil 1.2 (01.04.2026); **RzÜ** Regelungen zum
 Übertragungsweg AS4 2.6; **TR** BSI TR-03116-3; **P** Peppol AS4 Profile
 2.0.3; **E** eDelivery AS4 1.15; **G4** ENTSOG AS4 Usage Profile 4.0;
 **G-FAQ** ENTSOG AS4 FAQ 2025 §2.4 (rows citing G4 hold for 3.6 too); **AS4** OASIS AS4 Profile 1.0;
-**R4130** RFC 4130. Each preset's rustdoc carries the same table.
+**R4130** RFC 4130; **RzÜ 1.11** Regelungen zum Übertragungsweg 1.11; **TR-4** BSI
+TR-03116-4 (2025). Each preset's rustdoc carries the same table.
 
 ### AS4 presets
 
@@ -87,7 +89,8 @@ receipt or MDN signer.
 
 | Setting | Value |
 |---|---|
-| Outbound | signed (SHA-256, RFC 5751/5754) and encrypted (AES-256-CBC), not compressed (R4130 §2.4) |
+| Outbound | signed (RSA PKCS#1 v1.5 or ECDSA, SHA-256; RFC 5751/5754) and encrypted (AES-256-CBC `EnvelopedData`, RSA PKCS#1 v1.5 key transport), not compressed (R4130 §2.4) |
+| Inbound algorithms | any SHA-2 signature (RSA PKCS#1 v1.5, RSASSA-PSS, ECDSA); AES-CBC `EnvelopedData` or AES-GCM `AuthEnvelopedData`; RSA PKCS#1 v1.5, RSAES-OAEP (SHA-256/512) or ECDH key management. SHA-1 is refused: `insufficient-message-security` |
 | MDN request | synchronous unless `send_async_mdn`, signed, `signed-receipt-micalg=sha-256` (R4130 §7.3) |
 | MDN verification | signed by a pinned partner certificate (absent only with `Quirk::UnsignedMdn`); `Original-Message-ID` = the sent id; MIC = the computed MIC; disposition `processed`, warnings allowed (R4130 §7.3.1, §7.4.3, §7.5) |
 | Inbound | must be signed and encrypted, else `processed/error: insufficient-message-security` (R4130 §7.5.3); compressed accepted |
@@ -96,6 +99,20 @@ receipt or MDN signer.
 | Inbound asynchronous-MDN request | answered synchronously |
 | Senders | configured partners with pinned certificates |
 | Signer key | RSA ≥ 2048 or EC P-256/P-384 |
+
+### `bdew_as2()`
+
+| Setting | Value |
+|---|---|
+| Signature | RSASSA-PSS, SHA-256, MGF1-SHA-256, salt 32, the MDN too (RzÜ 1.11 Kap. 5.3; RFC 4056) |
+| Encryption | AES-128-GCM `AuthEnvelopedData`, `smime-type=authEnveloped-data` (RFC 5083/5084); key transport RSAES-OAEP SHA-256 (Kap. 5.3; RFC 8017) |
+| Inbound algorithms | RSASSA-PSS (SHA-256/512) or ECDSA; AES-GCM; RSAES-OAEP (SHA-256/512) or ECDH with the X9.63 KDF and AES key wrap (Kap. 5.3: ECC is received, never sent). Anything else is `insufficient-message-security`, an encryption algorithm before any key is used |
+| Keys | RSA ≥ 3072; a decrypter may also be EC (brainpoolP256/384/512r1, P-256/384/521) for ECDH; a partner may sign with ECDSA (Kap. 5.3, TR-4 Kap. 4) |
+| Certificates | every RSA certificate, local and partner, signed with RSASSA-PSS; one certificate signs and decrypts („Kombizertifikat"): the signing certificate is also a decryption certificate, the partner's encryption certificate one of its signing certificates (Kap. 5.2, 7.2) |
+| AS2-ID | the 13-digit MP-ID, local and partner (Kap. 7.1.1) |
+| Endpoint and TLS | `https` on port 443; the built-in client: TLS 1.2/1.3, ECDHE with AES-GCM, Brainpool groups first, the platform's roots (Kap. 7.4; TR-4 Kap. 2) |
+| MDN | requested synchronous and signed (`signed-receipt-protocol=required`), MIC SHA-256; `send_async_mdn` is refused (Kap. 7.5) |
+| Senders | configured partners with pinned certificates |
 
 ## Tightening
 
@@ -152,6 +169,7 @@ section (tested in `tests/build_rejections.rs`).
 | Partners | endpoint not `https`, unparseable or carrying userinfo; an endpoint without an encryption certificate (except BDEW, where the path switch needs none); a registered partner without a signing certificate (eDelivery, ENTSOG, AS2); a certificate key type the profile does not allow; an expired or not-yet-valid certificate; two partners with the same (type, id); a partner id equal to the local id |
 | BDEW partners | a signing certificate (current or rollover) on the encryption certificate's key (B Kap. 2.3.4.4); a signing or encryption certificate whose subject OU does not carry the partner's MP-ID, or which does not carry exactly one URI subjectAltName (RzÜ AS4 2.6 Kap. 5.2); an endpoint that is not the encryption certificate's URI (Kap. 2; compared with scheme and host case-insensitive and the default port dropped) or names an IP address (Kap. 3) |
 | Peppol partners | a signing certificate whose CN is not the partner id |
+| `bdew_as2()` | an RSA key below 3072 bits; an RSA certificate (local or partner) not signed with RSASSA-PSS (RzÜ 1.11 Kap. 5.2); a local or partner AS2-ID that is not a 13-digit MP-ID (Kap. 7.1.1); a partner endpoint not `https` on port 443 (Kap. 7.4); a signing certificate that is not also a decryption certificate, or a partner encryption certificate that is not one of its signing certificates (Kap. 5.2) |
 | Transport | a TLS identity the linked OpenSSL cannot load or whose key does not match its certificate; a `Builder::resolve` host given twice or not a host name; a pin while a custom `HttpClient` is set |
 | Other | `max_message_bytes` zero or above the ceiling; a profile of the other protocol; a quirk of the other protocol; an AS2 id that is not 1–128 printable ASCII characters (RFC 4130 §6.2); no HTTP client with `http-client` off |
 

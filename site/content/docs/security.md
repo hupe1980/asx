@@ -91,6 +91,8 @@ entity when RFC 5402-compressed.
 | A receipt that is unsigned, from an unpinned signer, for another message, or with NRR digests that differ | `Indeterminate` | `tests/as4_send.rs`: `unsigned_receipt_is_indeterminate`, `receipt_from_an_unpinned_signer_is_indeterminate`, `receipt_for_another_message_is_indeterminate`, `tampered_receipt_digest_is_indeterminate`; `tests/as4_receipt_verification.rs::nrr_missing_a_reference_is_indeterminate` |
 | An MDN with a wrong MIC, a wrong `Original-Message-ID`, another signer, or no signature without the quirk | `Indeterminate` | `tests/as2_send.rs`: `wrong_mic_is_indeterminate`, `wrong_original_message_id_is_indeterminate`, `mdn_signed_by_another_certificate_is_indeterminate`, `unsigned_mdn_is_indeterminate_without_the_quirk`, `unsigned_mdn_quirk_still_refuses_a_failing_signature` |
 | ECDSA signature value that is DER or the wrong length | refused naming the lengths (XMLDSig 1.1 §6.4.3) | `tests/wssec_ecdsa_signature_value.rs::wrong_length_rejected`, `ecdsa_receipt_verifies_as_nrr_evidence_and_der_is_rejected` |
+| AS2 algorithms outside the preset's allowlist (SHA-1 everywhere; under `bdew_as2()` also PKCS#1 v1.5, AES-CBC) | `insufficient-message-security`; an encryption algorithm before any key is used, a signature algorithm before the signature is verified | `tests/as2_bdew.rs::the_legacy_set_is_insufficient_message_security_without_a_key_operation`; `bdew_as2_refuses_a_pkcs1_signature_and_a_pkcs1_key_transport` |
+| An AS2 signature with more than one `SignerInfo`, or a signer that is not a pinned certificate | `authentication-failed`, before any signature is checked | `two_signer_infos_are_refused`, `only_a_configured_certificate_can_be_the_signer` |
 | Encryption parameters outside the profile's suite (`rsa-1_5`, `rsa-oaep-mgf1p`, CBC, another KDF or curve) | refused before the key is used | `suite_outside_partner_set_is_rejected_before_unwrap`; `tests/wssec_key_transport_identifiers.rs` |
 | AS2 compressed content that is not a MIME entity | `decompression-failed` | `tests/as2_receive.rs::a_compressed_entity_without_mime_headers_is_decompression_failed` |
 | Body above the size limit | HTTP 413 before parsing | `oversized_body_is_413` (AS4 and AS2) |
@@ -104,14 +106,17 @@ handler; each row is one case of `inbound_security_matrix`.
 |---|---|---|---|
 | `bdew()` | `EBMS:0101` (RzÜ AS4 2.6 Kap. 5, Verstoßvariante 2) | `EBMS:0103` (Verstoßvariante 4) | `EBMS:0101` (Verstoßvariante 2) |
 | `peppol()`, `edelivery_1_15()`, `entsog()` | `EBMS:0103` (ebMS3 §6.7.2 PolicyNoncompliance) | `EBMS:0103` | `EBMS:0103` |
-| `as2()` | `processed/error: insufficient-message-security` (RFC 4130 §7.5.3) | same | same |
+| `as2()`, `bdew_as2()` | `processed/error: insufficient-message-security` (RFC 4130 §7.5.3) | same | same |
 
 ## Algorithms
 
 Per preset ([profiles](@/docs/profiles.md#what-each-preset-fixes)): ECDSA-SHA256 on
 BrainpoolP256r1 with ECDH-ES + ConcatKDF + AES-KW and AES-128-GCM for BDEW;
 RSA-SHA256 with RSA-OAEP (SHA-256, MGF1-SHA-256) and AES-128-GCM for Peppol,
-eDelivery and ENTSOG; S/MIME with SHA-256 and AES-256-CBC for AS2. Reference
+eDelivery and ENTSOG; S/MIME with SHA-256 and AES-256-CBC for AS2; RSASSA-PSS
+with AES-128-GCM `AuthEnvelopedData` under RSAES-OAEP for German energy-market
+AS2 (`bdew_as2()`, RzÜ 1.11). AS2 signatures are verified with OpenSSL's CMS
+code against the pinned signer only; SHA-1 is refused under every preset. Reference
 digests are always SHA-256. Signer and verifier share one identifier
 registry.
 
@@ -175,6 +180,9 @@ connection never bypasses a check:
   AS4-Profil 1.2 Kap. 2.3.7). Every refusal is a not-written transport error
   (`tests/egress_mtls.rs`: unknown CA, wrong host, no `serverAuth`, revoked,
   RSA server; foreign witness `tests/interop_openssl_tls_oracle.rs`);
+- under `Profile::bdew_as2()`: BSI TR-03116-4 Kap. 2 (RzÜ 1.11 Kap. 7.4) —
+  TLS ≥ 1.2, ECDHE-ECDSA and ECDHE-RSA with AES-GCM only, Brainpool groups
+  first, the platform's roots;
 - other profiles: the platform's roots, TLS ≥ 1.2, OpenSSL's defaults;
 - presents `LocalParty::tls_identity` when asked (loaded at `build()`);
 - follows no redirects; connects (TCP and TLS) within 10 s, completes within
