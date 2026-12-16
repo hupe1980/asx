@@ -544,3 +544,315 @@ async fn inbound_opens_an_openssl_cms_aes128_message_addressed_by_ski() {
     assert_eq!(oracle.delivered.lock().unwrap()[0].2, PAYLOAD);
     let _ = std::fs::remove_dir_all(&oracle.dir);
 }
+
+// ── Profile::bdew_as2() (RzÜ 1.11 Kap. 5.3) ────────────────────────────────
+
+const BDEW_PARTNER: &str = "9900000000009";
+const BDEW_RECEIVER: &str = "9900000000002";
+const BDEW_URL: &str = "https://b.example/as2";
+
+/// An openssl-driven partner sending to a `bdew_as2()` receiver whose
+/// decrypters are its RSA 3072 Kombizertifikat and a brainpoolP256r1 key.
+/// The partner signs with RSA 3072 or brainpoolP256r1.
+struct BdewOracle {
+    dir: PathBuf,
+    loopback: asx::testkit::loopback::Loopback,
+    delivered: as2_peers::Delivered,
+    sender: asx::as2::As2,
+    to_receiver: asx::Partner,
+}
+
+fn bdew_oracle(test: &str) -> BdewOracle {
+    use asx::testkit::pki::{KeyAlg, TestCa};
+    use std::sync::Arc;
+    let ca = TestCa::new("asx-oracle RzÜ root", KeyAlg::RsaPss3072);
+    let partner = ca.bdew_as2_party(BDEW_PARTNER);
+    let receiver = ca.bdew_as2_party(BDEW_RECEIVER);
+    let partner_ec = ca.issue(BDEW_PARTNER, KeyAlg::EcBrainpoolP256r1);
+    let receiver_ec = ca.issue(BDEW_RECEIVER, KeyAlg::EcBrainpoolP256r1);
+    let dir = std::env::temp_dir().join(format!("asx-smime-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    for (name, bytes) in [
+        ("cert.pem", &partner.signing.cert_pem),
+        ("key.pem", &partner.signing.key_pem),
+        ("ec-cert.pem", &partner_ec.cert_pem),
+        ("ec-key.pem", &partner_ec.key_pem),
+        ("receiver.pem", &receiver.signing.cert_pem),
+        ("receiver-key.pem", &receiver.signing.key_pem),
+        ("receiver-ec.pem", &receiver_ec.cert_pem),
+    ] {
+        std::fs::write(dir.join(name), bytes).expect("pem");
+    }
+    std::fs::write(dir.join("ca.pem"), ca.cert_pem()).expect("ca");
+    let loopback = asx::testkit::loopback::Loopback::new();
+    let to_partner = asx::Partner::new(BDEW_PARTNER)
+        .endpoint("https://oracle.example/as2")
+        .signing_cert(partner.signing.certificate())
+        .signing_cert(partner_ec.certificate())
+        .encryption_cert(partner.signing.certificate());
+    let receiving = asx::as2::As2::builder(asx::Profile::bdew_as2())
+        .local(
+            asx::LocalParty::new(BDEW_RECEIVER)
+                .signer(receiver.signing.key_pair())
+                .decrypter(receiver.signing.key_pair())
+                .decrypter(receiver_ec.key_pair()),
+        )
+        .trust_anchor(ca.anchor())
+        .partner(to_partner)
+        .http_client(loopback.clone())
+        .build()
+        .expect("receiver builds");
+    let delivered: as2_peers::Delivered = Arc::default();
+    let handler = as2_peers::handler(Arc::default(), Arc::default(), delivered.clone());
+    loopback.mount(
+        BDEW_URL,
+        receiving.inbound(asx::MemoryDedup::default(), handler),
+    );
+    // asx as the partner, for the asx → openssl direction.
+    let to_receiver = receiver.partner(BDEW_URL);
+    let sender = asx::as2::As2::builder(asx::Profile::bdew_as2())
+        .local(
+            asx::LocalParty::new(BDEW_PARTNER)
+                .signer(partner.signing.key_pair())
+                .decrypter(partner.signing.key_pair()),
+        )
+        .trust_anchor(ca.anchor())
+        .partner(to_receiver.clone())
+        .http_client(loopback.clone())
+        .build()
+        .expect("sender builds");
+    BdewOracle {
+        dir,
+        loopback,
+        delivered,
+        sender,
+        to_receiver,
+    }
+}
+
+impl BdewOracle {
+    /// The entity, signed by openssl with `sign` (`openssl cms -sign`
+    /// arguments) and sealed in AES-128-GCM `AuthEnvelopedData` with
+    /// `encrypt` (recipient arguments).
+    fn sealed(&self, sign: &[&str], encrypt: &[&str]) -> (String, Vec<u8>) {
+        let entity = format!(
+            "Content-Type: application/edifact\r\n\r\n{}",
+            String::from_utf8_lossy(PAYLOAD)
+        );
+        std::fs::write(self.dir.join("entity.bin"), entity.as_bytes()).expect("entity");
+        let mut args = vec!["cms", "-sign", "-binary", "-in", "entity.bin"];
+        args.extend_from_slice(sign);
+        let signed = openssl(&self.dir, &args);
+        let (signed_ct, signed_body) = split_eml(&signed);
+        write_eml(&self.dir, "signed-full.eml", &signed_ct, &signed_body);
+        let mut args = vec![
+            "cms",
+            "-encrypt",
+            "-binary",
+            "-aes-128-gcm",
+            "-in",
+            "signed-full.eml",
+        ];
+        args.extend_from_slice(encrypt);
+        let sealed = openssl(&self.dir, &args);
+        split_eml(&sealed)
+    }
+
+    async fn post(&self, message_id: &str, (content_type, body): (String, Vec<u8>)) -> String {
+        let request = http::Request::post(BDEW_URL)
+            .header("AS2-Version", "1.2")
+            .header("AS2-From", BDEW_PARTNER)
+            .header("AS2-To", BDEW_RECEIVER)
+            .header("Message-ID", format!("<{message_id}>"))
+            .header("Content-Type", content_type)
+            .header("Disposition-Notification-To", BDEW_PARTNER)
+            .header(
+                "Disposition-Notification-Options",
+                "signed-receipt-protocol=required, pkcs7-signature; signed-receipt-micalg=required, sha-256",
+            )
+            .body(bytes::Bytes::from(body))
+            .unwrap();
+        let resp = self.loopback.exchange(request).await.expect("mounted");
+        // openssl verifies the RSASSA-PSS MDN (CMS: PKCS7_verify knows no PSS).
+        let content_type = resp.headers()["content-type"].to_str().unwrap().to_string();
+        write_eml(&self.dir, "mdn.eml", &content_type, resp.body());
+        let report = openssl(
+            &self.dir,
+            &[
+                "cms", "-verify", "-in", "mdn.eml", "-CAfile", "ca.pem", "-purpose", "any",
+            ],
+        );
+        report_field(&String::from_utf8_lossy(&report), "Disposition").expect("Disposition")
+    }
+}
+
+const RSA_PSS_256: &[&str] = &[
+    "-signer",
+    "cert.pem",
+    "-inkey",
+    "key.pem",
+    "-md",
+    "sha256",
+    "-keyopt",
+    "rsa_padding_mode:pss",
+];
+const OAEP_256: &[&str] = &[
+    "-recip",
+    "receiver.pem",
+    "-keyopt",
+    "rsa_padding_mode:oaep",
+    "-keyopt",
+    "rsa_oaep_md:sha256",
+    "-keyopt",
+    "rsa_mgf1_md:sha256",
+];
+
+#[tokio::test]
+#[ignore = "requires an openssl binary; run with --ignored"]
+async fn bdew_as2_accepts_every_rzue_algorithm_openssl_produces() {
+    let oracle = bdew_oracle("bdew-accepts");
+    let cases: [(&str, &[&str], &[&str]); 3] = [
+        ("PSS-256, OAEP-256", RSA_PSS_256, OAEP_256),
+        (
+            "PSS-512, OAEP-512",
+            &[
+                "-signer",
+                "cert.pem",
+                "-inkey",
+                "key.pem",
+                "-md",
+                "sha512",
+                "-keyopt",
+                "rsa_padding_mode:pss",
+                "-keyopt",
+                "rsa_mgf1_md:sha512",
+            ],
+            &[
+                "-recip",
+                "receiver.pem",
+                "-keyopt",
+                "rsa_padding_mode:oaep",
+                "-keyopt",
+                "rsa_oaep_md:sha512",
+                "-keyopt",
+                "rsa_mgf1_md:sha512",
+            ],
+        ),
+        (
+            "ECDSA, ECDH brainpoolP256r1",
+            &[
+                "-signer",
+                "ec-cert.pem",
+                "-inkey",
+                "ec-key.pem",
+                "-md",
+                "sha256",
+            ],
+            &["-recip", "receiver-ec.pem", "-keyopt", "ecdh_kdf_md:sha256"],
+        ),
+    ];
+    for (i, (label, sign, encrypt)) in cases.into_iter().enumerate() {
+        let disposition = oracle
+            .post(&format!("bdew-{i}@test"), oracle.sealed(sign, encrypt))
+            .await;
+        assert!(
+            disposition.ends_with("; processed"),
+            "{label}: {disposition}"
+        );
+        assert_eq!(oracle.delivered.lock().unwrap()[i].2, PAYLOAD, "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&oracle.dir);
+}
+
+#[tokio::test]
+#[ignore = "requires an openssl binary; run with --ignored"]
+async fn bdew_as2_refuses_a_pkcs1_signature_and_a_pkcs1_key_transport() {
+    let oracle = bdew_oracle("bdew-refuses");
+    let pkcs1_sign: &[&str] = &["-signer", "cert.pem", "-inkey", "key.pem", "-md", "sha256"];
+    let pkcs1_transport: &[&str] = &["-recip", "receiver.pem"];
+    for (i, (label, sign, encrypt)) in [
+        ("PKCS#1 v1.5 signature", pkcs1_sign, OAEP_256),
+        ("PKCS#1 v1.5 key transport", RSA_PSS_256, pkcs1_transport),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let disposition = oracle
+            .post(
+                &format!("bdew-refused-{i}@test"),
+                oracle.sealed(sign, encrypt),
+            )
+            .await;
+        assert!(
+            disposition.ends_with("processed/error: insufficient-message-security"),
+            "{label}: {disposition}"
+        );
+    }
+    assert!(oracle.delivered.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&oracle.dir);
+}
+
+#[tokio::test]
+#[ignore = "requires an openssl binary; run with --ignored"]
+async fn openssl_opens_and_verifies_what_bdew_as2_sends() {
+    let oracle = bdew_oracle("bdew-sends");
+    // The receiver is asx too; capture the request it gets.
+    oracle
+        .sender
+        .send(
+            asx::as2::Message::to(
+                &oracle.to_receiver,
+                asx::Payload::new(PAYLOAD.to_vec(), "application/edifact"),
+            )
+            .message_id("bdew-out@test"),
+        )
+        .await
+        .expect("verified MDN");
+    let request = oracle.loopback.last_request().expect("a request");
+    let content_type = request.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    write_eml(&oracle.dir, "sent.eml", &content_type, request.body());
+    let signed = openssl(
+        &oracle.dir,
+        &[
+            "cms",
+            "-decrypt",
+            "-in",
+            "sent.eml",
+            "-recip",
+            "receiver.pem",
+            "-inkey",
+            "receiver-key.pem",
+        ],
+    );
+    std::fs::write(oracle.dir.join("signed.eml"), &signed).expect("signed");
+    let entity = openssl(
+        &oracle.dir,
+        &[
+            "cms",
+            "-verify",
+            "-in",
+            "signed.eml",
+            "-CAfile",
+            "ca.pem",
+            "-purpose",
+            "any",
+        ],
+    );
+    let (_, body) = split_eml(&entity);
+    assert_eq!(body, PAYLOAD);
+    let printed = openssl(
+        &oracle.dir,
+        &["cms", "-cmsout", "-print", "-in", "sent.eml"],
+    );
+    let printed = String::from_utf8_lossy(&printed);
+    assert!(
+        printed.contains("id-smime-ct-authEnvelopedData"),
+        "{printed}"
+    );
+    assert!(printed.contains("aes-128-gcm"), "{printed}");
+    assert!(printed.contains("rsaesOaep"), "{printed}");
+    let _ = std::fs::remove_dir_all(&oracle.dir);
+}

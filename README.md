@@ -8,8 +8,9 @@
 
 `asx` implements [AS2 (RFC 4130)](https://www.rfc-editor.org/rfc/rfc4130) and
 [AS4 (OASIS ebMS3 / eDelivery)](https://docs.oasis-open.org/ebxml-msg/ebms/v3.0/profiles/AS4-profile/v1.0/)
-for the networks that use them: the German energy market (BDEW AS4-Profil 1.2),
-Peppol, eDelivery AS4 1.15, ENTSOG 3.6, and classic AS2 trading partners.
+for the networks that use them: the German energy market (BDEW AS4-Profil 1.2,
+and AS2 under the *Regelungen zum Übertragungsweg* 1.11), Peppol, eDelivery
+AS4 1.15, ENTSOG 3.6, and classic AS2 trading partners.
 
 It is an **embeddable library**, not a gateway: no container, no database, no
 JVM. You get the protocol and the cryptography; storage, keys and deployment
@@ -26,7 +27,7 @@ stay yours.
 
 ```toml
 [dependencies]
-asx = "0.23"
+asx = "0.24"
 ```
 
 Features are additive and none changes security behaviour:
@@ -35,7 +36,7 @@ Features are additive and none changes security behaviour:
 |------|---------|---------|
 | `as2` | AS2 (RFC 4130): `asx::as2` | ✅ |
 | `as4` | AS4 (ebMS3, eDelivery, BDEW, Peppol, ENTSOG): `asx::as4` | ✅ |
-| `http-client` | The built-in HTTPS client (OpenSSL, pooled; HTTPS only, SNI, private addresses refused unless pinned, mTLS identity; BSI TR-03116-3 with Brainpool under BDEW) | ✅ |
+| `http-client` | The built-in HTTPS client (OpenSSL, pooled; HTTPS only, SNI, private addresses refused unless pinned, mTLS identity; BSI TR-03116-3 with Brainpool under BDEW, TR-03116-4 under BDEW AS2) | ✅ |
 | `peppol` | G3 trust anchors, SMP lookup through BDXL, Message Level Status (`asx::peppol`); implies `as4` | ❌ |
 | `metrics` | Counters and histograms through the `metrics` facade (spans via `tracing` are always on) | ❌ |
 | `test-util` | `asx::testkit`: test PKI, loopback partner, a TLS MSH on 127.0.0.1, store suites; `[dev-dependencies]` only | ❌ |
@@ -174,7 +175,7 @@ the old and the new key side by side.
 ## Design
 
 - **A profile, not knobs.** `Profile::bdew()`, `peppol()`, `edelivery_1_15()`,
-  `entsog()` and `as2()` fix algorithms, token references, packaging,
+  `entsog()`, `as2()` and `bdew_as2()` fix algorithms, token references, packaging,
   compression, party-id rules and receipt requirements. Nothing loosens a
   profile; misconfiguration is refused at `build()`.
 - **A verified signature is not an identity.** BDEW senders must carry their
@@ -186,7 +187,8 @@ the old and the new key side by side.
   it: RzÜ AS4 2.6 Kap. 2, 5.2); the built-in client speaks BSI TR-03116-3
   mutual TLS (details under Status). `Message::ping` sends the ebMS3 test and
   the payload-less 4ÜNB Fahrplan connectivity test; received tests are
-  receipted, recorded and never delivered.
+  receipted, recorded and never delivered. `Profile::bdew_as2()` is the
+  AS2 side (RzÜ 1.11): RSASSA-PSS and AES-GCM under RSA-OAEP.
 - **Evidence you can query.** Every leg's `AuditRecord` reads as typed
   evidence (`protocol()`, `direction()`, `is_test()`, `signer()`,
   `references()`); `Receipt::is_nrr()` says whether the receipt proves
@@ -207,13 +209,14 @@ for every known threat class with its status and evidence.
 **Beta.** No `unsafe` (`#![forbid(unsafe_code)]`); MSRV Rust 1.88.
 
 - Presets: BDEW AS4-Profil 1.2, Peppol AS4 2.0.3, eDelivery AS4 1.15,
-  ENTSOG 3.6, AS2 (RFC 4130).
+  ENTSOG 3.6, AS2 (RFC 4130), BDEW AS2 (RzÜ 1.11).
 - AS4 One-Way/Push: sign, then encrypt (WSS SwA 1.1), gzip; signed NRR
   receipts, each recorded with its own id and time; duplicates, the test
   service and the BDEW path switch handled; part properties
   (`Payload::property`) under every profile.
-- AS2: signed and encrypted, signed MDN with the MIC verified, asynchronous
-  MDNs (`PendingMdn`), duplicate detection.
+- AS2: signed and encrypted (RSA, RSASSA-PSS, ECDSA; AES-CBC or AES-GCM
+  `AuthEnvelopedData`; RSA-OAEP, ECDH), signed MDN with the MIC verified,
+  asynchronous MDNs (`PendingMdn`), duplicate detection.
 - WS-Security: RSA-SHA256, ECDSA-SHA256 (`r ‖ s`, brainpoolP256r1 for BDEW),
   RSA-OAEP, ECDH-ES + ConcatKDF + AES-KW, AES-GCM.
 - Revocation from CRL distribution points (and OCSP outside BDEW), for
@@ -221,7 +224,7 @@ for every known threat class with its status and evidence.
 - TLS: OpenSSL with connection pooling and SNI; under BDEW mutual TLS on
   BrainpoolP256r1 (BSI TR-03116-3), the SM-PKI root as the only TLS trust,
   the server chain CRL-checked before a request is written; TLS 1.3 from
-  OpenSSL 3.2, TLS 1.2 before.
+  OpenSSL 3.2, TLS 1.2 before; under BDEW AS2 BSI TR-03116-4.
 - Peppol: the G3 PKI shipped as anchors, SMP lookup returning a `Partner`,
   the MLS 1.1.0 answer (`peppol::mls`) for the 2027 phase-in.
 

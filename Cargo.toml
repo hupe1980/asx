@@ -1,6 +1,6 @@
 [package]
 name = "asx"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2024"
 authors = ["hupe1980"]
 description = "AS2 and AS4 (ebMS3) B2B messaging: BDEW, Peppol, eDelivery and ENTSOG profiles, signed receipts and MDNs, one tower Service to receive"
@@ -39,7 +39,7 @@ default-members = ["."]
 [features]
 default = ["as2", "as4", "http-client"]
 ## AS2 (RFC 4130): `asx::as2`.
-as2 = ["dep:openssl", "dep:cms", "dep:der", "dep:flate2"]
+as2 = ["dep:openssl", "dep:cms", "dep:der", "dep:flate2", "dep:aes-kw"]
 ## AS4 (ebMS3 / eDelivery): `asx::as4`.
 as4 = ["dep:openssl", "dep:roxmltree", "dep:aes-gcm", "dep:aes-kw", "dep:flate2"]
 ## The built-in HTTPS client (hyper over OpenSSL TLS).

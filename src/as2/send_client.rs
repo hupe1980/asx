@@ -2,12 +2,12 @@
 //! internal send path, the HTTP exchange, and MDN verification bound to the
 //! sent id, MIC and pin.
 
+use super::ParsedMdn;
 use super::client::{
     As2, Message, PendingMdn, check_message, check_validity_at_use, header_id, mdn_verify_view,
     send_view,
 };
 use super::mdn::{mic_values_match, parse_disposition, parse_mdn_with_signer};
-use super::{CmsSmimeTrustVerifier, ParsedMdn};
 use crate::audit::{AuditOutcome, AuditRecord, Direction, Protocol, RecordBuilder, Signal};
 use crate::core::{AsxError, ErrorCode, ErrorContext, SessionContext};
 use crate::error::{Error, ErrorKind, Result, Stage};
@@ -20,6 +20,9 @@ use std::sync::Arc;
 /// A signed receipt with a SHA-256 MIC, always.
 const MDN_OPTIONS: &str =
     "signed-receipt-protocol=optional, pkcs7-signature; signed-receipt-micalg=optional, sha-256";
+/// RzÜ 1.11 Kap. 7.5: the signed MDN is required.
+const MDN_OPTIONS_REQUIRED: &str =
+    "signed-receipt-protocol=required, pkcs7-signature; signed-receipt-micalg=required, sha-256";
 
 /// The most of an MDN this side reads.
 const MAX_MDN_BYTES: usize = super::MAX_AS2_MDN_BYTES;
@@ -92,10 +95,15 @@ async fn package(client: &As2, message: Message, receipt_url: Option<&str>) -> R
     // The one private-key operation, through the `Signer`: a failing
     // signer is `Backend` and nothing is sent.
     let signer = config.local.signer_ref().signer.clone();
-    let signed =
-        super::cms_keys::sign_detached(signer.as_ref(), &entity.entity, config.clock.now())
-            .await
-            .map_err(super::cms_keys::SignError::into_error)?;
+    let algorithm = signing_algorithm(&config.profile, signer.as_ref());
+    let signed = super::cms_keys::sign_detached(
+        signer.as_ref(),
+        algorithm,
+        &entity.entity,
+        config.clock.now(),
+    )
+    .await
+    .map_err(super::cms_keys::SignError::into_error)?;
     let mime = {
         let recipient = recipient.clone();
         crate::runtime::spawn_crypto("as2_send", &session.clone(), move || {
@@ -115,7 +123,14 @@ async fn package(client: &As2, message: Message, receipt_url: Option<&str>) -> R
         .header("MIME-Version", "1.0")
         .header(http::header::CONTENT_TYPE, mime.content_type.as_str())
         .header("Disposition-Notification-To", header_id(&config.local.id))
-        .header("Disposition-Notification-Options", MDN_OPTIONS);
+        .header(
+            "Disposition-Notification-Options",
+            if config.profile.rzue_as2() {
+                MDN_OPTIONS_REQUIRED
+            } else {
+                MDN_OPTIONS
+            },
+        );
     if let Some(url) = receipt_url {
         request = request.header("Receipt-Delivery-Option", url);
     }
@@ -203,6 +218,13 @@ pub(super) async fn send_async_mdn(
     message: Message,
     receipt_url: &str,
 ) -> Result<PendingMdn> {
+    if client.config().profile.rzue_as2() {
+        return Err(Error::config(format!(
+            "send_async_mdn: {} requires a synchronous MDN ({}); use send",
+            client.config().profile.name(),
+            client.config().profile.cite("7.5")
+        )));
+    }
     let started = tokio::time::Instant::now();
     let outbound = package(client, message, Some(receipt_url)).await?;
     let span = crate::telemetry::send_span("as2", &outbound.session, &outbound.message_id);
@@ -414,9 +436,9 @@ fn check_mdn(
     // Partners differ in whether the HTTP body repeats the MIME headers.
     let original: Arc<[u8]> = Arc::from(raw);
     let entity = super::body_with_mime_headers(session, &original, content_type);
-    let verifier = CmsSmimeTrustVerifier::default();
+    let verify = |signed: &[u8]| super::verify_signed(session, policy, signed);
     let (parsed, signer_der, signer_path) =
-        match parse_mdn_with_signer(&entity, require_signed, session, &verifier) {
+        match parse_mdn_with_signer(&entity, require_signed, session, &verify) {
             Ok(parsed) => parsed,
             Err(err) => return indeterminate(err),
         };
@@ -758,4 +780,16 @@ fn mdn_record(
     };
     record.stamp_profile(config.profile.name(), quirks);
     Some(record)
+}
+
+/// The CMS signature the profile makes with `signer`'s key.
+pub(crate) fn signing_algorithm(
+    profile: &crate::profile::Profile,
+    signer: &dyn crate::keys::Signer,
+) -> crate::keys::SignatureAlgorithm {
+    let kind = signer.certificate_chain().first().map_or(
+        crate::keys::KeyKind::Other,
+        crate::keys::Certificate::key_kind,
+    );
+    profile.cms_signature(kind)
 }

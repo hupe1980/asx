@@ -512,7 +512,9 @@ pub(crate) fn check_partner(
     let id = partner.id();
     let setting = |what: &str| format!("Partner({id})::{what}");
     if let Some(url) = partner.endpoint_url() {
-        check_endpoint(url).map_err(|d| refuse(profile, &setting("endpoint"), d, ""))?;
+        // RzÜ 1.11 Kap. 7.4: https on port 443.
+        let section = if profile.rzue_as2() { "7.4" } else { "" };
+        check_endpoint(url).map_err(|d| refuse(profile, &setting("endpoint"), d, section))?;
         // Under BDEW a partner may be reached for the payload-less
         // path-switch service alone (B Kap. 2.3.2 dynamic P-Mode, 2.3.7): `send`
         // refuses a business message to it.
@@ -538,14 +540,14 @@ pub(crate) fn check_partner(
     }
     for cert in partner.signing_certs() {
         let kind = cert.key_kind();
-        if !profile.signer_keys().allows(kind) {
+        if !profile.partner_signer_keys().allows(kind) {
             return Err(refuse(
                 profile,
                 &setting("signing_cert"),
                 format!(
                     "{} key not allowed, the profile requires {}",
                     kind.describe(),
-                    profile.signer_keys().describe()
+                    profile.partner_signer_keys().describe()
                 ),
                 signature_section(profile),
             ));
@@ -583,14 +585,14 @@ pub(crate) fn check_partner(
     }
     if let Some(cert) = partner.encryption_certificate() {
         let kind = cert.key_kind();
-        if !encryption_allowed(profile, kind) {
+        if !profile.partner_encryption_keys().allows(kind) {
             return Err(refuse(
                 profile,
                 &setting("encryption_cert"),
                 format!(
                     "{} key not allowed, the profile requires {}",
                     kind.describe(),
-                    profile.decrypter_keys().describe()
+                    profile.partner_encryption_keys().describe()
                 ),
                 encryption_section(profile),
             ));
@@ -615,6 +617,9 @@ pub(crate) fn check_partner(
         }
     }
     check_party_type(profile, &setting("party_type"), partner.type_ref())?;
+    if profile.rzue_as2() {
+        check_rzue_partner(profile, partner)?;
+    }
     if profile.protocol() == Protocol::As2 && !is_as2_id(id) {
         return Err(refuse(
             profile,
@@ -627,8 +632,104 @@ pub(crate) fn check_partner(
 }
 
 fn encryption_allowed(profile: &Profile, kind: KeyKind) -> bool {
-    // AS2 encrypts with RSA (CMS key transport).
     profile.decrypter_keys().allows(kind)
+}
+
+/// RzÜ 1.11 Kap. 5.2: „Alle Zertifikate müssen mit RSASSA-PSS signiert
+/// sein." An EC certificate (received ECDSA, Kap. 5.3) is exempt.
+fn check_pss_signed(profile: &Profile, setting: &str, cert: &Certificate) -> Result<()> {
+    if matches!(cert.key_kind(), KeyKind::Rsa { .. }) && !cert.pss_signed() {
+        return Err(refuse(
+            profile,
+            setting,
+            format!(
+                "the RSA certificate (serial {}) is not signed with RSASSA-PSS",
+                cert.serial_hex()
+            ),
+            "5.2",
+        ));
+    }
+    Ok(())
+}
+
+/// The RzÜ 1.11 rules for a local party: the MP-ID as AS2-ID (Kap. 7.1.1),
+/// PSS-signed certificates and one certificate for signing and decryption
+/// (Kap. 5.2).
+fn check_rzue_local(p: &Profile, local: &LocalParty, signer: &Certificate) -> Result<()> {
+    if !is_mp_id(&local.id) {
+        return Err(refuse(
+            p,
+            "LocalParty::new",
+            format!("{:?} is not a 13-digit MP-ID (the AS2-ID)", local.id),
+            "7.1.1",
+        ));
+    }
+    check_pss_signed(p, "LocalParty::signer", signer)?;
+    for decrypter in &local.decrypters {
+        check_pss_signed(
+            p,
+            "LocalParty::decrypter",
+            decrypter.decrypter.certificate(),
+        )?;
+    }
+    if !local
+        .decrypters
+        .iter()
+        .any(|d| d.decrypter.certificate().same_key(signer))
+    {
+        return Err(refuse(
+            p,
+            "LocalParty::decrypter",
+            "the signing certificate must also be a decryption certificate (Kombizertifikat)",
+            "5.2",
+        ));
+    }
+    Ok(())
+}
+
+/// The RzÜ 1.11 rules for a partner: the MP-ID as AS2-ID (Kap. 7.1.1),
+/// `https` on port 443 (Kap. 7.4), PSS-signed certificates and the
+/// encryption certificate among the signing certificates (Kap. 5.2).
+fn check_rzue_partner(profile: &Profile, partner: &Partner) -> Result<()> {
+    let id = partner.id();
+    let setting = |what: &str| format!("Partner({id})::{what}");
+    if !is_mp_id(id) {
+        return Err(refuse(
+            profile,
+            &setting("id"),
+            format!("{id:?} is not a 13-digit MP-ID (the AS2-ID)"),
+            "7.1.1",
+        ));
+    }
+    if let Some(url) = partner.endpoint_url()
+        && url
+            .parse::<http::Uri>()
+            .ok()
+            .and_then(|u| u.port_u16())
+            .is_some_and(|port| port != 443)
+    {
+        return Err(refuse(
+            profile,
+            &setting("endpoint"),
+            format!("{url:?} is not on port 443"),
+            "7.4",
+        ));
+    }
+    for cert in partner.signing_certs() {
+        check_pss_signed(profile, &setting("signing_cert"), cert)?;
+    }
+    if let Some(enc) = partner.encryption_certificate() {
+        check_pss_signed(profile, &setting("encryption_cert"), enc)?;
+        if !partner.signing_certs().iter().any(|c| c.same_key(enc)) {
+            return Err(refuse(
+                profile,
+                &setting("encryption_cert"),
+                "the encryption certificate must also be a pinned signing certificate (Kombizertifikat)",
+                "5.2",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn signature_section(profile: &Profile) -> &'static str {
@@ -638,6 +739,7 @@ fn signature_section(profile: &Profile) -> &'static str {
         ProfileId::Edelivery115 => "3.2.6",
         ProfileId::Entsog36 => "2.2.6.2",
         ProfileId::As2 => "2.4",
+        ProfileId::BdewAs2 => "5.3",
     }
 }
 
@@ -648,6 +750,7 @@ fn encryption_section(profile: &Profile) -> &'static str {
         ProfileId::Edelivery115 => "3.2.6",
         ProfileId::Entsog36 => "2.2.6.3",
         ProfileId::As2 => "2.4",
+        ProfileId::BdewAs2 => "5.3",
     }
 }
 
@@ -811,6 +914,9 @@ fn validate<C>(builder: Builder<C>, protocol: Protocol) -> Result<ClientConfig> 
         ));
     }
     check_key_roles(p, &local, signer_leaf)?;
+    if p.rzue_as2() {
+        check_rzue_local(p, &local, signer_leaf)?;
+    }
     if p.sender_rule() == SenderRule::AnchorAndSubject {
         check_bdew_triple_cert(p, "LocalParty::signer", signer_leaf, &local.id)?;
         for decrypter in &local.decrypters {
@@ -1022,12 +1128,13 @@ fn default_http(
             "2.2.6.1",
         ));
     }
-    let policy = if bdew {
-        TlsPolicy::Bdew {
+    let policy = match profile.id() {
+        ProfileId::Bdew12 => TlsPolicy::Bdew {
             anchors: anchors.to_vec(),
-        }
-    } else {
-        TlsPolicy::Platform
+        },
+        // RzÜ 1.11 Kap. 7.4: TLS per BSI TR-03116-4.
+        ProfileId::BdewAs2 => TlsPolicy::Tr03116_4,
+        _ => TlsPolicy::Platform,
     };
     let client = crate::http_client::BuiltinClient::new(policy, local.tls.as_ref(), Arc::new(pins))
         .map_err(|detail| refuse(profile, "LocalParty::tls_identity", detail, ""))?;

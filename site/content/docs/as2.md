@@ -4,8 +4,10 @@ description = "Send AS2 with a verified synchronous or asynchronous MDN, and rec
 +++
 
 AS2 (RFC 4130) is S/MIME over HTTP with a Message Disposition Notification
-(MDN) as receipt. `Profile::as2()` fixes the security settings
-([profiles](@/docs/profiles.md#as2)).
+(MDN) as receipt. `Profile::as2()` fixes the security settings for classic
+trading partners, `Profile::bdew_as2()` those of the German energy market
+(RzÜ 1.11: RSASSA-PSS, AES-128-GCM, RSAES-OAEP, the MP-ID as AS2-ID); see
+[profiles](@/docs/profiles.md#as2).
 
 ## Sending with a synchronous MDN
 

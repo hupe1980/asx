@@ -7,15 +7,13 @@
 //! envelope, so decryption comes before authentication (RFC 4130 §2.4
 //! encrypt(sign(content))). The decryption error is uniform.
 
+use super::As2MicAlgorithm;
 use super::client::{As2, Received, header_id, parse_header_id, receive_view};
 use super::ingress::parse_signed_receipt_micalg;
 use super::mic::compute_mic;
-use super::{As2MicAlgorithm, CmsSmimeTrustVerifier};
 use crate::audit::{AuditOutcome, Direction, Protocol, RecordBuilder, Signal};
 use crate::core::{AsxError, ErrorCode, ErrorContext, SessionContext};
-use crate::crypto::as2_smime::{
-    As2SmimeVerificationOptions, SmimeFormat, detect_smime_format, verify_smime_signed_payload,
-};
+use crate::crypto::as2_smime::{SmimeFormat, detect_smime_format};
 use crate::dedup::{Claim, ClaimToken, DedupProtocol, DedupStore, dedup_key};
 use crate::error::BoxFuture;
 use crate::inbound::{Handler, Inbound, InboundCore, empty, run_handler, with_body};
@@ -605,7 +603,8 @@ impl As2Inbound {
         let message_id = super::client::fresh_message_id()
             .map_err(|err| format!("no Message-ID for the MDN: {err}"))?;
         let signed_at = config.clock.now();
-        let bytes = super::cms_keys::sign_detached(signer.as_ref(), &report, signed_at)
+        let algorithm = super::send_client::signing_algorithm(&config.profile, signer.as_ref());
+        let bytes = super::cms_keys::sign_detached(signer.as_ref(), algorithm, &report, signed_at)
             .await
             .map_err(|err| format!("the MDN could not be signed: {err}"))?;
         Ok(IssuedMdn {
@@ -661,7 +660,7 @@ const DECRYPTION_FAILED: &str = "decryption failed";
 enum Unsealed {
     /// An `EnvelopedData` with its recipient selected; the key operation
     /// comes next.
-    Enveloped(super::cms_keys::Envelope),
+    Enveloped(Box<super::cms_keys::Envelope>),
     /// Not encrypted (and allowed to be): the entity as received.
     Plain(Vec<u8>),
 }
@@ -693,15 +692,24 @@ impl As2Inbound {
             let session = session.clone();
             let content_type = req.content_type.clone();
             let require_encrypted = view.require_encrypted;
+            let algorithms = policy.profile.as2_algorithms();
             crate::runtime::spawn_crypto("as2_inbound_verify", &session.clone(), move || {
                 let original: Arc<[u8]> = Arc::from(body.as_ref());
                 let entity =
                     super::body_with_mime_headers(&session, &original, content_type.as_deref());
                 Ok(match detect_smime_format(&entity) {
                     SmimeFormat::Enveloped => {
-                        super::cms_keys::parse_envelope(&entity, &certificates)
-                            .map(Unsealed::Enveloped)
-                            .map_err(|_| (Refusal::DecryptionFailed, DECRYPTION_FAILED.to_string()))
+                        super::cms_keys::parse_envelope(&entity, &certificates, algorithms)
+                            .map(|envelope| Unsealed::Enveloped(Box::new(envelope)))
+                            .map_err(|unopened| match unopened {
+                                super::cms_keys::Unopened::Refused(what) => (
+                                    Refusal::InsufficientSecurity,
+                                    format!("the {what} algorithm is not accepted"),
+                                ),
+                                super::cms_keys::Unopened::Failed(_) => {
+                                    (Refusal::DecryptionFailed, DECRYPTION_FAILED.to_string())
+                                }
+                            })
                     }
                     // Unencrypted is insufficient.
                     _ if require_encrypted => Err((
@@ -785,7 +793,7 @@ impl As2Inbound {
 enum Content {
     Plain(Vec<u8>),
     Sealed(
-        super::cms_keys::Envelope,
+        Box<super::cms_keys::Envelope>,
         zeroize::Zeroizing<Vec<u8>>,
         tracing::Span,
     ),
@@ -829,17 +837,15 @@ fn authenticate(
         ));
     }
     let auth = |detail: String| (Refusal::AuthenticationFailed, detail);
-    let chain_policy =
-        CmsSmimeTrustVerifier::build_chain_policy(session).map_err(|e| auth(e.message))?;
-    let verified = verify_smime_signed_payload(
-        &decrypted,
-        As2SmimeVerificationOptions {
-            expected_signer_fingerprint_sha256: None,
-            chain_policy,
-            intermediate_ca_pems: &session.cert_handle().intermediate_ca_pems,
-        },
-    )
-    .map_err(|e| auth(e.message))?;
+    let verified = super::verify_signed(session, policy, &decrypted).map_err(|e| {
+        // An algorithm outside the profile's set is insufficient security
+        // (RFC 4130 §7.5.3), decided before any signature operation.
+        if e.code == ErrorCode::PolicyViolation {
+            (Refusal::InsufficientSecurity, e.message)
+        } else {
+            auth(e.message)
+        }
+    })?;
     let signer_der = verified
         .signer_der()
         .map(<[u8]>::to_vec)

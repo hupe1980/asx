@@ -276,8 +276,8 @@ impl AuditRecord {
     }
 
     /// Whether the leg's signal is Non-Repudiation of Receipt, decided from
-    /// the record as stored: the signal is signed, its reference (if any)
-    /// names [`message_id`](Self::message_id), and (AS4) it echoes every
+    /// the record as stored: the signal is signed, its reference names
+    /// [`message_id`](Self::message_id) (a missing reference is not NRR), and (AS4) it echoes every
     /// [`references`](Self::references) entry with the same algorithm and
     /// digest, no URI twice, in any order, or (AS2) the MIC matched. This is
     /// the rule `send` applies to the partner's receipt, re-applied on every
@@ -288,7 +288,7 @@ impl AuditRecord {
             s.signed
                 && s.ref_to_message_id
                     .as_deref()
-                    .is_none_or(|r| bare_id(r) == bare_id(&self.message_id))
+                    .is_some_and(|r| bare_id(r) == bare_id(&self.message_id))
                 && match self.protocol {
                     Protocol::As4 => echoes_every_reference(&self.references, &s.nrr),
                     Protocol::As2 => self.mic.is_some(),

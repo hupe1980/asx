@@ -527,7 +527,9 @@ impl As4Inbound {
             &receipt_id,
             &verified.parsed.message_id,
             &verified.nri,
-            algorithm.internal(),
+            algorithm
+                .xmldsig()
+                .ok_or_else(|| format!("{algorithm:?} has no XMLDSig form"))?,
         )
         .map_err(|e| e.to_string())?;
         let (_, data) = draft.to_sign();

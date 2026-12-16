@@ -95,6 +95,7 @@ pub asx::ErrorKind::Transport
 #[non_exhaustive] pub enum asx::KeyOp<'a>
 pub asx::KeyOp::Ecdh(&'a [u8])
 pub asx::KeyOp::RsaOaep(&'a [u8])
+pub asx::KeyOp::RsaOaepSha512(&'a [u8])
 pub asx::KeyOp::RsaPkcs1v15(&'a [u8])
 #[non_exhaustive] pub enum asx::Protocol
 pub asx::Protocol::As2
@@ -104,6 +105,7 @@ pub asx::Quirk::ReceiptWithoutNonRepudiation
 pub asx::Quirk::UnsignedMdn
 #[non_exhaustive] pub enum asx::SignatureAlgorithm
 pub asx::SignatureAlgorithm::EcdsaSha256
+pub asx::SignatureAlgorithm::RsaPssSha256
 pub asx::SignatureAlgorithm::RsaSha256
 #[non_exhaustive] pub struct asx::AuditRecord
 impl asx::AuditRecord
@@ -215,6 +217,7 @@ pub struct asx::Profile
 impl asx::Profile
 pub fn asx::Profile::as2() -> asx::Profile
 pub fn asx::Profile::bdew() -> asx::Profile
+pub fn asx::Profile::bdew_as2() -> asx::Profile
 pub fn asx::Profile::edelivery_1_15() -> asx::Profile
 pub fn asx::Profile::entsog() -> asx::Profile
 pub fn asx::Profile::max_message_bytes(self, u64) -> asx::Profile

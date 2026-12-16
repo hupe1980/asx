@@ -100,7 +100,7 @@ pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Rece
         },
         additional_payloads: additional,
         timestamp: Some(checked.timestamp.clone()),
-        signer: Some((algorithm.internal(), chain_der)),
+        signer: Some((xmldsig(algorithm)?, chain_der)),
         content_disposition: profile.filename_allowed(),
     };
     let span = crate::telemetry::send_span("as4", &session, &checked.message_id);
@@ -355,4 +355,14 @@ async fn exchange(
             Err(mapped)
         }
     }
+}
+
+/// The XMLDSig form of the profile's signature algorithm; every AS4 preset
+/// has one.
+fn xmldsig(
+    algorithm: crate::keys::SignatureAlgorithm,
+) -> Result<crate::crypto::alg::SignatureAlgorithm> {
+    algorithm
+        .xmldsig()
+        .ok_or_else(|| Error::config(format!("{algorithm:?} has no XMLDSig form")))
 }

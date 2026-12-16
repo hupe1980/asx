@@ -121,6 +121,11 @@ impl Certificate {
         String::from_utf8(pem).unwrap_or_default()
     }
 
+    /// Whether the issuer signed this certificate with RSASSA-PSS.
+    pub(crate) fn pss_signed(&self) -> bool {
+        self.0.x509.signature_algorithm().object().nid() == Nid::RSASSAPSS
+    }
+
     pub(crate) fn key_kind(&self) -> KeyKind {
         self.0
             .x509
@@ -361,14 +366,20 @@ pub enum SignatureAlgorithm {
     /// ECDSA with SHA-256 (`xmldsig-more#ecdsa-sha256`; CMS
     /// ecdsa-with-SHA256).
     EcdsaSha256,
+    /// RSASSA-PSS with SHA-256, MGF1-SHA-256 and a 32-octet salt (CMS
+    /// `id-RSASSA-PSS`, RFC 4056; AS2 under
+    /// [`Profile::bdew_as2`](crate::Profile::bdew_as2)).
+    RsaPssSha256,
 }
 
 impl SignatureAlgorithm {
+    /// The XMLDSig algorithm, for the AS4 presets (none of which signs PSS).
     #[cfg_attr(not(feature = "as4"), allow(dead_code))]
-    pub(crate) fn internal(self) -> crate::crypto::alg::SignatureAlgorithm {
+    pub(crate) fn xmldsig(self) -> Option<crate::crypto::alg::SignatureAlgorithm> {
         match self {
-            Self::RsaSha256 => crate::crypto::alg::SignatureAlgorithm::RsaSha256,
-            Self::EcdsaSha256 => crate::crypto::alg::SignatureAlgorithm::EcdsaSha256,
+            Self::RsaSha256 => Some(crate::crypto::alg::SignatureAlgorithm::RsaSha256),
+            Self::EcdsaSha256 => Some(crate::crypto::alg::SignatureAlgorithm::EcdsaSha256),
+            Self::RsaPssSha256 => None,
         }
     }
 }
@@ -380,6 +391,10 @@ pub enum KeyOp<'a> {
     /// RSA-OAEP, MGF1-SHA-256, SHA-256, empty label (eDelivery AS4 1.15
     /// §3.2.6). Returns the content-encryption key.
     RsaOaep(&'a [u8]),
+    /// RSA-OAEP, MGF1-SHA-512, SHA-512, empty label (AS2 receive under
+    /// [`Profile::bdew_as2`](crate::Profile::bdew_as2), RzÜ 1.11 Kap. 5.3).
+    /// Returns the content-encryption key.
+    RsaOaepSha512(&'a [u8]),
     /// RSAES-PKCS1-v1_5 key transport (CMS `rsaEncryption`, AS2). Returns the
     /// CEK. Implementations should not distinguish padding failures; the
     /// library continues with a random CEK on failure.
@@ -492,7 +507,10 @@ impl KeyPair {
     fn sign_now(&self, algorithm: SignatureAlgorithm, message: &[u8]) -> Result<Vec<u8>> {
         let pkey = &self.0.secret.pkey;
         match (algorithm, self.key_kind()) {
-            (SignatureAlgorithm::RsaSha256, KeyKind::Rsa { .. })
+            (
+                SignatureAlgorithm::RsaSha256 | SignatureAlgorithm::RsaPssSha256,
+                KeyKind::Rsa { .. },
+            )
             | (SignatureAlgorithm::EcdsaSha256, KeyKind::Ec { .. }) => {}
             (alg, kind) => {
                 return Err(Error::config(format!(
@@ -501,8 +519,17 @@ impl KeyPair {
                 )));
             }
         }
-        let mut signer = openssl::sign::Signer::new(MessageDigest::sha256(), pkey)
-            .map_err(|err| Error::config(format!("signing failed: {err}")))?;
+        let failed =
+            |err: openssl::error::ErrorStack| Error::config(format!("signing failed: {err}"));
+        let mut signer =
+            openssl::sign::Signer::new(MessageDigest::sha256(), pkey).map_err(failed)?;
+        if algorithm == SignatureAlgorithm::RsaPssSha256 {
+            signer
+                .set_rsa_padding(openssl::rsa::Padding::PKCS1_PSS)
+                .and_then(|()| signer.set_rsa_mgf1_md(MessageDigest::sha256()))
+                .and_then(|()| signer.set_rsa_pss_saltlen(openssl::sign::RsaPssSaltlen::custom(32)))
+                .map_err(failed)?;
+        }
         signer
             .sign_oneshot_to_vec(message)
             .map_err(|err| Error::config(format!("signing failed: {err}")))
@@ -512,11 +539,16 @@ impl KeyPair {
         let pkey = &self.0.secret.pkey;
         let fail = || Error::new(crate::ErrorKind::Rejected, "decryption failed");
         match operation {
-            KeyOp::RsaOaep(wrapped) => {
+            KeyOp::RsaOaep(wrapped) | KeyOp::RsaOaepSha512(wrapped) => {
+                let md = if matches!(operation, KeyOp::RsaOaepSha512(_)) {
+                    MessageDigest::sha512()
+                } else {
+                    MessageDigest::sha256()
+                };
                 let mut dec = openssl::encrypt::Decrypter::new(pkey).map_err(|_| fail())?;
                 dec.set_rsa_padding(openssl::rsa::Padding::PKCS1_OAEP)
-                    .and_then(|()| dec.set_rsa_oaep_md(MessageDigest::sha256()))
-                    .and_then(|()| dec.set_rsa_mgf1_md(MessageDigest::sha256()))
+                    .and_then(|()| dec.set_rsa_oaep_md(md))
+                    .and_then(|()| dec.set_rsa_mgf1_md(md))
                     .map_err(|_| fail())?;
                 let mut out =
                     Zeroizing::new(vec![0u8; dec.decrypt_len(wrapped).map_err(|_| fail())?]);

@@ -59,7 +59,8 @@
     <article class="card">
       <h3>AS2 — RFC 4130</h3>
       <ul>
-        <li>CMS/S/MIME signing and encryption (RSA, ECDSA)</li>
+        <li>CMS/S/MIME signing and encryption: RSA, RSASSA-PSS, ECDSA; AES-CBC or AES-GCM <code>AuthEnvelopedData</code>; RSA-OAEP, ECDH</li>
+        <li>German energy market: RzÜ 1.11 (<code>Profile::bdew_as2()</code>)</li>
         <li>Signed MDN with the MIC verified, synchronous or asynchronous</li>
         <li>Duplicate detection on receive</li>
         <li>RFC 5402 compression accepted on receive</li>
@@ -136,7 +137,12 @@ async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: 
       <summary>Does it do AS2 as well?</summary>
       <p>
         Yes — RFC 4130: S/MIME signing and encryption, signed MDNs (synchronous,
-        or asynchronous on send), duplicate detection.
+        or asynchronous on send), duplicate detection. For the German energy
+        market, <code>Profile::bdew_as2()</code> implements the
+        <em>Regelungen zum Übertragungsweg</em> 1.11 (binding from 1 April
+        2027): RSASSA-PSS, AES-128-GCM under RSA-OAEP, ECDSA and ECDH received,
+        TLS per BSI TR-03116-4; see
+        <a href="{{ get_url(path='@/docs/profiles.md') | safe }}#bdew-as2">profiles</a>.
       </p>
     </details>
     <details>

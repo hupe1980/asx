@@ -201,8 +201,15 @@ pub fn raw_message(
         Some((cert, key)) => {
             let pair =
                 crate::keys::KeyPair::from_pem(cert, key).map_err(|e| refuse(e.to_string()))?;
-            super::cms_keys::sign_detached_ready(&pair, &entity.entity, session.clock().now())
-                .map_err(|e| refuse(e.to_string()))?
+            let algorithm =
+                super::send_client::signing_algorithm(&crate::profile::Profile::as2(), &pair);
+            super::cms_keys::sign_detached_ready(
+                &pair,
+                algorithm,
+                &entity.entity,
+                session.clock().now(),
+            )
+            .map_err(|e| refuse(e.to_string()))?
         }
         None => entity.entity,
     };
@@ -233,8 +240,13 @@ fn build_mime_envelope(
 ) -> MimeEnvelope {
     if policy.encrypt {
         return MimeEnvelope {
-            content_type: "application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\""
-                .to_string(),
+            content_type: match policy.encryption_cipher {
+                super::SmimeCipher::Aes128Gcm => super::cms_seal::CONTENT_TYPE,
+                super::SmimeCipher::Aes256Cbc => {
+                    "application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\""
+                }
+            }
+            .to_string(),
             body: payload_to_send.into(),
         };
     }

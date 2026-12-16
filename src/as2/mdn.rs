@@ -1,13 +1,12 @@
 use super::{
-    As2MdnSigningCredentials, As2TrustVerifier, AsxError, ErrorCode, ErrorContext,
-    MAX_AS2_MDN_BYTES, ParsedMdn, Result, SessionContext, enforce_payload_limit,
+    As2MdnSigningCredentials, AsxError, ErrorCode, ErrorContext, MAX_AS2_MDN_BYTES, ParsedMdn,
+    Result, SessionContext, enforce_payload_limit,
 };
 
 const AS2_MISSING_FINAL_RECIPIENT_REASON_CODE: &str = "as2_missing_final_recipient";
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use mailparse::{ParsedMail, parse_mail};
 use std::collections::HashSet;
-use std::sync::Arc;
 
 /// Parsed AS2 MDN fields: (final_recipient, original_message_id, disposition, received_content_mic).
 type MdnFields = (
@@ -82,7 +81,7 @@ pub(super) fn parse_mdn_with_signer(
     raw: &[u8],
     require_signed_mdn: bool,
     session: &SessionContext,
-    verifier: &dyn As2TrustVerifier,
+    verify: &dyn Fn(&[u8]) -> Result<crate::crypto::as2_smime::VerifiedSmimeEntity>,
 ) -> Result<(ParsedMdn, Option<Vec<u8>>, Vec<openssl::x509::X509>)> {
     enforce_payload_limit("as2_receive_mdn_parse", raw.len(), MAX_AS2_MDN_BYTES)?;
     if raw.is_empty() {
@@ -118,17 +117,14 @@ pub(super) fn parse_mdn_with_signer(
 
     // A present signature that fails is fatal.
     let verified_entity = if has_signed_content_type {
-        let mdn_body: Arc<[u8]> = Arc::from(raw);
-        let trust = verifier
-            .verify_and_decrypt(session, &mdn_body)
-            .map_err(|err| {
-                AsxError::new(
-                    ErrorCode::SecurityVerificationFailed,
-                    format!("signed MDN signature verification failed: {err}"),
-                    super::ErrorContext::for_session("as2_receive_mdn_verify", session),
-                )
-            })?;
-        trust.protected_entity
+        let verified = verify(raw).map_err(|err| {
+            AsxError::new(
+                ErrorCode::SecurityVerificationFailed,
+                format!("signed MDN signature verification failed: {err}"),
+                super::ErrorContext::for_session("as2_receive_mdn_verify", session),
+            )
+        })?;
+        Some(verified)
     } else {
         None
     };
