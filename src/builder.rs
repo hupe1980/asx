@@ -370,25 +370,11 @@ pub(crate) fn chains_to(
     now: std::time::SystemTime,
 ) -> bool {
     use openssl::stack::Stack;
-    use openssl::x509::store::X509StoreBuilder;
-    use openssl::x509::verify::X509VerifyParam;
     use openssl::x509::{X509, X509StoreContext};
-    let Ok(mut store) = X509StoreBuilder::new() else {
+    let Ok(store) = crate::crypto::anchor_store(anchors.iter().map(Certificate::x509), Some(now))
+    else {
         return false;
     };
-    let Ok(mut param) = X509VerifyParam::new() else {
-        return false;
-    };
-    param.set_time(crate::time_utils::unix_secs(now) as _);
-    if store.set_param(&param).is_err() {
-        return false;
-    }
-    for anchor in anchors {
-        if store.add_cert(anchor.x509().clone()).is_err() {
-            return false;
-        }
-    }
-    let store = store.build();
     let Ok(mut chain) = Stack::<X509>::new() else {
         return false;
     };
@@ -402,6 +388,54 @@ pub(crate) fn chains_to(
     };
     ctx.init(&store, leaf.x509(), &chain, |c| c.verify_cert())
         .unwrap_or(false)
+}
+
+/// Peppol: an OpenPeppol anchor is a G3 access point CA, of one network.
+/// The root would admit SMP certificates as access points; G2 is not
+/// trusted since 2026-04-01 (Peppol PKI 2025). Other anchors (a private
+/// test PKI) are the operator's.
+#[cfg(feature = "as4")]
+fn check_peppol_anchors(profile: &Profile, anchors: &[Certificate]) -> Result<()> {
+    use openssl::nid::Nid;
+    let ap_cas: Vec<Certificate> = crate::profile::PEPPOL_AP_CAS
+        .iter()
+        .map(|pem| Certificate::from_pem(pem))
+        .collect::<Result<_>>()?;
+    let mut networks = Vec::new();
+    for anchor in anchors {
+        let openpeppol = anchor
+            .x509()
+            .subject_name()
+            .entries_by_nid(Nid::ORGANIZATIONNAME)
+            .any(|o| o.data().as_slice() == b"OpenPEPPOL AISBL");
+        if !openpeppol {
+            continue;
+        }
+        match ap_cas.iter().position(|ca| ca.der() == anchor.der()) {
+            Some(network) if !networks.contains(&network) => networks.push(network),
+            Some(_) => {}
+            None => {
+                return Err(refuse(
+                    profile,
+                    "Builder::trust_anchor",
+                    format!(
+                        "{} is not a G3 access point CA; use peppol::ap_anchor (Peppol PKI 2025)",
+                        anchor.subject_cn().unwrap_or_else(|| "the anchor".into())
+                    ),
+                    "",
+                ));
+            }
+        }
+    }
+    if networks.len() > 1 {
+        return Err(refuse(
+            profile,
+            "Builder::trust_anchor",
+            "the production and the test access point CA together; a client serves one network",
+            "",
+        ));
+    }
+    Ok(())
 }
 
 /// BDEW: the partner's triple (RzÜ AS4 2.6 Kap. 5.2) and its endpoint
@@ -815,6 +849,10 @@ fn validate<C>(builder: Builder<C>, protocol: Protocol) -> Result<ClientConfig> 
             "at least one trust anchor is required",
             "",
         ));
+    }
+    #[cfg(feature = "as4")]
+    if p.id() == ProfileId::Peppol203 {
+        check_peppol_anchors(p, &anchors)?;
     }
     if !chains_to(signer_leaf, &chain[1..], &anchors, now) {
         return Err(refuse(

@@ -6,7 +6,6 @@ use openssl::bn::BigNum;
 use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
 use openssl::stack::Stack;
-use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::{X509, X509StoreContext};
 use sha2::{Digest, Sha256};
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -116,14 +115,11 @@ pub(crate) fn validate_chain_offline(
             }
             certs
         };
-        let mut builder = X509StoreBuilder::new()
-            .map_err(|err| pkix_error(format!("failed to initialize PKIX trust store: {err}")))?;
-        for cert in &trust_anchor_certs {
-            builder.add_cert(cert.clone()).map_err(|err| {
-                pkix_error(format!("failed to add trust-anchor certificate: {err}"))
-            })?;
-        }
-        std::sync::Arc::new(builder.build())
+        std::sync::Arc::new(
+            crate::crypto::anchor_store(&trust_anchor_certs, None).map_err(|err| {
+                pkix_error(format!("failed to build the PKIX trust store: {err}"))
+            })?,
+        )
     };
 
     let mut context = X509StoreContext::new().map_err(|err| {

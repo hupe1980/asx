@@ -2645,3 +2645,77 @@ fn digest_enveloped_reference(
 
     Ok(())
 }
+
+/// Whether every `ds:Signature` of the `wsse:Security` header names its
+/// signer as Peppol AS4 2.0.3 §4.7 requires: `ds:KeyInfo` holds exactly a
+/// `wsse:SecurityTokenReference` with exactly one `wsse:Reference` to a
+/// `#X509v3` `wsse:BinarySecurityToken` of the same header (no inline
+/// `ds:X509Data`, no PKI path, no key identifier, no issuer/serial).
+pub(crate) fn signer_is_x509v3_token(soap_xml: &str) -> bool {
+    let Ok(doc) = Document::parse(soap_xml) else {
+        return false;
+    };
+    fn elements<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Vec<roxmltree::Node<'a, 'i>> {
+        n.children().filter(|c| c.is_element()).collect()
+    }
+    /// The one element child, if there is exactly one.
+    fn only<'a, 'i>(n: roxmltree::Node<'a, 'i>) -> Option<roxmltree::Node<'a, 'i>> {
+        match elements(n).as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+    let is_wsse = |n: &roxmltree::Node<'_, '_>, name: &str| {
+        n.tag_name().namespace() == Some(WSSE_NS) && n.tag_name().name() == name
+    };
+    let headers: Vec<_> = doc
+        .descendants()
+        .filter(|n| n.is_element() && is_wsse(n, "Security"))
+        .collect();
+    let signatures: Vec<_> = headers
+        .iter()
+        .flat_map(|h| elements(*h))
+        .filter(|n| is_ds_element(*n, "Signature"))
+        .collect();
+    !signatures.is_empty()
+        && signatures.iter().all(|signature| {
+            let Some(security) = signature.parent() else {
+                return false;
+            };
+            let key_info: Vec<_> = elements(*signature)
+                .into_iter()
+                .filter(|n| is_ds_element(*n, "KeyInfo"))
+                .collect();
+            let [key_info] = key_info.as_slice() else {
+                return false;
+            };
+            let Some(str_) = only(*key_info).filter(|n| is_wsse(n, "SecurityTokenReference"))
+            else {
+                return false;
+            };
+            let Some(reference) = only(str_) else {
+                return false;
+            };
+            let Some(id) = reference
+                .attribute("URI")
+                .and_then(|u| u.strip_prefix('#'))
+                .filter(|id| is_wsse(&reference, "Reference") && !id.is_empty())
+            else {
+                return false;
+            };
+            let tokens: Vec<_> = doc
+                .descendants()
+                .filter(|n| {
+                    n.is_element()
+                        && (n.attribute((WSU_NS, "Id")) == Some(id)
+                            || n.attribute("Id") == Some(id))
+                })
+                .collect();
+            matches!(tokens.as_slice(), [token]
+                if is_wsse(token, "BinarySecurityToken")
+                    && token.parent() == Some(security)
+                    && token
+                        .attribute("ValueType")
+                        .is_some_and(|v| v.ends_with(WSSE_X509_V3_VALUE_TYPE_SUFFIX)))
+        })
+}

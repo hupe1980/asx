@@ -90,13 +90,19 @@ fn counted(g: &Genuine) -> Counted {
 
 /// A genuine two-payload message under `preset`.
 async fn genuine2(preset: Preset) -> Genuine {
+    genuine(preset, 2).await
+}
+
+/// A genuine message with `parts` payloads under `preset`.
+async fn genuine(preset: Preset, parts: usize) -> Genuine {
     let pair = peers::pair(preset);
-    let message = preset
-        .message(&pair.to_b, b"first payload")
-        .payload(Payload::new(
+    let mut message = preset.message(&pair.to_b, b"first payload");
+    if parts == 2 {
+        message = message.payload(Payload::new(
             b"second payload".to_vec(),
             "application/octet-stream",
         ));
+    }
     pair.sender
         .send(message)
         .await
@@ -105,8 +111,9 @@ async fn genuine2(preset: Preset) -> Genuine {
     Genuine { pair, request }
 }
 
+/// A genuine BDEW message: one payload, the most RzÜ AS4 2.6 Kap. 7.2 allows.
 async fn bdew2() -> Genuine {
-    genuine2(Preset::Bdew).await
+    genuine(Preset::Bdew, 1).await
 }
 
 /// The `Id` values of the `xenc:EncryptedData` elements, in header order.
@@ -165,8 +172,8 @@ fn in_key(soap: &str, f: impl FnOnce(&str) -> String) -> String {
 
 #[tokio::test]
 async fn genuine_message_decrypts_with_one_key_operation() {
-    for preset in [Preset::Bdew, Preset::Edelivery] {
-        let g = genuine2(preset).await;
+    for (preset, parts) in [(Preset::Bdew, 1), (Preset::Edelivery, 2)] {
+        let g = genuine(preset, parts).await;
         let r = counted(&g);
         let answer = r.post(g.with_parts(&g.parts())).await;
         assert!(answer.is_receipt(), "{preset:?}: {answer:?}");
@@ -221,7 +228,8 @@ async fn messaging_digest_failure_is_pre_key() {
 
 #[tokio::test]
 async fn two_encrypted_data_for_one_cid() {
-    let g = bdew2().await;
+    // Two parts: the second is the one changed.
+    let g = genuine2(Preset::Edelivery).await;
     let r = counted(&g);
     let soap = g.soap();
     let first_cid = {
@@ -265,7 +273,8 @@ async fn data_reference_to_a_duplicate_id() {
 
 #[tokio::test]
 async fn orphan_encrypted_data() {
-    let g = bdew2().await;
+    // Two parts: the second is the one changed.
+    let g = genuine2(Preset::Edelivery).await;
     let r = counted(&g);
     let id = data_ids(&g.soap())[1].clone();
     let answer = r
@@ -492,7 +501,8 @@ async fn suite_outside_partner_set_is_rejected_before_unwrap() {
 
 #[tokio::test]
 async fn part_without_encrypted_data() {
-    let g = bdew2().await;
+    // Two parts: the second is the one changed.
+    let g = genuine2(Preset::Edelivery).await;
     let r = counted(&g);
     let id = data_ids(&g.soap())[1].clone();
     let answer = r
@@ -509,7 +519,8 @@ async fn part_without_encrypted_data() {
 /// "decrypted": with no header envelope it is refused as unencrypted.
 #[tokio::test]
 async fn plaintext_xml_mentioning_encrypted_data_is_refused() {
-    let g = bdew2().await;
+    // Two parts: the second is the one changed.
+    let g = genuine2(Preset::Edelivery).await;
     let r = counted(&g);
     let soap = g.soap();
     let k = key_element(&soap);
@@ -792,4 +803,142 @@ async fn a_failing_first_handle_is_not_retried_with_the_second() {
     answer.assert_refused("EBMS:0102");
     assert_eq!(r.keys[1].decrypts(), 0, "the second handle is not tried");
     assert_eq!(r.calls.load(Ordering::SeqCst), 0, "not delivered");
+}
+
+// ── The inbound security matrix ──────────────────────────────────────────────
+
+/// `soap` without every `<prefix:name …>…</prefix:name>` element.
+fn without(soap: &str, element: &str) -> String {
+    let (open, close) = (format!("<{element} "), format!("</{element}>"));
+    let mut out = soap.to_string();
+    while let Some(start) = out.find(&open) {
+        let end = start + out[start..].find(&close).expect("closing tag") + close.len();
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+/// Unsigned: no `ds:Signature`.
+fn unsigned(soap: String) -> String {
+    without(&soap, "ds:Signature")
+}
+
+/// Unencrypted: no encryption structure; the parts go as they are and the
+/// signature over the header stays valid.
+fn unencrypted(soap: String) -> String {
+    without(&without(&soap, "xenc:EncryptedKey"), "xenc:EncryptedData")
+}
+
+/// Every AS4 preset refuses an unsigned, an unencrypted and an unsigned and
+/// unencrypted message before any key operation and never delivers it. The
+/// code: unsigned is EBMS:0101 under BDEW (RzÜ AS4 2.6 Kap. 5, Verstoßvariante
+/// 2, whether encrypted or not) and EBMS:0103 elsewhere (ebMS3 §6.7.2
+/// PolicyNoncompliance); signed but unencrypted is EBMS:0103 everywhere
+/// (Verstoßvariante 4). The table in `site/content/docs/security.md` is this
+/// test.
+#[tokio::test]
+async fn inbound_security_matrix() {
+    type Mutation = fn(String) -> String;
+    let rows: [(&str, Mutation); 3] = [
+        ("unsigned", unsigned),
+        ("unencrypted", unencrypted),
+        ("unsigned and unencrypted", |s| unsigned(unencrypted(s))),
+    ];
+    for preset in peers::AS4_PRESETS {
+        let g = genuine(preset, 1).await;
+        for (row, mutate) in rows {
+            let expected = match (preset, row) {
+                (Preset::Bdew, "unencrypted") => "EBMS:0103",
+                (Preset::Bdew, _) => "EBMS:0101",
+                _ => "EBMS:0103",
+            };
+            let r = counted(&g);
+            let answer = r.post(g.mutated(mutate)).await;
+            assert_eq!(
+                answer.ebms_code(),
+                Some(expected),
+                "{preset:?} {row}: {answer:?}"
+            );
+            r.assert_pre_key(&answer, expected);
+        }
+    }
+}
+
+// ── Peppol: the signer token (Peppol AS4 2.0.3 §4.7) ─────────────────────────
+
+/// The signature's `ds:KeyInfo` carries the signer as inline `ds:X509Data`
+/// instead of a reference to its `#X509v3` BinarySecurityToken. `KeyInfo` is
+/// not signed: the signature stays valid and names the same certificate.
+fn inline_signer(soap: String) -> String {
+    let sig = soap.find("<ds:Signature").expect("ds:Signature");
+    let start = sig + soap[sig..].find("<ds:KeyInfo").expect("signature KeyInfo");
+    let end = start + soap[start..].find("</ds:KeyInfo>").unwrap() + "</ds:KeyInfo>".len();
+    let key_info = &soap[start..end];
+    let at = key_info.find("URI=\"#").expect("token reference") + 6;
+    let id = &key_info[at..at + key_info[at..].find('"').unwrap()];
+    let token = soap.find(&format!("Id=\"{id}\"")).expect("the token");
+    let open = token + soap[token..].find('>').unwrap() + 1;
+    let b64 = &soap[open..open + soap[open..].find("</wsse:BinarySecurityToken>").unwrap()];
+    let inline = format!(
+        "<ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo>",
+        b64.trim()
+    );
+    format!("{}{}{}", &soap[..start], inline, &soap[end..])
+}
+
+/// Under `peppol()` a signer named any other way than by a reference to a
+/// `#X509v3` BinarySecurityToken is refused with EBMS:0103 before any key
+/// use. The same message is delivered under eDelivery: the rule is Peppol's,
+/// and the mutation keeps the signature valid.
+#[tokio::test]
+async fn peppol_names_the_signer_by_an_x509v3_token_only() {
+    let g = genuine(Preset::Peppol, 1).await;
+    let r = counted(&g);
+    let answer = r.post(g.mutated(inline_signer)).await;
+    r.assert_pre_key(&answer, "EBMS:0103");
+    assert!(answer.description().contains("4.7"), "{answer:?}");
+
+    let control = genuine(Preset::Edelivery, 1).await;
+    let r = counted(&control);
+    let answer = r.post(control.mutated(inline_signer)).await;
+    assert!(
+        answer.is_receipt(),
+        "eDelivery accepts inline X509Data: {answer:?}"
+    );
+    assert_eq!(r.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Under `bdew()` a signed message declaring two parts is refused with
+/// EBMS:0010 (RzÜ AS4 2.6 Kap. 7.2), after authentication and before any part
+/// is matched or a key used. The sender re-signs the header it changed, so
+/// the refusal is the count, not the signature.
+#[tokio::test]
+async fn bdew_refuses_a_second_declared_part_before_any_key_use() {
+    let g = bdew2().await;
+    let r = counted(&g);
+    let soap = g.soap();
+    let start = soap.find("<ebms:PartInfo").expect("ebms:PartInfo");
+    let end = start + soap[start..].find("</ebms:PartInfo>").unwrap() + "</ebms:PartInfo>".len();
+    let at = soap[start..].find("href=\"").unwrap() + start + 6;
+    let cid = &soap[at..at + soap[at..].find('"').unwrap()];
+    let second_cid = cid.replacen("cid:", "cid:second-", 1);
+    let declared = format!(
+        "{}{}{}",
+        &soap[..end],
+        soap[start..end].replace(cid, &second_cid),
+        &soap[end..]
+    );
+    // Sign the second part too, so the refusal is the count, not coverage.
+    let reference = format!("<ds:Reference URI=\"{second_cid}\"></ds:Reference>");
+    let signed_info = declared.find("</ds:SignedInfo>").expect("ds:SignedInfo");
+    let declared = format!(
+        "{}{reference}{}",
+        &declared[..signed_info],
+        &declared[signed_info..]
+    );
+    let mut attachments = g.plaintext_attachments();
+    attachments.push((second_cid.clone(), b"second transfer file".to_vec()));
+    let soap = inbound_harness::resign(&declared, &attachments, &g.pair.a.signing);
+    let answer = r.post(g.with_soap(&soap)).await;
+    r.assert_pre_key(&answer, "EBMS:0010");
 }

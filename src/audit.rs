@@ -116,10 +116,12 @@ impl AuditDurability {
 
 /// One exchange leg's evidence.
 ///
-/// The receipt or MDN of a leg always acknowledges [`message_id`](Self::message_id):
-/// the library cannot build a record whose signal names another message.
+/// The library cannot build a record whose receipt or MDN names another
+/// message. A record read back from a store is read as stored and never
+/// refused; [`Receipt::is_nrr`](crate::Receipt::is_nrr) re-applies the send-time
+/// rule to it, so an altered record does not read as evidence.
 ///
-/// Opaque: the library alone builds it. `Serialize`/`Deserialize` produce and
+/// The library alone builds it. `Serialize`/`Deserialize` produce and
 /// read the stored-data contract (byte fields standard padded base64, digests
 /// lowercase hex, `recorded_at` RFC 3339 UTC with milliseconds, `null` for an
 /// absent value, unknown fields ignored on read), which is how an embedder
@@ -273,17 +275,34 @@ impl AuditRecord {
         self.quirks = quirks;
     }
 
-    /// Whether the leg's signal is Non-Repudiation of Receipt: signed, and
-    /// (AS4) echoing the message's digests or (AS2) carrying the matched MIC.
+    /// Whether the leg's signal is Non-Repudiation of Receipt, decided from
+    /// the record as stored: the signal is signed, its reference (if any)
+    /// names [`message_id`](Self::message_id), and (AS4) it echoes every
+    /// [`references`](Self::references) entry with the same algorithm and
+    /// digest, no URI twice, in any order, or (AS2) the MIC matched. This is
+    /// the rule `send` applies to the partner's receipt, re-applied on every
+    /// read, so a record changed in storage does not read as evidence.
     #[cfg_attr(not(any(feature = "as2", feature = "as4")), allow(dead_code))]
     pub(crate) fn signal_is_nrr(&self) -> bool {
         self.signal.as_ref().is_some_and(|s| {
             s.signed
+                && s.ref_to_message_id
+                    .as_deref()
+                    .is_none_or(|r| bare_id(r) == bare_id(&self.message_id))
                 && match self.protocol {
-                    Protocol::As4 => !s.nrr.is_empty(),
+                    Protocol::As4 => echoes_every_reference(&self.references, &s.nrr),
                     Protocol::As2 => self.mic.is_some(),
                 }
         })
+    }
+
+    /// The signal's reference (`eb:RefToMessageId`, MDN
+    /// `Original-Message-ID`) and its echoed NRR references, as stored.
+    #[cfg_attr(not(any(feature = "as2", feature = "as4")), allow(dead_code))]
+    pub(crate) fn signal_acknowledgement(&self) -> Option<(Option<&str>, &[SignedReference])> {
+        self.signal
+            .as_ref()
+            .map(|s| (s.ref_to_message_id.as_deref(), s.nrr.as_slice()))
     }
 
     pub(crate) fn signal_sha256(&self) -> Option<&str> {
@@ -626,6 +645,30 @@ fn reference_digests<'a>(
                 .unwrap_or_else(|_| digest_b64.as_bytes().to_vec()),
         })
         .collect()
+}
+
+/// Whether `echo` is a complete NRR echo of `signed`: both non-empty, no URI
+/// echoed twice, and every signed reference echoed by URI with an equal
+/// algorithm and digest (compared in constant time). Order is irrelevant and
+/// extra echoes are tolerated, as on send
+/// (`as4::receipt_verify::verify_non_repudiation`).
+fn echoes_every_reference(signed: &[SignedReference], echo: &[SignedReference]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    if signed.is_empty() || echo.is_empty() {
+        return false;
+    }
+    let unique = echo
+        .iter()
+        .enumerate()
+        .all(|(i, r)| echo[..i].iter().all(|earlier| earlier.uri != r.uri));
+    unique
+        && signed.iter().all(|reference| {
+            echo.iter().any(|e| {
+                e.uri == reference.uri
+                    && e.digest_algorithm == reference.digest_algorithm
+                    && bool::from(e.digest.ct_eq(&reference.digest))
+            })
+        })
 }
 
 /// A message id without the angle brackets AS2 headers carry.

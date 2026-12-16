@@ -275,7 +275,7 @@ pub(crate) fn finish_receive_coded(
         }
         ReceiveOutcome::Rejected | ReceiveOutcome::Storage => {
             let kind = err.map(error_kind).unwrap_or("rejected");
-            let code = ebms_code.or_else(|| err.map(ebms_code_for)).unwrap_or("");
+            let code = ebms_code.unwrap_or("");
             span.record("error.kind", kind);
             if !code.is_empty() {
                 span.record("ebms.code", code);
@@ -287,21 +287,6 @@ pub(crate) fn finish_receive_coded(
     metrics_impl::receive(protocol, outcome.as_str(), duration);
     #[cfg(not(feature = "metrics"))]
     let _ = protocol;
-}
-
-/// The ebMS 3.0 §6.7 code an inbound rejection maps to (the code a
-/// receiver returns in its `eb:Error`).
-pub(crate) fn ebms_code_for(err: &AsxError) -> &'static str {
-    match err.code {
-        ErrorCode::SecurityVerificationFailed
-        | ErrorCode::CertificateRevoked
-        | ErrorCode::CertificateExpired => "EBMS:0101",
-        ErrorCode::DecryptionFailed => "EBMS:0102",
-        ErrorCode::ParseFailed | ErrorCode::InteropViolation => "EBMS:0009",
-        ErrorCode::PolicyViolation => "EBMS:0010",
-        ErrorCode::PayloadTooLarge => "EBMS:0303",
-        _ => "EBMS:0004",
-    }
 }
 
 /// A receipt or MDN verification ended (`asx_receipt_verifications_total`).

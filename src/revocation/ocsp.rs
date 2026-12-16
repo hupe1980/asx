@@ -8,8 +8,6 @@ use openssl::hash::MessageDigest;
 use openssl::ocsp::OcspResponseStatus;
 use openssl::ocsp::{OcspCertId, OcspCertStatus, OcspFlag, OcspRequest, OcspResponse};
 use openssl::stack::Stack;
-use openssl::x509::store::X509StoreBuilder;
-use openssl::x509::verify::X509VerifyParam;
 use openssl::x509::{X509, X509Ref};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -115,14 +113,7 @@ pub(crate) fn verify(
         ));
     }
     let basic = response.basic().map_err(|e| e.to_string())?;
-    let mut store = X509StoreBuilder::new().map_err(|e| e.to_string())?;
-    let mut param = X509VerifyParam::new().map_err(|e| e.to_string())?;
-    param.set_time(crate::time_utils::unix_secs(now) as _);
-    store.set_param(&param).map_err(|e| e.to_string())?;
-    for anchor in anchors {
-        store.add_cert(anchor.clone()).map_err(|e| e.to_string())?;
-    }
-    let store = store.build();
+    let store = crate::crypto::anchor_store(anchors, Some(now)).map_err(|e| e.to_string())?;
     let mut certs = Stack::new().map_err(|e| e.to_string())?;
     certs.push(issuer.to_owned()).map_err(|e| e.to_string())?;
     for cert in untrusted {

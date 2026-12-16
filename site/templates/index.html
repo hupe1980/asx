@@ -74,7 +74,7 @@
         <li>Signed receipts verified as non-repudiation evidence</li>
         <li>One-Way/Push, the BDEW path switch, the ebMS3 test service and the 4ÜNB Fahrplan connectivity test</li>
         <li>BDEW: SM-PKI mutual TLS with BrainpoolP256r1 (BSI TR-03116-3)</li>
-        <li>Peppol dynamic discovery (BDXL, SMP)</li>
+        <li>Peppol: the G3 PKI built in, dynamic discovery (BDXL, SMP), Message Level Status</li>
       </ul>
       <a class="more" href="{{ get_url(path='@/docs/as4.md') | safe }}">AS4 guide →</a>
     </article>
@@ -137,6 +137,16 @@ async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: 
       <p>
         Yes — RFC 4130: S/MIME signing and encryption, signed MDNs (synchronous,
         or asynchronous on send), duplicate detection.
+      </p>
+    </details>
+    <details>
+      <summary>Is it ready for the Peppol G3 PKI and MLS?</summary>
+      <p>
+        Yes. The Peppol PKI 2025 (G3) access point and SMP CAs ship with the
+        crate (<code>peppol::ap_anchor</code>, <code>Smp::new</code>), and
+        <code>peppol::mls</code> says whom to send the Message Level Status to,
+        ahead of the 2027 phase-in; see
+        <a href="{{ get_url(path='@/docs/as4.md') | safe }}#peppol">Peppol</a>.
       </p>
     </details>
     <details>

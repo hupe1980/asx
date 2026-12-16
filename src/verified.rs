@@ -88,6 +88,8 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Verified<T> {
 pub struct Receipt {
     message_id: Option<String>,
     timestamp: Option<std::time::SystemTime>,
+    ref_to_message_id: Option<String>,
+    references: Vec<crate::audit::SignedReference>,
     nrr: bool,
 }
 
@@ -108,12 +110,37 @@ impl Receipt {
         self.timestamp
     }
 
+    /// The message the receipt acknowledges, verbatim as the signal carried
+    /// it: AS4 `eb:RefToMessageId`, AS2 MDN `Original-Message-ID` (which may
+    /// carry angle brackets). `None` when the signal had none.
+    ///
+    /// The library never builds a record whose receipt names another
+    /// message; a record read back from a store is read as stored, and
+    /// [`is_nrr`](Self::is_nrr) is `false` if this names a message other than
+    /// [`AuditRecord::message_id`].
+    pub fn ref_to_message_id(&self) -> Option<&str> {
+        self.ref_to_message_id.as_deref()
+    }
+
+    /// The `ds:Reference`s the AS4 receipt echoed in its
+    /// `ebbpsig:NonRepudiationInformation`, in stored order; to be compared
+    /// with [`AuditRecord::references`]. Empty for AS2, whose evidence is the
+    /// MIC, and for a receipt without NRR.
+    pub fn references(&self) -> &[crate::audit::SignedReference] {
+        &self.references
+    }
+
     /// Whether the receipt is Non-Repudiation of Receipt: the signer cannot
     /// deny having received exactly the message it acknowledges. AS4: the
-    /// receipt is signed and its `ebbpsig:NonRepudiationInformation` echoed
-    /// every `ds:Reference` of the message with a matching digest
-    /// ([`AuditRecord::references`]). AS2: the MDN is signed and its MIC
-    /// matched (RFC 4130 §7.3).
+    /// receipt is signed, names the message, and its
+    /// `ebbpsig:NonRepudiationInformation` echoes every `ds:Reference` of the
+    /// message ([`AuditRecord::references`]) with an equal algorithm and
+    /// digest, in any order, no URI twice. AS2: the MDN is signed, names the
+    /// message, and its MIC matched (RFC 4130 §7.3).
+    ///
+    /// The rule is re-applied to the record on every read, so a record
+    /// altered in storage reads `false`. The store's integrity, and any
+    /// signature over the stored record, stay the embedder's.
     ///
     /// Every receipt the library issues is NRR. A partner's receipt is NRR
     /// unless the partner was configured with
@@ -133,9 +160,12 @@ impl Receipt {
             return None;
         }
         let (message_id, timestamp) = record.signal_identity()?;
+        let (ref_to_message_id, references) = record.signal_acknowledgement()?;
         Some(Self {
             message_id: message_id.map(str::to_owned),
             timestamp: timestamp.and_then(crate::time_utils::parse_xsd_datetime),
+            ref_to_message_id: ref_to_message_id.map(str::to_owned),
+            references: references.to_vec(),
             nrr: record.signal_is_nrr(),
         })
     }
@@ -147,6 +177,8 @@ impl Receipt {
         Self::from_record(record).unwrap_or(Self {
             message_id: None,
             timestamp: None,
+            ref_to_message_id: None,
+            references: Vec::new(),
             nrr: false,
         })
     }

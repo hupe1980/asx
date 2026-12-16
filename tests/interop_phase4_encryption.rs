@@ -1,7 +1,7 @@
 #![cfg(all(feature = "as4", feature = "http-client"))]
 //! phase4 as the live counterparty for AS4 payload encryption: signed,
 //! compressed and **encrypted** BDEW business messages (ECDH-ES + ConcatKDF on BrainpoolP256r1, SKI recipient, the WSS
-//! SwA envelope) in both directions, two payloads each, receipts verified as
+//! SwA envelope) in both directions, one payload each (RzÜ AS4 2.6 Kap. 7.2), receipts verified as
 //! NRR evidence on both sides, and a ciphertext tamper per direction.
 //!
 //! Runs on the phase4 harness (`common/phase4/`); `#[ignore]`d, needs Docker:
@@ -36,7 +36,7 @@ use phase4::exchange::{
     tampered_crate_to_phase4, tampered_phase4_to_crate,
 };
 use phase4::http::Tamper;
-use phase4::inbound::CrateInbound;
+use phase4::inbound::{Captured, CrateInbound};
 use phase4::peer::{PeerConfig, PeerSendRequest, Phase4Peer, TestPayload};
 use phase4::pki::RunPki;
 use phase4::variant::ProfileVariant;
@@ -67,7 +67,12 @@ async fn crate_inbound(peer: &Phase4Peer, pki: &RunPki, v: &ProfileVariant) -> C
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Two business payloads (MSCONS-like second part).
+/// One business payload: RzÜ AS4 2.6 Kap. 7.2 allows exactly one per message.
+fn one_payload() -> Case {
+    Case::Payloads(vec![edifact_payload()])
+}
+
+/// Two business payloads (MSCONS-like second part): more than BDEW allows.
 fn two_payloads() -> Case {
     Case::Payloads(vec![
         edifact_payload(),
@@ -78,7 +83,7 @@ fn two_payloads() -> Case {
     ])
 }
 
-/// crate → phase4: phase4 decrypts both parts (SKI-referenced ECDH-ES key,
+/// crate → phase4: phase4 decrypts the part (SKI-referenced ECDH-ES key,
 /// SwA `CipherReference`s), verifies the crate's signature over the
 /// decrypted parts and returns a signed receipt `As4::send` verifies as NRR
 /// evidence.
@@ -87,7 +92,7 @@ fn two_payloads() -> Case {
 async fn bdew_to_phase4() {
     let v = ProfileVariant::Bdew;
     let (peer, pki) = start(v).await;
-    let result = crate_to_phase4(&peer, &pki, &v, &two_payloads()).await;
+    let result = crate_to_phase4(&peer, &pki, &v, &one_payload()).await;
     if let Ok(evidence) = &result {
         println!(
             "phase4 decrypted and receipted {} ({} NRR digests)",
@@ -102,14 +107,14 @@ async fn bdew_to_phase4() {
 
 /// phase4 → crate: the crate authenticates, decrypts phase4's envelope
 /// (standalone `xenc:ReferenceList`), verifies the `cid:` digests over the
-/// decrypted parts, delivers both and answers with a receipt phase4 accepts.
+/// decrypted part, delivers it and answers with a receipt phase4 accepts.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker and the phase4 peer: just interop"]
 async fn bdew_from_phase4() {
     let v = ProfileVariant::Bdew;
     let (peer, pki) = start(v).await;
     let inbound = crate_inbound(&peer, &pki, &v).await;
-    let result = phase4_to_crate(&peer, &pki, &inbound, &v, &two_payloads(), true).await;
+    let result = phase4_to_crate(&peer, &pki, &inbound, &v, &one_payload(), true).await;
     if let Ok(evidence) = &result {
         println!(
             "the crate decrypted {} and phase4 accepted its receipt ({} NRR entries)",
@@ -130,7 +135,7 @@ async fn tampered_to_phase4_is_refused() {
         &peer,
         &pki,
         &v,
-        &two_payloads(),
+        &one_payload(),
         Tamper::FlipByteInCiphertext,
     )
     .await;
@@ -150,7 +155,7 @@ async fn tampered_from_phase4_is_refused() {
         &peer,
         &inbound,
         &v,
-        &two_payloads(),
+        &one_payload(),
         true,
         Tamper::FlipByteInCiphertext,
     )
@@ -162,29 +167,16 @@ async fn tampered_from_phase4_is_refused() {
 /// AS4-Profil 2.2.6.2.2): one `xenc:EncryptedKey` (kw-aes128) whose
 /// `ds:KeyInfo` holds an ECDH-ES `xenc11:AgreementMethod` with ConcatKDF and
 /// the recipient referenced by X509 SKI, and one `EncryptedData` per
-/// payload part. The capture is then fed to the crate, which must receipt
-/// it.
+/// payload part. The capture of a two-part push is then fed to the crate,
+/// which refuses it (one transfer file per message), and a one-part push is
+/// receipted.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs Docker and the phase4 peer: just interop"]
 async fn bdew_from_phase4_wire_shape() {
     let v = ProfileVariant::Bdew;
     let (peer, pki) = start(v).await;
     let inbound = crate_inbound(&peer, &pki, &v).await;
-    let _ = peer
-        .send(PeerSendRequest {
-            variant: v,
-            to_url: inbound.capture_url(),
-            message_id: format!("{}@asx.phase4.test", uuid::Uuid::new_v4()),
-            ping: false,
-            payloads: two_payloads().payloads(),
-            encrypt: true,
-        })
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
-    let captured = inbound
-        .take_capture(Duration::from_secs(15))
-        .await
-        .expect("phase4 sent nothing to /capture");
+    let captured = capture(&peer, &inbound, v, two_payloads()).await;
     let body = String::from_utf8_lossy(&captured.body);
     let start = body.find("<wsse:Security").expect("wsse:Security");
     let end = body[start..].find("</wsse:Security>").expect("end") + start;
@@ -209,6 +201,18 @@ async fn bdew_from_phase4_wire_shape() {
         2,
         "one SwA EncryptedData per payload part"
     );
+    // Two transfer files in one message: refused on the signed header,
+    // before any key operation (RzÜ AS4 2.6 Kap. 7.2).
+    let response = inbound.feed(&captured).await;
+    assert!(
+        response.ebms_error_code().as_deref() == Some("EBMS:0010"),
+        "two parts must be refused with EBMS:0010: {} {}",
+        response.status,
+        response.text()
+    );
+
+    // One part: receipted.
+    let captured = capture(&peer, &inbound, v, one_payload()).await;
     let response = inbound.feed(&captured).await;
     assert!(
         response.is_receipt(),
@@ -216,4 +220,28 @@ async fn bdew_from_phase4_wire_shape() {
         response.status,
         response.text()
     );
+}
+
+/// phase4 sends `case` to the capture endpoint; the captured request.
+async fn capture(
+    peer: &Phase4Peer,
+    inbound: &CrateInbound,
+    v: ProfileVariant,
+    case: Case,
+) -> Captured {
+    let _ = peer
+        .send(PeerSendRequest {
+            variant: v,
+            to_url: inbound.capture_url(),
+            message_id: format!("{}@asx.phase4.test", uuid::Uuid::new_v4()),
+            ping: false,
+            payloads: case.payloads(),
+            encrypt: true,
+        })
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    inbound
+        .take_capture(Duration::from_secs(15))
+        .await
+        .expect("phase4 sent nothing to /capture")
 }

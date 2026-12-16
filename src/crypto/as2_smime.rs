@@ -5,7 +5,6 @@ use openssl::nid::Nid;
 use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
 use openssl::pkey::PKey;
 use openssl::stack::Stack;
-use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::{X509, X509Ref, X509StoreContext};
 use std::borrow::Cow;
 
@@ -114,23 +113,15 @@ fn verify_smime_signed_payload_inner(
         if let Some(ref pre) = options.chain_policy.pre_built_x509_store {
             pre
         } else {
-            let mut builder = X509StoreBuilder::new().map_err(|err| {
-                AsxError::new(
-                    ErrorCode::SecurityVerificationFailed,
-                    format!("failed to initialize X509 trust store: {err}"),
-                    ErrorContext::new("as2_smime_verify"),
-                )
-            })?;
-            for cert in &trust_anchor_certs {
-                builder.add_cert(cert.clone()).map_err(|err| {
+            fresh_store = Some(
+                crate::crypto::anchor_store(&trust_anchor_certs, None).map_err(|err| {
                     AsxError::new(
                         ErrorCode::SecurityVerificationFailed,
-                        format!("failed to add trust-anchor certificate: {err}"),
+                        format!("failed to build the X509 trust store: {err}"),
                         ErrorContext::new("as2_smime_verify"),
                     )
-                })?;
-            }
-            fresh_store = Some(builder.build());
+                })?,
+            );
             fresh_store.as_ref().unwrap()
         };
 

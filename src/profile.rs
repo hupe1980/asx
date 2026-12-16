@@ -39,6 +39,13 @@ pub(crate) const CONFIRM_SWITCH_ACTION: &str =
 pub(crate) const BDEW_AGREEMENT: &str = "https://www.bdew.de/as4/communication/agreement";
 pub(crate) const PEPPOL_AGREEMENT: &str = "urn:fdc:peppol.eu:2017:agreements:tia:ap_provider";
 pub(crate) const PEPPOL_PARTY_TYPE: &str = "urn:fdc:peppol.eu:2017:identifiers:ap";
+/// `PEPPOL ACCESS POINT CA - G3` and its test twin (Peppol PKI 2025;
+/// SHA-256 fingerprints checked in `peppol::tests`).
+#[cfg(feature = "as4")]
+pub(crate) const PEPPOL_AP_CAS: [&[u8]; 2] = [
+    include_bytes!("peppol/g3/ap-ca.pem"),
+    include_bytes!("peppol/g3/ap-test-ca.pem"),
+];
 /// ebMS3 Core §5.2.2 default action, also BDEW's fixed action (B Kap. 2.3.1.2.2).
 pub(crate) const DEFAULT_ACTION: &str = "http://docs.oasis-open.org/ebxml-msg/as4/200902/action";
 pub(crate) const INITIATOR_ROLE: &str =
@@ -175,6 +182,8 @@ impl Profile {
     /// | AgreementRef | `https://www.bdew.de/as4/communication/agreement`, no `pmode`/`type` (B Kap. 2.3.2) |
     /// | Inbound senders | any sender whose verified SM-PKI subject carries the claimed MP-ID, plus the pins of a configured partner (B Kap. 2.3.2, 2.3.4.4) |
     /// | Test service | the ebMS3 test service and the Fahrplan test (Service `…/services/FP` with the ebMS3 test action, payload-less; 4ÜNB Regelungen Fahrplanprozess 2.3 §4.3.1): receipted, never delivered (B Kap. 2.3.6); sent with [`Message::ping`](crate::as4::Message::ping) |
+    /// | Payloads | exactly one per business message (RzÜ AS4 2.6 Kap. 7.2 "Es wird genau eine Übertragungsdatei übermittelt"): `send` refuses a second, inbound more parts are `EBMS:0010`. Market processes use Service MP; that the other services are not allowed for them (Kap. 7.2) is the embedder's rule |
+    /// | Refusal codes | unsigned `EBMS:0101`, undecryptable `EBMS:0102`, signed but unencrypted `EBMS:0103` (RzÜ AS4 2.6 Kap. 5) |
     /// | Path switch | B Kap. 2.2.8 "MUSS zusätzlich einen AS4-Übertragungspfadänderungsdienst (Kapitel 2.3.7) implementieren": Service `https://www.bdew.de/as4/communication/services/pathSwitch`, Actions `https://www.bdew.de/as4/communication/actions/requestSwitch` and `…/actions/confirmSwitch` (B Kap. 2.3.1.2.1, 2.3.1.2.2, 2.3.7); payload-less, signed, not encrypted; sent with [`Message::path_switch`](crate::as4::Message::path_switch), recognised by [`UserMessage::path_switch`](crate::as4::UserMessage::path_switch) |
     /// | Duplicate detection | required (B Kap. 2.2.5) |
     /// | Revocation | CRL from each certificate's CRL distribution point only, no OCSP (CP SM-PKI §4.9, §7.3); `nextUpdate` required (BSI TR-03109-4 Anhang B); refetched after 24 h, the last known CRL used while a fetch fails (CP Tabelle 10, §4.8.3); a certificate without CDP refused (TR Anhang A item 10); the three-day rule below (RzÜ AS4 2.6 Kap. 5.4) |
@@ -214,8 +223,8 @@ impl Profile {
     /// | Roles | fixed initiator / responder (P §4.5) |
     /// | AgreementRef | `urn:fdc:peppol.eu:2017:agreements:tia:ap_provider`, no `pmode` (P §4.3) |
     /// | Inbound senders | any AP whose CN equals `eb:From/PartyId` (P §4.5, §4.7), plus pins of a configured partner |
+    /// | Trust | the G3 access point CA (`peppol::ap_anchor`); any other OpenPeppol CA, or production and test together, is refused at `build()` (Peppol PKI 2025, G3 only since 2026-04-01) |
     /// | Revocation | CRL-DP, then OCSP from the AIA; a revoked status from either refuses; a certificate publishing neither is refused (G3 certificates carry both) |
-    /// | Not implemented | G3-only anchors and MLS |
     #[cfg(feature = "as4")]
     pub fn peppol() -> Profile {
         Self::preset(ProfileId::Peppol203)
@@ -463,6 +472,22 @@ impl Profile {
         self.protocol() == Protocol::As4
     }
 
+    /// The most payload parts one business message may carry: one under
+    /// BDEW (RzÜ AS4 2.6 Kap. 7.2 "Es wird genau eine Übertragungsdatei
+    /// übermittelt").
+    pub(crate) fn max_payloads(&self) -> Option<usize> {
+        (self.id == ProfileId::Bdew12).then_some(1)
+    }
+
+    /// Whether an unsigned message is answered `EBMS:0101`
+    /// FailedAuthentication: under BDEW (RzÜ AS4 2.6 Kap. 5,
+    /// Verstoßvariante 2); elsewhere it is `EBMS:0103` PolicyNoncompliance
+    /// (ebMS3 §6.7.2).
+    #[cfg_attr(not(feature = "as4"), allow(dead_code))]
+    pub(crate) fn unsigned_fails_authentication(&self) -> bool {
+        self.id == ProfileId::Bdew12
+    }
+
     pub(crate) fn filename_allowed(&self) -> bool {
         self.id != ProfileId::Peppol203
     }
@@ -679,6 +704,8 @@ pub(crate) fn receive_view(profile: &Profile) -> crate::as4::As4PushPolicy {
                 past: crate::dedup::MIN_RETENTION,
             }),
             max_decompressed_bytes: profile.max_bytes(),
+            max_payloads: profile.max_payloads(),
+            x509v3_signer_token: profile.id == ProfileId::Peppol203,
         };
         probe::record("as4.receive", &view);
         view

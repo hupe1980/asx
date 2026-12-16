@@ -52,6 +52,9 @@ pub(crate) struct VerifiedInbound {
 /// The stage name of an `eb:To` refusal (mapped to EBMS:0004).
 pub(crate) const TO_PARTY_STAGE: &str = "as4_inbound_to_party";
 
+/// The stage of a message with more payload parts than the profile allows.
+pub(crate) const PAYLOAD_COUNT_STAGE: &str = "as4_inbound_payload_count";
+
 /// An inbound push whose signature, signer authorization, same-document
 /// digests and `eb:To` verified: what the revocation check (async and
 /// outside the crypto pool) and then [`open_inbound`] need. Owned, so it crosses the `await`.
@@ -107,6 +110,18 @@ pub(crate) fn authenticate_inbound(
             "AS4 push message signature is required but not present".to_string(),
         ));
     };
+    // Peppol AS4 2.0.3 §4.7: "the type "Binary Security Token" (BST) MUST
+    // be used as the key identifier type", ValueType `#X509v3`. Checked on
+    // the authenticated header, before eb:To, revocation and any key use.
+    if policy.x509v3_signer_token && !crate::crypto::wssec::signer_is_x509v3_token(soap_xml) {
+        return Err(refused(
+            ErrorCode::PolicyViolation,
+            format!(
+                "the signer is not named by a reference to an #X509v3 BinarySecurityToken ({})",
+                crate::Profile::peppol().cite("4.7")
+            ),
+        ));
+    }
     let (local_id, local_type) = local;
     let type_mismatch = matches!(
         (parsed.to_party_type.as_deref(), local_type),
@@ -236,6 +251,22 @@ pub(crate) fn open_inbound(
             references,
             nri,
         });
+    }
+
+    // At most the profile's number of parts, checked on the signed header
+    // before any part is matched or a key is used (RzÜ AS4 2.6 Kap. 7.2 "Es
+    // wird genau eine Übertragungsdatei übermittelt").
+    if let Some(max) = policy.max_payloads
+        && declared.len() > max
+    {
+        return Err(AsxError::new(
+            ErrorCode::PolicyViolation,
+            format!(
+                "the message declares {} payload parts; the profile allows {max}",
+                declared.len()
+            ),
+            ErrorContext::for_session_with_message(PAYLOAD_COUNT_STAGE, session, &message_id),
+        ));
     }
 
     // The MIME parts are exactly the declared parts.

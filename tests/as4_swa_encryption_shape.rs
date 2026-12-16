@@ -180,10 +180,11 @@ fn ski(cert_pem: &[u8]) -> Vec<u8> {
 }
 
 /// BDEW: the `wsse:Security` header, the `EncryptedKey`, the
-/// `EncryptedData` list and the MIME parts of an encrypted two-payload send.
+/// `EncryptedData` list and the MIME parts of an encrypted send (one payload,
+/// RzÜ AS4 2.6 Kap. 7.2).
 #[tokio::test]
 async fn bdew_outbound_shape() {
-    let (p, body) = sent_bdew(&[b"UNB+UNOC:3+first", b"UNB+UNOC:3+second"]).await;
+    let (p, body) = sent_bdew(&[b"UNB+UNOC:3+first"]).await;
     let parts = mime_parts(&body);
     let soap = String::from_utf8(parts[0].1.clone()).unwrap();
     let doc = roxmltree::Document::parse(&soap).unwrap();
@@ -202,7 +203,6 @@ async fn bdew_outbound_shape() {
         order,
         vec![
             ns_name(XENC, "EncryptedKey"),
-            ns_name(XENC, "EncryptedData"),
             ns_name(XENC, "EncryptedData"),
             ns_name(WSSE, "BinarySecurityToken"),
             ns_name(DS, "Signature"),
@@ -433,7 +433,7 @@ fn bdew_decrypt(soap: &str, recipient_key_pem: &[u8], parts: &[(String, Vec<u8>)
 /// decryption — and not of the ciphertext on the wire.
 #[tokio::test]
 async fn cid_digests_cover_pre_encryption_bytes() {
-    let payloads: [&[u8]; 2] = [b"UNB+UNOC:3+first", b"UNB+UNOC:3+second"];
+    let payloads: [&[u8]; 1] = [b"UNB+UNOC:3+first"];
     let (p, body) = sent_bdew(&payloads).await;
     let parts = mime_parts(&body);
     let soap = String::from_utf8(parts[0].1.clone()).unwrap();

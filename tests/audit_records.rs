@@ -1058,3 +1058,144 @@ async fn signer_reads_the_stored_certificate_and_none_when_corrupt() {
     assert_eq!(corrupt.signer(), None);
     assert_eq!(receipt.evidence().signer(), Some(p.b.signing.certificate()));
 }
+
+/// Reads a stored record back after `edit` changed its JSON form.
+fn edited(record: &AuditRecord, edit: impl FnOnce(&mut Value)) -> AuditRecord {
+    let mut json = serde_json::to_value(record).unwrap();
+    edit(&mut json);
+    serde_json::from_value(json).expect("a changed record still reads (FR-004)")
+}
+
+/// The receipt names the message it acknowledges and echoes its references,
+/// after a storage round trip as before it (051 US1, US3.1).
+#[tokio::test]
+async fn a_stored_receipt_names_the_message_and_echoes_its_references() {
+    let p = pair(Preset::Bdew);
+    let receipt = p
+        .sender
+        .send(
+            Preset::Bdew
+                .message(&p.to_b, b"ack")
+                .message_id("ack@asx.test"),
+        )
+        .await
+        .expect("delivered");
+    let stored = edited(receipt.evidence(), |_| {});
+    for record in [receipt.evidence(), &stored] {
+        let ack = record.receipt().expect("a positive receipt");
+        assert_eq!(ack.ref_to_message_id(), Some("ack@asx.test"));
+        assert_eq!(ack.ref_to_message_id(), Some(record.message_id()));
+        let mut echoed = ack.references().to_vec();
+        let mut signed = record.references().to_vec();
+        echoed.sort_by(|a, b| a.uri().cmp(b.uri()));
+        signed.sort_by(|a, b| a.uri().cmp(b.uri()));
+        assert_eq!(echoed, signed, "every signed reference is echoed");
+        assert!(ack.is_nrr());
+    }
+    assert_eq!(receipt.ref_to_message_id(), Some("ack@asx.test"));
+}
+
+/// A stored record whose receipt names another message, or whose echo no
+/// longer matches the signed references, does not read as evidence; a
+/// reordered echo or a bracketed reference does (051 US2, US3).
+#[tokio::test]
+async fn a_changed_stored_receipt_is_not_evidence() {
+    let p = pair(Preset::Bdew);
+    let receipt = p
+        .sender
+        .send(
+            Preset::Bdew
+                .message(&p.to_b, b"x")
+                .message_id("orig@asx.test"),
+        )
+        .await
+        .expect("delivered");
+    let record = receipt.evidence();
+    let nrr = |r: &AuditRecord| r.receipt().expect("still a receipt").is_nrr();
+
+    let foreign = edited(record, |j| {
+        j["signal"]["ref_to_message_id"] = Value::from("other@asx.test");
+    });
+    assert_eq!(
+        foreign.receipt().unwrap().ref_to_message_id(),
+        Some("other@asx.test"),
+        "the changed reference is readable"
+    );
+    assert!(!nrr(&foreign), "a receipt for another message");
+
+    let bracketed = edited(record, |j| {
+        j["signal"]["ref_to_message_id"] = Value::from(" <orig@asx.test> ");
+    });
+    assert!(nrr(&bracketed), "compared as the record builder compares");
+
+    let absent = edited(record, |j| j["signal"]["ref_to_message_id"] = Value::Null);
+    assert_eq!(absent.receipt().unwrap().ref_to_message_id(), None);
+
+    let echo_len = record.receipt().unwrap().references().len();
+    assert!(echo_len >= 2);
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let cases: [(&str, Edit, bool); 6] = [
+        (
+            "a changed digest",
+            Box::new(|j| j["signal"]["nrr"][0]["digest"] = Value::from(b64(&[0u8; 32]))),
+            false,
+        ),
+        (
+            "a changed algorithm",
+            Box::new(|j| {
+                j["signal"]["nrr"][0]["digest_algorithm"] =
+                    Value::from("http://www.w3.org/2001/04/xmlenc#sha512")
+            }),
+            false,
+        ),
+        (
+            "a removed echo",
+            Box::new(|j| {
+                j["signal"]["nrr"].as_array_mut().unwrap().remove(0);
+            }),
+            false,
+        ),
+        (
+            "an echoed URI listed twice",
+            Box::new(|j| {
+                let first = j["signal"]["nrr"][0].clone();
+                j["signal"]["nrr"].as_array_mut().unwrap().push(first);
+            }),
+            false,
+        ),
+        (
+            "no signed references",
+            Box::new(|j| j["references"] = Value::Array(Vec::new())),
+            false,
+        ),
+        (
+            "a reordered echo",
+            Box::new(|j| j["signal"]["nrr"].as_array_mut().unwrap().reverse()),
+            true,
+        ),
+    ];
+    for (name, edit, expected) in cases {
+        assert_eq!(nrr(&edited(record, edit)), expected, "{name}");
+    }
+    assert!(nrr(record), "the original is untouched");
+}
+
+/// The receipts the library issues name the received message and read as
+/// NRR after a round trip (051 US1.3, US3.5).
+#[tokio::test]
+async fn an_issued_receipt_names_the_received_message_after_storage() {
+    let p = pair(Preset::Bdew);
+    p.sender
+        .send(
+            Preset::Bdew
+                .message(&p.to_b, b"in")
+                .message_id("in@asx.test"),
+        )
+        .await
+        .expect("delivered");
+    let record = p.receiver_audit.records().pop().expect("the inbound leg");
+    let stored = edited(&record, |_| {});
+    let ack = stored.receipt().expect("the issued receipt");
+    assert_eq!(ack.ref_to_message_id(), Some("in@asx.test"));
+    assert!(ack.is_nrr());
+}

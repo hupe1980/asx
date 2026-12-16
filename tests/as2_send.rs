@@ -59,6 +59,21 @@ async fn sync_processed_mdn_is_verified_and_recorded() {
     assert_eq!(record.local_party(), as2_peers::A_ID);
     assert!(!record.is_test());
     assert!(record.references().is_empty(), "AS2 evidence is the MIC");
+    // The MDN names the sent message after a storage round trip; a changed
+    // reference reads as no evidence (051).
+    let mut json = serde_json::to_value(record).unwrap();
+    let stored: asx::AuditRecord = serde_json::from_value(json.clone()).unwrap();
+    let ack = stored.receipt().expect("the MDN");
+    assert_eq!(
+        ack.ref_to_message_id()
+            .map(|id| id.trim_matches(['<', '>'])),
+        Some("m1@test")
+    );
+    assert!(ack.references().is_empty());
+    assert!(ack.is_nrr());
+    json["signal"]["ref_to_message_id"] = serde_json::Value::from("<other@test>");
+    let foreign: asx::AuditRecord = serde_json::from_value(json).unwrap();
+    assert!(!foreign.receipt().unwrap().is_nrr());
     assert_eq!(record.signer().as_ref(), Some(mdn.signer()));
     let issued = &p.receiver_audit.records()[0];
     assert_eq!(issued.direction(), asx::Direction::Inbound);

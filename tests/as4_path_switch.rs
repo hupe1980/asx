@@ -551,9 +551,10 @@ async fn security_failures_are_refused_before_the_handler() {
     // Unsigned (the security header without a signature).
     let unsigned = strip(&fresh(&captured, 3), "ds:Signature", |_| true);
     let answer = board.post(plain(&unsigned)).await;
+    // RzÜ AS4 2.6 Kap. 5, Verstoßvariante 2: unsigned is EBMS:0101.
     board.assert_refused(
         &answer,
-        "EBMS:0103",
+        "EBMS:0101",
         "signature is required but not present",
     );
 }
@@ -848,9 +849,10 @@ async fn an_unsigned_fahrplan_test_is_refused_unrecorded() {
         |_| true,
     );
     let answer = board.post(plain(&unsigned)).await;
+    // RzÜ AS4 2.6 Kap. 5, Verstoßvariante 2: unsigned is EBMS:0101.
     board.assert_refused(
         &answer,
-        "EBMS:0103",
+        "EBMS:0101",
         "signature is required but not present",
     );
     assert_eq!(board.audit.records().len(), before, "nothing recorded");

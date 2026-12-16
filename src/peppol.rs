@@ -1,7 +1,22 @@
-//! Peppol network rules that sit above a single protocol: participant
-//! discovery ([`Smp`](crate::peppol::Smp), BDXL on the OpenPeppol SML) and the "not serviced here"
-//! handler answer ([`not_serviced`](crate::peppol::not_serviced)). The wire is [`crate::as4`] under
-//! [`crate::Profile::peppol`].
+//! Peppol network rules that sit above a single protocol: the G3 trust
+//! anchors ([`ap_anchor`](crate::peppol::ap_anchor)), participant discovery
+//! ([`Smp`](crate::peppol::Smp), BDXL on the OpenPeppol SML), the Message
+//! Level Status answer ([`mls`](crate::peppol::mls())) and the "not serviced
+//! here" handler answer ([`not_serviced`](crate::peppol::not_serviced)).
+//! The wire is [`crate::as4`] under [`crate::Profile::peppol`]. MLS phase-in
+//! (Peppol MLS Phase-In 1.0.0): receiving from 2027-02-28, sending from
+//! 2027-03-31; MLR is retired on 2027-05-01.
+//!
+//! ```no_run
+//! # async fn f(http: impl asx::HttpClient, local: asx::LocalParty) -> asx::Result<()> {
+//! use asx::peppol::{Network, Smp, ap_anchor};
+//! let as4 = asx::as4::As4::builder(asx::Profile::peppol())
+//!     .local(local)
+//!     .trust_anchor(ap_anchor(Network::Production))
+//!     .build()?;
+//! let smp = Smp::new(http, Network::Production);
+//! # Ok(()) }
+//! ```
 
 /// The Peppol participant identifier scheme, used everywhere a party is named.
 ///
@@ -9,9 +24,8 @@
 /// participant or `0242:987654` for a Service Provider.
 pub(crate) const PEPPOL_PARTICIPANT_SCHEME: &str = "iso6523-actorid-upis";
 
-// Crate-private.
-#[allow(unreachable_pub, dead_code)]
-pub(crate) mod mls;
+mod mls;
+pub use mls::{MLS_DOCUMENT_TYPE, MLS_PROCESS, Mls, mls};
 
 #[cfg(feature = "peppol")]
 use crate::error::{Error, Result, Stage};
@@ -24,9 +38,35 @@ use crate::party::Partner;
 #[cfg(feature = "peppol")]
 use std::sync::Arc;
 
+/// A Peppol network: its SML and its G3 certificate authorities
+/// (Peppol PKI 2025).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Network {
+    /// The production network (`sml.prod.tech.peppol.org`).
+    Production,
+    /// The test network (`sml.test.tech.peppol.org`).
+    Test,
+}
+
+/// `PEPPOL SERVICE METADATA PUBLISHER CA - G3`, production and test.
+const SMP_CAS: [&[u8]; 2] = [
+    include_bytes!("peppol/g3/smp-ca.pem"),
+    include_bytes!("peppol/g3/smp-test-ca.pem"),
+];
+
+/// The trust anchor for the access points of `network`: `PEPPOL ACCESS
+/// POINT CA - G3` (or its `TEST` twin), shipped with the crate. Pass it to
+/// [`Builder::trust_anchor`](crate::Builder::trust_anchor). The G3 root is
+/// not an anchor: it also issues SMP certificates.
+pub fn ap_anchor(network: Network) -> Certificate {
+    Certificate::from_pem(crate::profile::PEPPOL_AP_CAS[network as usize])
+        .expect("the shipped G3 certificate parses")
+}
+
 #[cfg(feature = "peppol")]
-/// SMP lookup through BDXL on the OpenPeppol SML, over the given
-/// [`HttpClient`]. The SMP's signature must chain to the trust anchor.
+/// SMP lookup through BDXL on the network's SML, over the given
+/// [`HttpClient`]. The SMP's signature must chain to the shipped G3 SMP CA
+/// of that network.
 #[derive(Debug, Clone)]
 pub struct Smp {
     zone: &'static str,
@@ -40,21 +80,16 @@ pub struct Smp {
 
 #[cfg(feature = "peppol")]
 impl Smp {
-    /// The production SML.
-    pub fn production(http: impl HttpClient, smp_trust_anchor: Certificate) -> Smp {
-        Self::new(
-            crate::smp::PEPPOL_PRODUCTION_SML_ZONE,
-            http,
-            smp_trust_anchor,
-        )
-    }
-
-    /// The test SML.
-    pub fn test(http: impl HttpClient, smp_trust_anchor: Certificate) -> Smp {
-        Self::new(crate::smp::PEPPOL_TEST_SML_ZONE, http, smp_trust_anchor)
-    }
-
-    fn new(zone: &'static str, http: impl HttpClient, anchor: Certificate) -> Smp {
+    /// Lookups on the SML of `network`, over `http`. The SMP's signature
+    /// must chain to that network's `PEPPOL SERVICE METADATA PUBLISHER CA -
+    /// G3`, shipped with the crate.
+    pub fn new(http: impl HttpClient, network: Network) -> Smp {
+        let zone = match network {
+            Network::Production => crate::smp::PEPPOL_PRODUCTION_SML_ZONE,
+            Network::Test => crate::smp::PEPPOL_TEST_SML_ZONE,
+        };
+        let anchor = Certificate::from_pem(SMP_CAS[network as usize])
+            .expect("the shipped G3 certificate parses");
         let http: Arc<dyn HttpClient> = Arc::new(http);
         let anchors = vec![anchor];
         Smp {
@@ -90,10 +125,10 @@ impl Smp {
         self
     }
 
-    /// Test hook: an intermediate CA the SMP signer chains through.
+    /// Test hook: trust this anchor instead of the shipped G3 SMP CA.
     #[doc(hidden)]
-    pub fn __with_intermediate(mut self, certificate: Certificate) -> Smp {
-        self.anchors.push(certificate);
+    pub fn __with_anchor(mut self, certificate: Certificate) -> Smp {
+        self.anchors = vec![certificate];
         self.revocation = Self::revocation(&self.http, &self.anchors);
         self
     }
@@ -182,4 +217,55 @@ impl Smp {
 /// `PEPPOL:NOT_SERVICED` (Peppol AS4 §4.4).
 pub fn not_serviced() -> crate::Reject {
     crate::Reject::with_fault(crate::inbound::Fault::NotServiced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shipped CAs are the ones OpenPeppol publishes ("Peppol PKI 2025 -
+    /// Certificate Authorities", SHA-256 fingerprints).
+    #[test]
+    fn shipped_g3_cas_match_the_published_fingerprints() {
+        let sha256 = |pem: &[u8]| {
+            let der = Certificate::from_pem(pem).unwrap().der().to_vec();
+            openssl::sha::sha256(&der)
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<Vec<_>>()
+                .join(":")
+        };
+        for (pem, published) in [
+            (
+                crate::profile::PEPPOL_AP_CAS[0],
+                "B6:5E:37:5A:58:26:AD:A1:65:17:B2:AA:8A:88:1B:6F:CA:FF:5E:48:E7:55:9B:9E:96:BB:A5:C6:49:21:F9:00",
+            ),
+            (
+                crate::profile::PEPPOL_AP_CAS[1],
+                "D2:44:5A:0F:11:5E:E6:4C:C1:41:A8:49:FE:14:29:27:FE:57:01:B7:D9:B5:8D:3E:6F:53:99:31:62:11:5C:C0",
+            ),
+            (
+                SMP_CAS[0],
+                "D9:E1:74:67:C6:9E:51:FC:4F:5C:52:63:54:2F:C6:8D:2A:BB:A5:DF:AA:E6:2E:87:FB:D6:82:9F:1D:E6:21:C4",
+            ),
+            (
+                SMP_CAS[1],
+                "EB:78:DA:BB:62:2B:BC:70:15:92:F0:85:BC:27:AB:81:7F:E1:C0:D4:75:3A:E8:29:68:2E:81:27:B3:B0:0C:E7",
+            ),
+        ] {
+            assert_eq!(sha256(pem), published);
+        }
+        assert!(
+            ap_anchor(Network::Test)
+                .subject_cn()
+                .unwrap()
+                .contains("TEST")
+        );
+        assert!(
+            !ap_anchor(Network::Production)
+                .subject_cn()
+                .unwrap()
+                .contains("TEST")
+        );
+    }
 }

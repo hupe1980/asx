@@ -2,7 +2,8 @@
 # every `del` and `crate` row of "Removed by this feature"). `just public-api`
 # fails if one appears as a segment of an `asx::` path in tests/public-api.txt.
 # Live names reused by the new API (`Result`, `BoxFuture`,
-# `SignatureAlgorithm`, the `as2`/`as4`/`peppol` modules) are left out.
+# `SignatureAlgorithm`, the `as2`/`as4`/`peppol` modules, `peppol::mls` now a
+# function, spec 027) are left out.
 As2AxumHandler
 As2GeneratedMdn
 As2HttpIngress
@@ -195,7 +196,6 @@ large_message
 legacy_cname_host
 lifecycle
 mime_packaging
-mls
 ocsp_client
 ocsp_discovery
 package_as_mime

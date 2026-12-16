@@ -17,6 +17,59 @@ Versioning follows the [SemVer policy](#semver-policy) below.
 
 ## [Unreleased]
 
+## [0.23.0] — 2026-12-16
+
+BDEW transfer rules enforced, Peppol on the G3 PKI with Message Level
+Status, refusal codes from one mapping, and stored receipts that re-check
+themselves. A hard cut; see the
+[migration page](https://hupe1980.github.io/asx/docs/migration/).
+
+### Wire / crypto
+
+- **BDEW: one payload per message** (RzÜ AS4 2.6 Kap. 7.2). `send` refuses
+  a second payload; an inbound message declaring more than one part is
+  refused with `EBMS:0010` after authentication, before any key operation.
+  Witnessed against phase4 4.8.1 (`bdew_from_phase4_wire_shape`).
+- **BDEW: an unsigned message is answered `EBMS:0101`** (RzÜ AS4 2.6 Kap. 5,
+  Verstoßvariante 2); other presets keep `EBMS:0103`.
+- **Every `eb:Error` from one table** (ebMS3 Core §6.7, AS4 §3.6): `origin`
+  is `security` for 0101–0103 and `reliability` for 0202 (was always
+  `ebMS`); 0303 is category `Communication`. `eb:To` naming another party
+  is `EBMS:0003` ValueInconsistent (was `EBMS:0004`).
+- **One code mapping.** The `ebms.code` of a refused receive is the code on
+  the wire; a second mapping that could disagree is deleted, and AS2
+  rejections no longer log an ebMS code.
+- **Peppol: G3 only** (Peppol PKI 2025). Under `Profile::peppol()`,
+  `build()` refuses an OpenPeppol anchor that is not the G3 access point CA
+  (the root, which also issues SMP certificates; an SMP CA; G2) and the
+  production and test CA together.
+- **Peppol: the signer is a `#X509v3` token** (Peppol AS4 2.0.3 §4.7).
+  Inbound, a signature naming its signer any other way (inline `X509Data`, a
+  PKI path) is refused with `EBMS:0103` before any key operation.
+- **Trust anchors are trust points** (RFC 5280 §6.1.1): a path may end at a
+  configured intermediate CA. A CA configured next to its own issuer stays an
+  intermediate, so the issuer's CRL still revokes it. Certificates a message
+  carries never become anchors.
+
+### API
+
+- **`peppol::ap_anchor(Network)`**: the G3 access point CA, shipped with the
+  crate (fingerprints checked against OpenPeppol's published values).
+- **`peppol::Smp::new(http, Network)`** replaces `Smp::production(http,
+  anchor)` and `Smp::test(http, anchor)`: the G3 SMP CA is built in.
+- **`peppol::mls(&message)`**: the Message Level Status answer per Peppol MLS
+  1.1.0 and SPOG on MLS 1.0.0, ahead of the 2027-02-28 / 2027-03-31
+  phase-in. `Mls::always_send()` (`MLS_TYPE`), `receiver()` (a valid
+  `MLS_TO` of the signing provider, else its SPIS Main ID from the verified
+  certificate), `fallback_receiver()`, `document_reference()`; `None` for an
+  MLS or MLR. `MLS_PROCESS` and `MLS_DOCUMENT_TYPE` for the SMP lookup.
+- **`Receipt::ref_to_message_id()`** and **`Receipt::references()`**: the
+  message the receipt names and the references it echoed, as stored.
+- **`Receipt::is_nrr()` re-checks the stored record**: the signal must name
+  `message_id()` and (AS4) echo every `references()` entry with the same
+  algorithm and digest, in any order, no URI twice. A record changed in
+  storage reads `false`; it still deserializes.
+
 ## [0.22.0] — 2026-12-16
 
 Stored records read as typed evidence, and the 4ÜNB Fahrplan connectivity

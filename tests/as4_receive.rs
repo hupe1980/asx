@@ -258,7 +258,11 @@ async fn message_for_another_party_is_refused() {
         .send(Preset::Bdew.message(&to_c, b"x"))
         .await
         .expect_err("not for b");
-    assert_eq!(err.ebms_code(), Some("EBMS:0004"), "{err}");
+    assert_eq!(
+        err.ebms_code(),
+        Some("EBMS:0003"),
+        "eb:To is ValueInconsistent: {err}"
+    );
     assert_eq!(p.calls.load(Ordering::SeqCst), 0);
 }
 

@@ -17,7 +17,7 @@
 //! | `as2` (default) | [`as2`] |
 //! | `as4` (default) | [`as4`] |
 //! | `http-client` (default) | the built-in HTTPS [`HttpClient`] |
-//! | `peppol` | [`peppol`]: SMP lookup through BDXL with the bundled DNS resolver; implies `as4` |
+//! | `peppol` | [`peppol`]: G3 trust anchors, SMP lookup through BDXL with the bundled DNS resolver, Message Level Status; implies `as4` |
 //! | `metrics` | counters and histograms through the [`metrics`](https://docs.rs/metrics) facade |
 //! | `test-util` | [`testkit`]: test PKI, loopback partner, store suites; for `[dev-dependencies]` only |
 //!

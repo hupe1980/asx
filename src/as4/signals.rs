@@ -496,12 +496,11 @@ pub(crate) fn error_signal(
     now: std::time::SystemTime,
     message_id: &str,
     ref_to_message_id: Option<&str>,
-    code: &str,
-    short_description: &str,
-    category: &str,
+    error: crate::as4::types::Ebms,
     description: &str,
     detail: Option<&str>,
 ) -> Result<Vec<u8>> {
+    let (code, short_description, category, origin) = error.row();
     let timestamp = crate::time_utils::format_rfc3339_millis(now);
     let (doc, _) = write_signal(
         &SignalEnvelope {
@@ -523,7 +522,7 @@ pub(crate) fn error_signal(
                     "eb:Error/@shortDescription",
                 )?
                 .attr("category", category, "eb:Error/@category")?
-                .attr("origin", "ebMS", "eb:Error/@origin")?;
+                .attr("origin", origin, "eb:Error/@origin")?;
             if let Some(ref_to) = ref_to_message_id {
                 out.attr(
                     "refToMessageInError",
