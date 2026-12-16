@@ -50,11 +50,23 @@ pub fn asx::as4::UserMessage::path_switch(&self) -> core::option::Option<asx::as
 pub fn asx::as4::UserMessage::payloads(&self) -> &[asx::Payload]
 pub fn asx::as4::UserMessage::service(&self) -> &str
 pub mod asx::peppol
+pub enum asx::peppol::Network
+pub asx::peppol::Network::Production
+pub asx::peppol::Network::Test
+pub struct asx::peppol::Mls
+impl asx::peppol::Mls
+pub fn asx::peppol::Mls::always_send(&self) -> bool
+pub fn asx::peppol::Mls::document_reference(&self) -> &str
+pub fn asx::peppol::Mls::fallback_receiver(&self) -> &str
+pub fn asx::peppol::Mls::receiver(&self) -> &str
 pub struct asx::peppol::Smp
 impl asx::peppol::Smp
 pub async fn asx::peppol::Smp::lookup(&self, &str, &str, &str) -> asx::Result<asx::Partner>
-pub fn asx::peppol::Smp::production(impl asx::HttpClient, asx::Certificate) -> asx::peppol::Smp
-pub fn asx::peppol::Smp::test(impl asx::HttpClient, asx::Certificate) -> asx::peppol::Smp
+pub fn asx::peppol::Smp::new(impl asx::HttpClient, asx::peppol::Network) -> asx::peppol::Smp
+pub const asx::peppol::MLS_DOCUMENT_TYPE: &str
+pub const asx::peppol::MLS_PROCESS: &str
+pub fn asx::peppol::ap_anchor(asx::peppol::Network) -> asx::Certificate
+pub fn asx::peppol::mls(&asx::Verified<asx::as4::UserMessage>) -> asx::Result<core::option::Option<asx::peppol::Mls>>
 pub fn asx::peppol::not_serviced() -> asx::Reject
 pub mod asx::threat_model
 pub enum asx::AuditDurability
@@ -211,6 +223,8 @@ pub struct asx::Receipt
 impl asx::Receipt
 pub fn asx::Receipt::is_nrr(&self) -> bool
 pub fn asx::Receipt::message_id(&self) -> core::option::Option<&str>
+pub fn asx::Receipt::ref_to_message_id(&self) -> core::option::Option<&str>
+pub fn asx::Receipt::references(&self) -> &[asx::SignedReference]
 pub fn asx::Receipt::timestamp(&self) -> core::option::Option<std::time::SystemTime>
 pub struct asx::Reject
 impl asx::Reject

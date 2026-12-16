@@ -6,15 +6,13 @@
 mod peers;
 
 use asx::as4::{As4, UserMessage};
-use asx::peppol::Smp;
-use asx::{Certificate, ErrorKind, MemoryDedup, Profile, Reject, Verified};
+use asx::peppol::{Network, Smp};
+use asx::{ErrorKind, MemoryDedup, Profile, Reject, Verified};
 use peers::{B_URL, Preset, pair};
 use std::sync::atomic::Ordering;
 
 const METADATA: &[u8] =
     include_bytes!("fixtures/smp/peppol_production_signed_service_metadata.xml");
-const ROOT_G3: &[u8] = include_bytes!("fixtures/smp/peppol_root_ca_g3.cert.pem");
-const SMP_CA_G3: &[u8] = include_bytes!("fixtures/smp/peppol_smp_ca_g3.cert.pem");
 
 /// An SMP answering every GET with the captured production document.
 #[derive(Debug, Clone)]
@@ -52,11 +50,11 @@ const PARTICIPANT: &str = "iso6523-actorid-upis::0088:5790002590993";
 const DOCUMENT: &str = "busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1";
 const PROCESS: &str = "cenbii-procid-ubl::urn:fdc:peppol.eu:2017:poacc:billing:01:1.0";
 
+/// The captured production document verifies against the shipped G3 SMP
+/// CA alone: the anchor is the CA, not the root (Peppol PKI 2025).
 #[tokio::test(flavor = "multi_thread")]
 async fn captured_smp_document_gives_a_partner() {
-    let smp = Smp::production(CapturedSmp, Certificate::from_pem(ROOT_G3).unwrap())
-        .__with_intermediate(Certificate::from_pem(SMP_CA_G3).unwrap())
-        .__with_static_smp("https://smp.example");
+    let smp = Smp::new(CapturedSmp, Network::Production).__with_static_smp("https://smp.example");
     let partner = smp
         .lookup(PARTICIPANT, DOCUMENT, PROCESS)
         .await
@@ -69,12 +67,24 @@ async fn captured_smp_document_gives_a_partner() {
 #[tokio::test(flavor = "multi_thread")]
 async fn smp_signature_not_chaining_to_the_anchor_is_rejected() {
     let foreign = asx::testkit::pki::TestCa::new("not peppol", asx::testkit::pki::KeyAlg::Rsa2048);
-    let smp =
-        Smp::production(CapturedSmp, foreign.anchor()).__with_static_smp("https://smp.example");
+    let smp = Smp::new(CapturedSmp, Network::Production)
+        .__with_anchor(foreign.anchor())
+        .__with_static_smp("https://smp.example");
     let err = smp
         .lookup(PARTICIPANT, DOCUMENT, PROCESS)
         .await
         .expect_err("untrusted SMP");
+    assert_eq!(err.kind(), ErrorKind::Rejected, "{err}");
+}
+
+/// A production SMP's signature is no evidence on the test network.
+#[tokio::test(flavor = "multi_thread")]
+async fn production_smp_document_is_refused_on_the_test_network() {
+    let smp = Smp::new(CapturedSmp, Network::Test).__with_static_smp("https://smp.example");
+    let err = smp
+        .lookup(PARTICIPANT, DOCUMENT, PROCESS)
+        .await
+        .expect_err("wrong network");
     assert_eq!(err.kind(), ErrorKind::Rejected, "{err}");
 }
 

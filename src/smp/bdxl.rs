@@ -17,13 +17,6 @@
 //! message goes* are unit-testable against the specification's own vectors
 //! rather than against a live network.
 //!
-//! # The legacy CNAME scheme
-//!
-//! [`SmlDiscovery::LegacyCname`] builds `B-<md5-hex>.<scheme>.<zone>`, a CNAME
-//! to the SMP host that a client can `GET` without a DNS query of its own. The
-//! public Peppol zones do not publish these records; it is for closed networks
-//! that still do.
-//!
 //! # Why the resolver is a trait
 //!
 //! A NAPTR query is not a plain host lookup, so `getaddrinfo` cannot serve it
@@ -47,13 +40,6 @@ pub enum SmlDiscovery {
     /// BDXL U-NAPTR over SHA-256/base32 — what Peppol and CEF eDelivery
     /// publish today. Requires a [`BdxlResolver`].
     Naptr,
-
-    /// The withdrawn Peppol CNAME scheme: `https://B-<md5-hex>.<scheme>.<zone>/`
-    /// used directly as the SMP base URL, with no NAPTR step.
-    ///
-    /// Retained for closed networks that still publish these records. The
-    /// public Peppol zones stopped answering them in the 2025 migration.
-    LegacyCname,
 
     /// A fixed SMP base URL, skipping DNS discovery entirely.
     ///
@@ -88,17 +74,6 @@ fn base32_nopad(input: &[u8]) -> String {
     out
 }
 
-/// Lowercase hex-encode `input`.
-fn hex_lower(input: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(input.len() * 2);
-    for &b in input {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 /// The BDXL DNS name for a participant.
 ///
 /// `strip-trailing(base32(sha256(lowercase(value))), "=") + "." + scheme + "." + zone`
@@ -121,35 +96,6 @@ pub fn bdxl_dns_name(scheme: &str, participant_id: &str, sml_zone: &str) -> Stri
     format!(
         "{}.{}.{}",
         base32_nopad(&digest),
-        scheme,
-        sml_zone.trim_end_matches('.')
-    )
-}
-
-/// The legacy Peppol CNAME host for a participant:
-/// `B-<md5-hex(lowercase(value))>.<scheme>.<zone>`.
-///
-/// As with [`bdxl_dns_name`], only the identifier **value** is hashed.
-///
-/// ```text
-/// # use asx::smp::legacy_cname_host;
-/// // Peppol "Policy for use of Identifiers" worked example.
-/// assert_eq!(
-///     legacy_cname_host("iso6523-actorid-upis", "0088:123abc", "edelivery.tech.ec.europa.eu"),
-///     "B-f5e78500450d37de5aabe6648ac3bb70.iso6523-actorid-upis.edelivery.tech.ec.europa.eu"
-/// );
-/// ```
-pub fn legacy_cname_host(scheme: &str, participant_id: &str, sml_zone: &str) -> String {
-    // MD5 here is a DNS naming convention, not a security control: the name it
-    // produces is public and its collision resistance is irrelevant.
-    let digest = openssl::hash::hash(
-        openssl::hash::MessageDigest::md5(),
-        participant_id.to_lowercase().as_bytes(),
-    )
-    .expect("MD5 is available in every OpenSSL build this crate supports");
-    format!(
-        "B-{}.{}.{}",
-        hex_lower(&digest),
         scheme,
         sml_zone.trim_end_matches('.')
     )
@@ -490,19 +436,6 @@ mod tests {
         assert_eq!(
             bdxl_dns_name("iso6523-actorid-upis", "0088:abc", "example.org."),
             bdxl_dns_name("iso6523-actorid-upis", "0088:abc", "example.org"),
-        );
-    }
-
-    /// Peppol *Policy for use of Identifiers* worked example.
-    #[test]
-    fn legacy_cname_matches_the_peppol_worked_example() {
-        assert_eq!(
-            legacy_cname_host(
-                "iso6523-actorid-upis",
-                "0088:123abc",
-                "edelivery.tech.ec.europa.eu"
-            ),
-            "B-f5e78500450d37de5aabe6648ac3bb70.iso6523-actorid-upis.edelivery.tech.ec.europa.eu"
         );
     }
 

@@ -224,6 +224,8 @@ pub use sign::{
     generate_xmlsig_signature_with_external_references_preparsed,
 };
 #[cfg(feature = "as4")]
+pub(crate) use verify::signer_is_x509v3_token;
+#[cfg(feature = "as4")]
 pub use verify::{
     ENVELOPED_SIGNATURE_URI, VerifiedEnvelopedSignature, WsSecVerifyOptions,
     parse_signature_references, verify_enveloped_document_signature, verify_enveloped_signature,

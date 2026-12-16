@@ -183,6 +183,54 @@ fn peppol_valid_configuration_builds() {
         .expect("valid peppol configuration");
 }
 
+/// Peppol PKI 2025: only a G3 access point CA, of one network, is an
+/// OpenPeppol anchor. The root also issues SMP certificates; a private test
+/// PKI stays the operator's.
+#[cfg(feature = "peppol")]
+#[test]
+fn peppol_anchors_are_g3_access_point_cas_of_one_network() {
+    use asx::peppol::{Network, ap_anchor};
+    let ca = rsa_ca();
+    let a = ca.peppol_party("POP000001");
+    let with = |extra: &[Certificate]| {
+        extra
+            .iter()
+            .fold(rsa_builder(Profile::peppol(), &ca, &a), |b, c| {
+                b.trust_anchor(c.clone())
+            })
+            .build()
+    };
+    with(&[ap_anchor(Network::Production)]).expect("production AP CA");
+    with(&[ap_anchor(Network::Test)]).expect("test AP CA");
+    let pem = |bytes: &[u8]| Certificate::from_pem(bytes).unwrap();
+    for (anchor, names) in [
+        (
+            pem(include_bytes!("fixtures/smp/peppol_root_ca_g3.cert.pem")),
+            "PEPPOL Root CA - G3",
+        ),
+        (
+            pem(include_bytes!("fixtures/smp/peppol_smp_ca_g3.cert.pem")),
+            "SERVICE METADATA PUBLISHER",
+        ),
+    ] {
+        assert_refused(
+            with(&[anchor]),
+            &["Builder::trust_anchor", names, "peppol::ap_anchor"],
+        );
+    }
+    assert_refused(
+        with(&[ap_anchor(Network::Production), ap_anchor(Network::Test)]),
+        &["Builder::trust_anchor", "one network"],
+    );
+    // The rule is Peppol's: another profile takes any anchor.
+    rsa_builder(Profile::edelivery_1_15(), &ca, &ca.rsa_party("edelivery-a"))
+        .trust_anchor(pem(include_bytes!(
+            "fixtures/smp/peppol_root_ca_g3.cert.pem"
+        )))
+        .build()
+        .expect("eDelivery");
+}
+
 #[test]
 fn edelivery_valid_configuration_builds() {
     let ca = rsa_ca();

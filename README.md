@@ -26,7 +26,7 @@ stay yours.
 
 ```toml
 [dependencies]
-asx = "0.22"
+asx = "0.23"
 ```
 
 Features are additive and none changes security behaviour:
@@ -36,7 +36,7 @@ Features are additive and none changes security behaviour:
 | `as2` | AS2 (RFC 4130): `asx::as2` | ✅ |
 | `as4` | AS4 (ebMS3, eDelivery, BDEW, Peppol, ENTSOG): `asx::as4` | ✅ |
 | `http-client` | The built-in HTTPS client (OpenSSL, pooled; HTTPS only, SNI, private addresses refused unless pinned, mTLS identity; BSI TR-03116-3 with Brainpool under BDEW) | ✅ |
-| `peppol` | SMP lookup through BDXL (`asx::peppol::Smp`); implies `as4` | ❌ |
+| `peppol` | G3 trust anchors, SMP lookup through BDXL, Message Level Status (`asx::peppol`); implies `as4` | ❌ |
 | `metrics` | Counters and histograms through the `metrics` facade (spans via `tracing` are always on) | ❌ |
 | `test-util` | `asx::testkit`: test PKI, loopback partner, a TLS MSH on 127.0.0.1, store suites; `[dev-dependencies]` only | ❌ |
 
@@ -222,7 +222,8 @@ for every known threat class with its status and evidence.
   BrainpoolP256r1 (BSI TR-03116-3), the SM-PKI root as the only TLS trust,
   the server chain CRL-checked before a request is written; TLS 1.3 from
   OpenSSL 3.2, TLS 1.2 before.
-- Peppol SMP lookup returning a `Partner`.
+- Peppol: the G3 PKI shipped as anchors, SMP lookup returning a `Partner`,
+  the MLS 1.1.0 answer (`peppol::mls`) for the 2027 phase-in.
 
 Independent witnesses (phase4, Holodeck B2B, xmlsec1, the openssl CLI, a
 production Peppol SMP signature, Redis) are listed on the

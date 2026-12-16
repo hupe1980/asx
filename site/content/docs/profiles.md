@@ -37,7 +37,7 @@ Sources: **B** BDEW AS4-Profil 1.2 (01.04.2026); **RzÜ** Regelungen zum
 | Compression | gzip, always (B Kap. 2.2.3.3 "MUSS") | gzip (P §4.10) | gzip (E §3.3.1 "SHOULD compress") | gzip, always (3.6 "Mandatory", G-FAQ §2.4) |
 | File name (`Payload::named`) | allowed (BDEW file names) | **refused** (P §4.10 "SHALL NOT be used") | allowed | allowed |
 | Signature | `ecdsa-sha256` on BrainpoolP256r1, SHA-256 digests (B Kap. 2.2.6.2.1; TR §9.1) | `rsa-sha256`, RSA ≥ 2048 (P §3 → E §3.2.6) | `rsa-sha256`, RSA ≥ 2048 (E §3.2.6) | `rsa-sha256`, RSA ≥ 2048 (G-FAQ §2.4 on §2.2.6.2) |
-| Signing token | BST `#X509PKIPathv1` with the chain (B Kap. 2.2.6.2.1) | BST `#X509v3` (P §4.7) | BST `#X509v3` (E §3.2.6) | BST `#X509v3` |
+| Signing token | BST `#X509PKIPathv1` with the chain (B Kap. 2.2.6.2.1) | BST `#X509v3` (P §4.7); inbound, any other signer reference is refused (`EBMS:0103`) | BST `#X509v3` (E §3.2.6) | BST `#X509v3` |
 | Key transport | ECDH-ES + ConcatKDF (SHA-256) + `kw-aes128` (B Kap. 2.2.6.2.2; TR §9.2) | RSA-OAEP, MGF1-SHA-256, SHA-256 (E §3.2.6) | RSA-OAEP, MGF1-SHA-256, SHA-256 (E §3.2.6) | RSA-OAEP (G-FAQ §2.4 on §2.2.6.3) |
 | Recipient reference | `X509SKI` (B Kap. 2.2.6.2.2, 2.3.4.3) | BST `#X509v3` (P §4.7) | BST (E §3.2.6) | BST |
 | Keys | separate EC BrainpoolP256r1 pairs for signing, encryption and TLS (B Kap. 2.3.4.4), compared by key, not by certificate, for the local triple and the partner's signing and encryption certificates; each certificate carries the MP-ID in the OU and the AS4 address as its one URI subjectAltName (RzÜ AS4 2.6 Kap. 5.2) | one AP certificate for both (P §4.7) | not required to differ | not required to differ |
@@ -77,8 +77,11 @@ Under BDEW, pass the SM-PKI Root-CA CRL signer to `Builder::crl_signer`
 `EBMS:0101` / `authentication-failed` inbound and `Indeterminate` for a
 receipt or MDN signer.
 
-**Not supported**: Peppol G3-only anchors and MLS; the ENTSOG ebCore Agreement
-Update.
+**Peppol trust and MLS**: the anchor is the shipped G3 access point CA
+(`peppol::ap_anchor`); `peppol::mls` resolves the Message Level Status answer
+(see [AS4](@/docs/as4.md#message-level-status)).
+
+**Not supported**: the ENTSOG ebCore Agreement Update.
 
 ### `as2()`
 
@@ -145,7 +148,7 @@ section (tested in `tests/build_rejections.rs`).
 | Local party | missing; no signer; no decrypter (every preset encrypts inbound); signer or decrypter key type not allowed by the profile; empty signer chain or a leaf not valid now; signer not chaining to a trust anchor; one certificate configured as two decrypters; two decrypters over different keys with one subject key identifier (refusals name both positions) |
 | BDEW local party | signer, decrypter and TLS identity not on three different keys (B Kap. 2.3.4.4; compared by key, so two certificates over one key count as one); TLS identity missing with the built-in client (B Kap. 2.2.6.1) or not EC (B Kap. 2.3.4.4); a signing, decryption or TLS certificate whose OU is not the local MP-ID or which does not carry exactly one URI subjectAltName (RzÜ AS4 2.6 Kap. 5.2); party id not a 13-digit MP-ID; party type missing or not one of the four of B Kap. 2.3.1.1; two decrypters over one key (a renewal, CP SM-PKI §4.5) |
 | Peppol local party | a party type set (the profile fixes it) |
-| Trust | no trust anchor |
+| Trust | no trust anchor; under Peppol, an OpenPeppol anchor that is not a G3 access point CA (the root, an SMP CA, G2), or the production and test CA together (Peppol PKI 2025) |
 | Partners | endpoint not `https`, unparseable or carrying userinfo; an endpoint without an encryption certificate (except BDEW, where the path switch needs none); a registered partner without a signing certificate (eDelivery, ENTSOG, AS2); a certificate key type the profile does not allow; an expired or not-yet-valid certificate; two partners with the same (type, id); a partner id equal to the local id |
 | BDEW partners | a signing certificate (current or rollover) on the encryption certificate's key (B Kap. 2.3.4.4); a signing or encryption certificate whose subject OU does not carry the partner's MP-ID, or which does not carry exactly one URI subjectAltName (RzÜ AS4 2.6 Kap. 5.2); an endpoint that is not the encryption certificate's URI (Kap. 2; compared with scheme and host case-insensitive and the default port dropped) or names an IP address (Kap. 3) |
 | Peppol partners | a signing certificate whose CN is not the partner id |

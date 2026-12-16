@@ -99,8 +99,7 @@ pub mod bdxl;
 #[cfg(feature = "peppol")]
 pub use bdxl::HickoryBdxlResolver;
 pub use bdxl::{
-    BdxlResolver, NaptrRecord, SmlDiscovery, StaticBdxlResolver, bdxl_dns_name, legacy_cname_host,
-    select_smp_base_url,
+    BdxlResolver, NaptrRecord, SmlDiscovery, StaticBdxlResolver, bdxl_dns_name, select_smp_base_url,
 };
 
 // ── Well-known constants ──────────────────────────────────────────────────
@@ -550,8 +549,7 @@ impl SmpClient {
         )
     }
 
-    /// The DNS name a [`SmlDiscovery::Naptr`] or [`SmlDiscovery::LegacyCname`]
-    /// lookup queries for `participant_id`.
+    /// The DNS name a [`SmlDiscovery::Naptr`] lookup queries for `participant_id`.
     ///
     /// Exposed so a deployment can check what a lookup will ask for — a name
     /// that resolves to nothing and an unregistered participant are otherwise
@@ -559,11 +557,6 @@ impl SmpClient {
     pub fn discovery_dns_name(&self, participant_id: &str) -> Option<String> {
         match &self.config.discovery {
             SmlDiscovery::Naptr => Some(bdxl_dns_name(
-                &self.config.participant_scheme,
-                participant_id,
-                &self.config.sml_zone,
-            )),
-            SmlDiscovery::LegacyCname => Some(legacy_cname_host(
                 &self.config.participant_scheme,
                 participant_id,
                 &self.config.sml_zone,
@@ -578,14 +571,6 @@ impl SmpClient {
             SmlDiscovery::Static { smp_base_url } => {
                 Ok(smp_base_url.trim_end_matches('/').to_string())
             }
-            SmlDiscovery::LegacyCname => Ok(format!(
-                "https://{}",
-                legacy_cname_host(
-                    &self.config.participant_scheme,
-                    participant_id,
-                    &self.config.sml_zone,
-                )
-            )),
             SmlDiscovery::Naptr => {
                 let Some(resolver) = self.resolver.as_ref() else {
                     return Err(AsxError::new(
@@ -1132,23 +1117,6 @@ mod tests {
             err.message.contains("participant.sml.prod.tech.peppol.org"),
             "{}",
             err.message
-        );
-    }
-
-    #[tokio::test]
-    async fn legacy_cname_discovery_builds_the_historical_host() {
-        let client = SmpClient::with_config(SmpConfig {
-            discovery: SmlDiscovery::LegacyCname,
-            sml_zone: "edelivery.tech.ec.europa.eu".to_string(),
-            ..SmpConfig::peppol_production()
-        });
-        assert_eq!(
-            client
-                .resolve_smp_base_url("0088:123abc")
-                .await
-                .expect("the construction is pure"),
-            "https://B-f5e78500450d37de5aabe6648ac3bb70\
-             .iso6523-actorid-upis.edelivery.tech.ec.europa.eu"
         );
     }
 

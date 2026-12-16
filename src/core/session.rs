@@ -549,23 +549,13 @@ impl SessionContext {
             return Ok(Arc::clone(store));
         }
         let anchors = self.trust_anchors_x509()?;
-        let mut builder = openssl::x509::store::X509StoreBuilder::new().map_err(|e| {
+        let store = Arc::new(crate::crypto::anchor_store(&anchors, None).map_err(|e| {
             AsxError::new(
                 ErrorCode::InvalidInput,
                 format!("failed to build X.509 trust store: {e}"),
                 ErrorContext::new("session_build_x509_store"),
             )
-        })?;
-        for cert in &anchors {
-            builder.add_cert(cert.clone()).map_err(|e| {
-                AsxError::new(
-                    ErrorCode::InvalidInput,
-                    format!("failed to add trust anchor to X.509 store: {e}"),
-                    ErrorContext::new("session_build_x509_store"),
-                )
-            })?;
-        }
-        let store = Arc::new(builder.build());
+        })?);
         let _ = self.x509_store_cache.0.set(Arc::clone(&store));
         Ok(store)
     }

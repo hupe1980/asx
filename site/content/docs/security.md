@@ -84,7 +84,7 @@ entity when RFC 5402-compressed.
 
 | Check | Answer | Test |
 |---|---|---|
-| Unsigned or unencrypted AS4 message under a profile that requires both | `EBMS:0103` | `tests/as4_swa_encryption_inbound.rs::plaintext_xml_mentioning_encrypted_data_is_refused`; phase4 `bdew_unencrypted_push_phase4_to_crate_is_refused` |
+| Unsigned, unencrypted, or both: every AS4 preset requires signed and encrypted | see the matrix below | `tests/as4_swa_encryption_inbound.rs::inbound_security_matrix`; phase4 `bdew_unencrypted_push_phase4_to_crate_is_refused` |
 | Unsigned or unencrypted AS2 message | `insufficient-message-security` | `tests/as2_receive.rs::unsigned_or_unencrypted_is_insufficient_message_security` |
 | Bad AS2 signature | `authentication-failed` | `bad_signature_is_authentication_failed` |
 | Any decryption failure (wrong key, bad padding, bad tag) | one indistinguishable answer: `EBMS:0102` / `decryption-failed` (RFC 3218 §2.3.2: a random content key is substituted) | `one_identical_decryption_failure`; `every_decryption_failure_is_the_same_decryption_failed`, `padding_and_content_failures_produce_identical_mdns` |
@@ -94,6 +94,17 @@ entity when RFC 5402-compressed.
 | Encryption parameters outside the profile's suite (`rsa-1_5`, `rsa-oaep-mgf1p`, CBC, another KDF or curve) | refused before the key is used | `suite_outside_partner_set_is_rejected_before_unwrap`; `tests/wssec_key_transport_identifiers.rs` |
 | AS2 compressed content that is not a MIME entity | `decompression-failed` | `tests/as2_receive.rs::a_compressed_entity_without_mime_headers_is_decompression_failed` |
 | Body above the size limit | HTTP 413 before parsing | `oversized_body_is_413` (AS4 and AS2) |
+
+### Inbound security matrix
+
+Every row is refused before any private-key operation and never reaches the
+handler; each row is one case of `inbound_security_matrix`.
+
+| Profile | Unsigned | Signed, unencrypted | Unsigned and unencrypted |
+|---|---|---|---|
+| `bdew()` | `EBMS:0101` (RzÜ AS4 2.6 Kap. 5, Verstoßvariante 2) | `EBMS:0103` (Verstoßvariante 4) | `EBMS:0101` (Verstoßvariante 2) |
+| `peppol()`, `edelivery_1_15()`, `entsog()` | `EBMS:0103` (ebMS3 §6.7.2 PolicyNoncompliance) | `EBMS:0103` | `EBMS:0103` |
+| `as2()` | `processed/error: insufficient-message-security` (RFC 4130 §7.5.3) | same | same |
 
 ## Algorithms
 

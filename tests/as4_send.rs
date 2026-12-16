@@ -419,11 +419,10 @@ async fn part_properties_round_trip_signed_in_order() {
     assert_eq!(got[3].1, "TL & <2>");
 }
 
-/// The market-process rules of RzÜ AS4 2.6 (Kap. 6: which BDEW properties a
-/// UTILMD carries; Kap. 7.2: one Übertragungsdatei per message) are the
-/// embedder's: the library sends what it is given under `Profile::bdew()`,
-/// several parts and any well-formed properties included (BDEW AS4-Profil
-/// 1.2 §2.3.5: KÖNNEN).
+/// Which BDEW properties a UTILMD carries (RzÜ AS4 2.6 Kap. 6) is the
+/// embedder's: the library sends any well-formed properties it is given
+/// (BDEW AS4-Profil 1.2 §2.3.5: KÖNNEN). One Übertragungsdatei per message
+/// (Kap. 7.2) is the library's: two payloads are refused before sending.
 #[tokio::test]
 async fn bdew_sends_the_parts_and_properties_it_is_given() {
     use asx::as4::UserMessage;
@@ -451,13 +450,27 @@ async fn bdew_sends_the_parts_and_properties_it_is_given() {
     }
     let message = Message::to(&p.to_b)
         .service(peers::MP)
-        .payload(bdew_payload(&[]))
-        .payload(Payload::new(&b"second"[..], "application/edifact").property("X-Note", "2"));
+        .payload(bdew_payload(&[("X-Note", "2")]));
     p.sender.send(message).await.expect("receipt");
     let got = seen.lock().unwrap().pop().expect("delivered");
-    assert_eq!(got.len(), 2);
-    assert_eq!(got[0].len(), 3, "the Kap. 6 metadata of the first part");
-    assert_eq!(got[1], [("X-Note".to_string(), "2".to_string())]);
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got[0].len(),
+        4,
+        "the Kap. 6 metadata and the extra property"
+    );
+    assert!(got[0].contains(&("X-Note".to_string(), "2".to_string())));
+
+    // RzÜ AS4 2.6 Kap. 7.2: exactly one transfer file per message.
+    let before = p.loopback.requests();
+    let two = Message::to(&p.to_b)
+        .service(peers::MP)
+        .payload(bdew_payload(&[]))
+        .payload(Payload::new(&b"second"[..], "application/edifact"));
+    let err = p.sender.send(two).await.expect_err("two payloads");
+    assert_eq!(err.kind(), asx::ErrorKind::Config);
+    assert!(err.to_string().contains("Kap. 7.2"), "{err}");
+    assert_eq!(p.loopback.requests(), before, "nothing was sent");
 }
 
 #[tokio::test]

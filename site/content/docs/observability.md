@@ -19,7 +19,7 @@ The application installs a subscriber and a recorder, for example:
 
 ```toml
 [dependencies]
-asx = { version = "0.22", features = ["metrics"] }
+asx = { version = "0.23", features = ["metrics"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics-exporter-prometheus = "0.17"
 ```
@@ -162,13 +162,13 @@ One inbound leg has one `record_id`: the handler's `Verified::evidence()` (at ha
 | `signer()` | the counterparty certificate the library verified: the receipt or MDN signer on a send, the message signer on a receive; `None` when nothing verified or the stored DER does not parse |
 | `references()` | the `ds:Reference`s (`uri()`, `digest_algorithm()`, `digest()`) the user message's signature covered; empty for AS2 |
 | `outcome()` | `AuditOutcome`: `Delivered`, `PartnerError`, `Indeterminate` (send); `Accepted`, `Duplicate` (receive) |
-| `receipt()` | the positive receipt (`message_id()`, `timestamp()`, `is_nrr()`) on `Delivered`, `Accepted` and `Duplicate`; `None` otherwise |
+| `receipt()` | the positive receipt (`message_id()`, `timestamp()`, `ref_to_message_id()`, `references()`, `is_nrr()`) on `Delivered`, `Accepted` and `Duplicate`; `None` otherwise |
 | `handed_off_at()` | when the handler got the message (`Accepted` legs whose handler ran) |
 | `signal()` | the receipt, MDN or `eb:Error` bytes as on the wire |
 
-The receipt always acknowledges `message_id()`: a record whose signal names another message cannot be built. In the stored form, `signal.ref_to_message_id` is that acknowledgement; the top-level `ref_to_message_id` is the *user message's own* `eb:RefToMessageId` (usually `null`), not the signal's.
+asx never builds a record whose receipt names another message. In the stored form, `signal.ref_to_message_id` is that acknowledgement, read by `receipt().ref_to_message_id()`; the top-level `ref_to_message_id` is the *user message's own* `eb:RefToMessageId` (usually `null`), not the signal's.
 
-`receipt().is_nrr()` is Non-Repudiation of Receipt: AS4, the receipt is signed and `signal.nrr` echoes every `references()` entry with a matching digest; AS2, the MDN is signed and its MIC matched. Every receipt asx issues is NRR (its `signal.nrr` is what it echoed); a partner's is not only under the `ReceiptWithoutNonRepudiation` or `UnsignedMdn` quirk.
+`receipt().is_nrr()` is Non-Repudiation of Receipt: the signal is signed and names `message_id()`; AS4, `signal.nrr` (`receipt().references()`) echoes every `references()` entry with the same algorithm and digest, in any order, no URI twice; AS2, the MIC matched. The rule is re-applied on every read, so a record changed in storage reads `false`; it still deserializes, for investigation. Every receipt asx issues is NRR (its `signal.nrr` is what it echoed); a partner's is not only under the `ReceiptWithoutNonRepudiation` or `UnsignedMdn` quirk.
 
 `signal.message_id` and `signal.timestamp` are the signal's own values as written: for a receipt asx issues, the `eb:MessageId` and the millisecond `eb:Timestamp` it signed (AS2: the `Message-ID` header and the CMS `signingTime`). A received AS2 MDN records neither: its `Message-ID` is not signed.
 

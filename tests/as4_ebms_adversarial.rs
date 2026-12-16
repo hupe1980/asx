@@ -2205,13 +2205,13 @@ async fn messaging_resigned_by_another_key_is_refused() {
 }
 
 /// The genuine signed `eb:Messaging` claiming another recipient after a
-/// valid re-signature by the real sender: the `eb:To` check (EBMS:0004).
+/// valid re-signature by the real sender: the `eb:To` check (EBMS:0003).
 #[tokio::test]
 async fn message_for_another_recipient_is_refused() {
     let (g, r) = edelivery().await;
     r.refused(
         g.resigned(|s| s.replacen("party-b</ebms:PartyId>", "party-c</ebms:PartyId>", 1)),
-        "EBMS:0004",
+        "EBMS:0003",
     )
     .await;
 }

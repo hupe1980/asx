@@ -497,6 +497,21 @@ pub(crate) fn check_message(
             "",
         ));
     }
+    if let Some(max) = profile.max_payloads()
+        && message.payloads.len() > max
+    {
+        return Err(refuse(
+            profile,
+            "payload",
+            format!(
+                "{} payloads; the profile allows {max} per message (Regelungen zum \
+                 Übertragungsweg AS4 2.6 Kap. 7.2: \"Es wird genau eine Übertragungsdatei \
+                 übermittelt\")",
+                message.payloads.len()
+            ),
+            "",
+        ));
+    }
     let mut total: u64 = 0;
     for payload in &message.payloads {
         if payload.name().is_some() && !profile.filename_allowed() {

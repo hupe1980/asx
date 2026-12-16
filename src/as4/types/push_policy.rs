@@ -20,6 +20,12 @@ pub(crate) struct As4PushPolicy {
     /// The most decompressed payload bytes one message may expand to: the
     /// profile's `max_message_bytes`, shared by all of its parts.
     pub max_decompressed_bytes: u64,
+    /// The most payload parts one business message may declare (`bdew()`:
+    /// one, RzÜ AS4 2.6 Kap. 7.2); `None` leaves only the global cap.
+    pub max_payloads: Option<usize>,
+    /// The signer is named only by a `wsse:Reference` to an `#X509v3`
+    /// BinarySecurityToken (`peppol()`: Peppol AS4 2.0.3 §4.7).
+    pub x509v3_signer_token: bool,
 }
 
 /// The inbound `eb:Timestamp` window, asymmetric: `future` is the clock skew (eDelivery AS4 1.15 §5.1.3, 300 s);
@@ -40,6 +46,8 @@ impl std::fmt::Debug for As4PushPolicy {
             .field("require_encrypted_inbound", &self.require_encrypted_inbound)
             .field("accept_path_switch", &self.accept_path_switch)
             .field("timestamp_window", &self.timestamp_window)
+            .field("max_payloads", &self.max_payloads)
+            .field("x509v3_signer_token", &self.x509v3_signer_token)
             .finish()
     }
 }

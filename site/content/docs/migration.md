@@ -1,7 +1,23 @@
 +++
 title = "Migrating"
-description = "Upgrading asx: every wire change and API replacement from 0.15 to 0.22, grouped by task."
+description = "Upgrading asx: every wire change and API replacement from 0.15 to 0.23, grouped by task."
 +++
+
+## 0.22 to 0.23: BDEW transfer rules, Peppol G3 and MLS, stored evidence
+
+| Change | 0.22 | 0.23 | Consequence |
+|---|---|---|---|
+| **BDEW: one payload per message** (RzÜ AS4 2.6 Kap. 7.2) | several sent and accepted | `send` refuses a second payload (`ErrorKind::Config`); inbound more than one part is `EBMS:0010` | send one Übertragungsdatei per message |
+| **BDEW: unsigned message** (RzÜ AS4 2.6 Kap. 5) | `EBMS:0103` | `EBMS:0101` | other presets keep `EBMS:0103` |
+| **`Receipt::is_nrr()`** | signed and a non-empty echo | re-checked on every read: names `message_id()`, echoes every `references()` entry with the same digest | a record changed in storage reads `false` |
+| **`Receipt`** | | `ref_to_message_id()`, `references()` | drop your own serde reader for `signal.ref_to_message_id` and `signal.nrr` |
+| **`eb:Error` attributes** | `origin="ebMS"` everywhere; `eb:To` mismatch `EBMS:0004` | `origin` per ebMS3 §6.7 (`security`, `reliability`); `eb:To` mismatch `EBMS:0003` | match on the code, not the origin |
+| **`ebms.code` on a refused receive** | a second mapping, which could differ from the wire | the code on the wire; empty for AS2 | |
+| **`peppol::Smp`** | `Smp::production(http, anchor)`, `Smp::test(http, anchor)` | `Smp::new(http, Network::Production)` | the G3 SMP CA ships with the crate; drop your anchor |
+| **Peppol trust anchor** | any certificate | `peppol::ap_anchor(Network::Production)`; `build()` refuses the G3 root, an SMP CA, a G2 CA, and production with test | replace the root anchor with `ap_anchor` |
+| **Trust anchors (all profiles)** | a path had to end at a self-signed root | it may end at any configured anchor, an intermediate CA included (RFC 5280); a CA configured next to its issuer stays an intermediate | anchoring a sub-CA alone admits only what it issued |
+| **Peppol inbound signer** | any `KeyInfo` with a certificate | a reference to an `#X509v3` BinarySecurityToken only (Peppol AS4 2.0.3 §4.7); else `EBMS:0103` | |
+| **Peppol MLS** | | `peppol::mls(&message)` → `Mls` (`always_send`, `receiver`, `fallback_receiver`, `document_reference`), `MLS_PROCESS`, `MLS_DOCUMENT_TYPE` | drop your own `MLS_TO`/`MLS_TYPE` handling |
 
 ## 0.21 to 0.22: typed evidence and the Fahrplan test
 
@@ -199,8 +215,8 @@ See [keys and certificates](@/docs/keys.md).
 | `receive_with_mdn_with_reliability`, `As2ReceiveMdnRequest`, `As2ReceiveMdnOutput`, `As2MdnMode`, `As2MdnDedup`, `ParsedMdn`, `correlate_async_mdn` | synchronous MDNs: inside `As2::send`; asynchronous: `send_async_mdn` → `PendingMdn`, then `verify_async_mdn` |
 | `trace_context`, `output.traceparent` | removed: propagate from your tracing layer |
 | `RetryScheduler`, `DeliveryOutcome`, `RetryDecision`, `reliability` | the application schedules retries from `Error::kind()` and `is_retryable()`, resending the same `Message` (same id and timestamp) |
-| `smp` (`SmpClient`, `SmpConfig`, `SmpEndpoint`, `SmpLookupRequest`, `SmpSignaturePolicy`), `bdxl` (`SmlDiscovery`, `NaptrRecord`, `BdxlResolver`, `StaticBdxlResolver`, `HickoryBdxlResolver`, `bdxl_dns_name`, `legacy_cname_host`, `select_smp_base_url`) | `peppol::Smp::{production, test}(http, anchor).lookup(..)` → `Partner`; the SMP signature is always verified |
-| `sbdh`, `mls` | crate-private: put the complete document in the `Payload` |
+| `smp` (`SmpClient`, `SmpConfig`, `SmpEndpoint`, `SmpLookupRequest`, `SmpSignaturePolicy`), `bdxl` (`SmlDiscovery`, `NaptrRecord`, `BdxlResolver`, `StaticBdxlResolver`, `HickoryBdxlResolver`, `bdxl_dns_name`, `legacy_cname_host`, `select_smp_base_url`) | `peppol::Smp::new(http, network).lookup(..)` → `Partner`; the SMP signature is always verified |
+| `sbdh` | crate-private: put the complete document in the `Payload` |
 
 ### Receive
 

@@ -22,7 +22,9 @@ mod processing;
 mod verifier;
 use crate::core::Result;
 
-pub(crate) use processing::{TO_PARTY_STAGE, VerifiedInbound, authenticate_inbound, open_inbound};
+pub(crate) use processing::{
+    PAYLOAD_COUNT_STAGE, TO_PARTY_STAGE, VerifiedInbound, authenticate_inbound, open_inbound,
+};
 pub(super) use verifier::{As4Verifier, As4WsSecVerifier};
 
 /// Who may sign as the claimed sender.
