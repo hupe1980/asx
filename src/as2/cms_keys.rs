@@ -368,8 +368,8 @@ fn names(rid: &RecipientIdentifier, cert: &Certificate, parsed: &X509Certificate
 }
 
 /// The DER `ContentInfo` carried by the S/MIME entity `smime`: the body with
-/// its transfer encoding removed, re-encoded through OpenSSL so a BER
-/// (indefinite-length) encoding from a streaming sender becomes DER.
+/// its transfer encoding removed. DER passes unchanged; anything else (BER
+/// from a streaming sender) is re-encoded through OpenSSL.
 fn content_info_der(smime: &[u8]) -> Option<Vec<u8>> {
     use base64::Engine as _;
     let raw = mailparse::parse_mail(smime).ok()?.get_body_raw().ok()?;
@@ -386,6 +386,15 @@ fn content_info_der(smime: &[u8]) -> Option<Vec<u8>> {
             .decode(text)
             .ok()?
     };
+    // A re-encode need not reproduce `authAttrs`, the AES-GCM AAD, byte for
+    // byte (OpenSSL 3.0 releases differ), so DER is never re-encoded.
+    let strict = ContentInfo::from_der(&raw).is_ok_and(|info| {
+        info.content.decode_as::<EnvelopedData>().is_ok()
+            || info.content.decode_as::<AuthEnvelopedData>().is_ok()
+    });
+    if strict {
+        return Some(raw);
+    }
     // The `openssl` crate panics on an error string that is not UTF-8;
     // hostile input must end in the uniform failure instead.
     std::panic::catch_unwind(|| {
