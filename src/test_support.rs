@@ -16,16 +16,19 @@ pub(crate) mod views {
         resolve(&profile, &Partner::new("partner"), &crate::clock::system())
     }
 
-    /// The AS4 send view under eDelivery 1.15, with the given action/service.
+    /// The AS4 send view under eDelivery 1.16, with the given action/service.
     #[cfg(feature = "as4")]
     pub(crate) fn as4_send() -> crate::as4::As4SendPolicy {
-        policy(Profile::edelivery_1_15()).send_view(&crate::profile::SendHeader {
+        policy(Profile::edelivery()).send_view(&crate::profile::SendHeader {
             from_party: "sender".into(),
             from_type: None,
             to_party: "receiver".into(),
             to_type: None,
             service: "http://example.org/example".into(),
-            service_type: "example".into(),
+            service_type: None,
+            roles: ("initiator".into(), "responder".into()),
+            in_reply_to: None,
+            properties: Vec::new(),
             action: "urn:example:action".into(),
             conversation_id: None,
             payload_less: false,
@@ -35,19 +38,13 @@ pub(crate) mod views {
     /// The AS4 inbound (push) view.
     #[cfg(feature = "as4")]
     pub(crate) fn as4_push() -> crate::as4::As4PushPolicy {
-        crate::profile::receive_view(&Profile::edelivery_1_15())
+        crate::profile::receive_view(&Profile::edelivery())
     }
 
     /// The AS4 receipt-verification view.
     #[cfg(feature = "as4")]
     pub(crate) fn as4_receipt() -> crate::as4::As4ReceiptPolicy {
-        policy(Profile::edelivery_1_15()).receipt_view()
-    }
-
-    /// The AS2 send view.
-    #[cfg(feature = "as2")]
-    pub(crate) fn as2_send() -> crate::as2::As2SendPolicy {
-        crate::as2::send_view(&policy(Profile::as2()), "sender")
+        policy(Profile::edelivery()).receipt_view()
     }
 }
 

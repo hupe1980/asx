@@ -8,7 +8,7 @@ pub mod peers;
 use asx::as2::{self, As2, Received};
 use asx::as4::{As4, UserMessage};
 use asx::testkit::loopback::Loopback;
-use asx::testkit::pki::{Cdp, IssueOptions, KeyAlg, KeyPair, Nid, TestCa};
+use asx::testkit::pki::{Cdp, IssueOptions, KeyAlg, Nid, TestCa, TestKey};
 use asx::testkit::revocation::RevocationHttp;
 use asx::{Certificate, ErrorKind, LocalParty, MemoryDedup, Partner, Payload, Profile, Verified};
 use peers::{A_URL, B_URL, Preset};
@@ -26,9 +26,11 @@ pub const HOUR: Duration = Duration::from_secs(3600);
 pub struct Party {
     pub id: String,
     pub party_type: Option<String>,
+    /// Required by `entsog()`.
+    pub agreement: Option<&'static str>,
     pub ca: TestCa,
-    pub signing: KeyPair,
-    pub encryption: KeyPair,
+    pub signing: TestKey,
+    pub encryption: TestKey,
 }
 
 impl Party {
@@ -49,6 +51,9 @@ impl Party {
             .encryption_cert(self.encryption.certificate());
         if let Some(t) = &self.party_type {
             partner = partner.party_type(t);
+        }
+        if let Some(agreement) = self.agreement {
+            partner = partner.agreement(agreement);
         }
         partner
     }
@@ -77,6 +82,7 @@ pub fn bdew(ca: &TestCa, mp_id: &str, ou: &str, cdp: Cdp) -> Party {
     Party {
         id: mp_id.to_string(),
         party_type: Some(BDEW_TYPE.to_string()),
+        agreement: None,
         ca: ca.clone(),
         signing: issue("sig", cdp),
         encryption: issue("enc", Cdp::Issuer),
@@ -89,8 +95,9 @@ pub fn rsa(ca: &TestCa, id: &str, preset: Preset, options: IssueOptions) -> Part
     let signing = ca.issue_with_options(id, KeyAlg::Rsa2048, options);
     Party {
         id: id.to_string(),
+        agreement: (preset == Preset::Entsog).then_some(asx::testkit::pki::ENTSOG_AGREEMENT),
         party_type: match preset {
-            Preset::Peppol => None,
+            Preset::Peppol | Preset::Entsog => None,
             _ => Some(asx::testkit::pki::UNREGISTERED_PARTY_TYPE.to_string()),
         },
         ca: ca.clone(),
@@ -191,6 +198,7 @@ pub fn as2_party(ca: &TestCa, id: &str) -> Party {
     Party {
         id: id.to_string(),
         party_type: None,
+        agreement: None,
         ca: ca.clone(),
         signing: pair.clone(),
         encryption: pair,

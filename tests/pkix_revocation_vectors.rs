@@ -6,7 +6,7 @@
 use asx::__fuzz::revocation::{decide, ocsp_status};
 use asx::__fuzz::wssec::{ChainPolicy, validate_certificate_chain};
 use asx::Profile;
-use asx::testkit::pki::{Cdp, IssueOptions, KeyAlg, KeyPair, TestCa};
+use asx::testkit::pki::{Cdp, IssueOptions, KeyAlg, TestCa, TestKey};
 use openssl::x509::X509;
 use std::time::{Duration, SystemTime};
 
@@ -62,7 +62,7 @@ fn vector_negative_anchor_missing_fails_closed() {
 struct Pki {
     root: TestCa,
     sub: TestCa,
-    leaf: KeyPair,
+    leaf: TestKey,
 }
 
 fn pki(options: IssueOptions) -> Pki {
@@ -107,11 +107,7 @@ fn crl_listing_the_leaf_or_its_sub_ca_refuses_it() {
             (p.sub.crl_url().to_string(), sub_crl(sub)),
         ]
     };
-    for profile in [
-        Profile::bdew(),
-        Profile::peppol(),
-        Profile::edelivery_1_15(),
-    ] {
+    for profile in [Profile::bdew(), Profile::peppol(), Profile::edelivery()] {
         block_on(decide(&profile, &p.path(), &[], served(false, false), now))
             .expect("control: current CRLs listing nothing");
         let err = block_on(decide(&profile, &p.path(), &[], served(false, true), now))
@@ -165,7 +161,7 @@ fn bdew_refuses_a_crl_past_next_update_and_a_missing_distribution_point() {
     .expect_err("no CDP under bdew");
     assert!(err.contains("no CRL distribution point"), "{err}");
     block_on(decide(
-        &Profile::edelivery_1_15(),
+        &Profile::edelivery(),
         &bare.path(),
         &[],
         served,
@@ -174,7 +170,7 @@ fn bdew_refuses_a_crl_past_next_update_and_a_missing_distribution_point() {
     .expect("accepted and recorded under a pin-based profile");
 }
 
-fn ocsp_leaf() -> (TestCa, KeyPair) {
+fn ocsp_leaf() -> (TestCa, TestKey) {
     let root = TestCa::new("asx ocsp root", KeyAlg::EcP256);
     let leaf = root.issue_with_options(
         "asx ocsp leaf",

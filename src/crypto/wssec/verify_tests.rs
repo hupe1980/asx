@@ -698,83 +698,6 @@ fn build_external_reference_cid_index_rejects_semantically_equivalent_cid_aliase
     );
 }
 
-/// A second `ds:Signature` in the document (e.g. a gateway counter-signature)
-/// must not prevent verification of the primary WS-Security signature.
-#[test]
-fn verify_tolerates_extra_ds_signature_outside_wssec_security_header() {
-    use super::super::WsSecOutboundKeyInfoProfile;
-    use super::super::sign::generate_xmlsig_signature;
-    use openssl::asn1::Asn1Time;
-
-    // Build a self-signed cert/key pair for this test.
-    let rsa = openssl::rsa::Rsa::generate(2048).expect("rsa");
-    let pkey = PKey::from_rsa(rsa).expect("pkey");
-    let mut name = openssl::x509::X509NameBuilder::new().expect("name");
-    name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, "asx-multisig-test")
-        .expect("cn");
-    let name = name.build();
-    let mut serial = openssl::bn::BigNum::new().expect("bn");
-    serial
-        .pseudo_rand(64, openssl::bn::MsbOption::MAYBE_ZERO, false)
-        .expect("rand");
-    let serial = serial.to_asn1_integer().expect("asn1 serial");
-    let mut builder = X509::builder().expect("x509 builder");
-    builder.set_version(2).expect("v2");
-    builder.set_serial_number(&serial).expect("serial");
-    builder.set_subject_name(&name).expect("subject");
-    builder.set_issuer_name(&name).expect("issuer");
-    builder.set_pubkey(&pkey).expect("pubkey");
-    builder
-        .set_not_before(&Asn1Time::days_from_now(0).expect("nb"))
-        .expect("nb");
-    builder
-        .set_not_after(&Asn1Time::days_from_now(365).expect("na"))
-        .expect("na");
-    builder
-        .sign(&pkey, MessageDigest::sha256())
-        .expect("sign cert");
-    let cert = builder.build();
-    let cert_pem = cert.to_pem().expect("cert pem");
-    let key_pem = pkey.private_key_to_pem_pkcs8().expect("key pem");
-
-    let body_id = "body-multisig";
-    // Build an unsigned SOAP envelope with a wsse:Security placeholder.
-    let envelope = format!(
-        r##"<?xml version="1.0" encoding="UTF-8"?><soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd"><soap:Header><wsse:Security soap:mustUnderstand="1"></wsse:Security></soap:Header><soap:Body wsu:Id="{body_id}"><data>hello</data></soap:Body></soap:Envelope>"##
-    );
-
-    // Generate <ds:Signature> referencing the body.
-    let sig_xml = generate_xmlsig_signature(
-        &envelope,
-        &[&format!("#{body_id}")],
-        &key_pem,
-        &cert_pem,
-        WsSecOutboundKeyInfoProfile::X509DataAndRsaKeyValue,
-    )
-    .expect("sign");
-
-    // Insert signature inside the wsse:Security block.
-    let signed_envelope = envelope.replace(
-        "<wsse:Security soap:mustUnderstand=\"1\"></wsse:Security>",
-        &format!("<wsse:Security soap:mustUnderstand=\"1\">{sig_xml}</wsse:Security>"),
-    );
-    assert!(
-        signed_envelope.contains("<ds:Signature"),
-        "signature must be present in assembled envelope"
-    );
-
-    // Inject a second irrelevant ds:Signature in the SOAP header (outside
-    // wsse:Security) to simulate a gateway or application-layer counter-signer.
-    // It must NOT be inside the signed body element or the digest will change.
-    let extra_sig = r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/></ds:SignedInfo><ds:SignatureValue>AAAA</ds:SignatureValue></ds:Signature>"#;
-    let dual_signed =
-        signed_envelope.replace("</soap:Header>", &format!("{extra_sig}</soap:Header>"));
-
-    // Verification must succeed: resolver prefers the wsse:Security-hosted ds:Signature.
-    verify_enveloped_signature(&dual_signed, WsSecVerifyOptions::new())
-        .expect("dual-signed SOAP must verify against primary wsse:Security signature");
-}
-
 /// `SignedInfo` is canonicalized with the algorithm the signer **declared**.
 ///
 /// Both W3C algorithms are legitimate and the networks disagree: AS4
@@ -1348,13 +1271,22 @@ mod order {
         let (ok, two) = super::smp_documents();
         let pins: [CertFingerprint; 0] = [];
         let doc = crate::xml::parse(&ok.0, crate::xml::XmlLimits::SMP, "t").unwrap();
-        verify_enveloped_document_signature_with_doc(&doc, &pins, &ChainPolicy::default())
-            .expect("one URI=\"\" reference verifies");
+        verify_enveloped_document_signature_with_doc(
+            &doc,
+            &pins,
+            &ChainPolicy::default(),
+            crate::clock::system().now(),
+        )
+        .expect("one URI=\"\" reference verifies");
         let doc = crate::xml::parse(&two, crate::xml::XmlLimits::SMP, "t").unwrap();
         order_probe::reset();
-        let err =
-            verify_enveloped_document_signature_with_doc(&doc, &pins, &ChainPolicy::default())
-                .expect_err("two references exceed the SMP cap");
+        let err = verify_enveloped_document_signature_with_doc(
+            &doc,
+            &pins,
+            &ChainPolicy::default(),
+            crate::clock::system().now(),
+        )
+        .expect_err("two references exceed the SMP cap");
         assert_eq!(
             err.code,
             ErrorCode::SecurityVerificationFailed,

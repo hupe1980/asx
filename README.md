@@ -6,20 +6,18 @@
 [![Docs.rs](https://docs.rs/asx/badge.svg)](https://docs.rs/asx)
 [![License](https://img.shields.io/crates/l/asx.svg)](#license)
 
-`asx` implements [AS2 (RFC 4130)](https://www.rfc-editor.org/rfc/rfc4130) and
-[AS4 (OASIS ebMS3 / eDelivery)](https://docs.oasis-open.org/ebxml-msg/ebms/v3.0/profiles/AS4-profile/v1.0/)
-for the networks that use them: the German energy market (BDEW AS4-Profil 1.2,
-and AS2 under the *Regelungen zum Übertragungsweg* 1.11), Peppol, eDelivery
-AS4 1.15, ENTSOG 3.6, and classic AS2 trading partners.
+`asx` is a Rust library for exchanging signed and encrypted business documents
+over [AS2 (RFC 4130)](https://www.rfc-editor.org/rfc/rfc4130) and
+[AS4 (OASIS ebMS3)](https://docs.oasis-open.org/ebxml-msg/ebms/v3.0/profiles/AS4-profile/v1.0/).
+Its profiles cover the German energy market (BDEW), Peppol, eDelivery, ENTSOG
+and classic AS2 trading partners.
 
-It is an **embeddable library**, not a gateway: no container, no database, no
-JVM. You get the protocol and the cryptography; storage, keys and deployment
-stay yours.
+It is a crate you embed, not a gateway: no container, no database, no JVM.
+Storage, keys and deployment stay yours.
 
 📖 **[Documentation](https://hupe1980.github.io/asx)** ·
 🦀 **[API reference](https://docs.rs/asx)** ·
-📋 **[Changelog](CHANGELOG.md)** ·
-🔀 **[Migrating](https://hupe1980.github.io/asx/docs/migration/)**
+📋 **[Changelog](CHANGELOG.md)**
 
 ---
 
@@ -27,7 +25,7 @@ stay yours.
 
 ```toml
 [dependencies]
-asx = "0.24"
+asx = "0.25"
 ```
 
 Features are additive and none changes security behaviour:
@@ -36,8 +34,8 @@ Features are additive and none changes security behaviour:
 |------|---------|---------|
 | `as2` | AS2 (RFC 4130): `asx::as2` | ✅ |
 | `as4` | AS4 (ebMS3, eDelivery, BDEW, Peppol, ENTSOG): `asx::as4` | ✅ |
-| `http-client` | The built-in HTTPS client (OpenSSL, pooled; HTTPS only, SNI, private addresses refused unless pinned, mTLS identity; BSI TR-03116-3 with Brainpool under BDEW, TR-03116-4 under BDEW AS2) | ✅ |
-| `peppol` | G3 trust anchors, SMP lookup through BDXL, Message Level Status (`asx::peppol`); implies `as4` | ❌ |
+| `http-client` | The built-in HTTPS client (OpenSSL, pooled, mTLS, private addresses refused) | ✅ |
+| `peppol` | Envelopes, G3 trust anchors, SMP lookup through BDXL, Message Level Status (`asx::peppol`); implies `as4` | ❌ |
 | `metrics` | Counters and histograms through the `metrics` facade (spans via `tracing` are always on) | ❌ |
 | `test-util` | `asx::testkit`: test PKI, loopback partner, a TLS MSH on 127.0.0.1, store suites; `[dev-dependencies]` only | ❌ |
 
@@ -69,6 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .decrypter(KeyPair::from_pem(&read("enc.crt")?, &read("enc.key")?)?)
             .tls_identity(KeyPair::from_pem(&read("tls.crt")?, &read("tls.key")?)?)) // BrainpoolP256r1 mutual TLS
         .trust_anchor(Certificate::from_pem(&read("sm-pki-root.crt")?)?)
+        .trust_anchor(Certificate::from_pem(&read("partner-sub-ca.crt")?)?) // issued the partner's certificates
         .partner(partner.clone())
         .build()?;
     let receipt = as4.send(Message::to(&partner).service("https://www.bdew.de/as4/communication/services/MP")
@@ -96,7 +95,9 @@ use std::fs::read;
 
 #[rustfmt::skip]
 async fn deliver(msg: Verified<UserMessage>) -> Result<(), Reject> {
-    for (i, p) in msg.payloads().iter().enumerate() { tokio::fs::write(format!("inbox/{}-{i}", msg.message_id()), p.bytes()).await?; }
+    for (i, p) in msg.payloads().iter().enumerate() {
+        tokio::fs::write(format!("inbox/{}-{i}", msg.dedup_key()), p.bytes()).await?; // the same name on a redelivery
+    }
     Ok(()) // -> signed receipt; Err -> EBMS:0202; duplicates are answered (and recorded) without calling this
 }
 
@@ -110,8 +111,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .tls_identity(KeyPair::from_pem(&read("tls.crt")?, &read("tls.key")?)?)) // the SM-PKI triple (RzÜ AS4 2.6 Kap. 1.3)
         .trust_anchor(Certificate::from_pem(&read("sm-pki-root.crt")?)?)
         .partner(Partner::new("9900000000002").party_type("urn:oasis:names:tc:ebcore:partyid-type:unregistered:BDEW")
-            .signing_cert(Certificate::from_pem(&read("partner-sig.crt")?)?)
-            .encryption_cert(Certificate::from_pem(&read("partner-enc.crt")?)?))
+            .signing_cert(Certificate::from_pem(&read("partner-sig.crt")?)?))
         .build()?;
     let app = axum::Router::new().route_service("/as4", as4.inbound(MemoryDedup::default(), deliver));
     axum::serve(tokio::net::TcpListener::bind("0.0.0.0:8443").await?, app).await?; // terminate TLS in front
@@ -155,86 +155,59 @@ Key material to try them: `cargo run -p xtask -- example-pki examples/pki`
 
 ## What is verified for you
 
-`send` returns `Ok(Verified<Receipt>)`, and `inbound` calls your handler with
-`Verified<UserMessage>` (AS2: `Verified<Received>`), only after these checks,
-in order: the signer chains to a trust anchor and is authorized for the
-claimed sender, the signature value, the digest of every signed part, the
-addressee, revocation, the timestamp, decryption and the replay store. A
-receipt's non-repudiation digests must equal what you signed; an MDN's MIC and
-`Original-Message-ID` must match. `Verified<T>` has no public constructor and
-carries its audit record (`evidence()`).
+`send` returns a receipt, and your handler gets a message, only as a
+`Verified<T>`, which nothing but the library can construct. By then asx has
+checked:
 
-`build()` checks the configuration once, against the profile. Under
-`Profile::bdew()` that includes the SM-PKI triple: the signing, decryption and
-TLS certificates carry the MP-ID and the AS4 address (RzÜ AS4 2.6 Kap. 5.2),
-and the three key pairs differ by key, not just by certificate, as do the
-partner's signing and encryption keys (BDEW AS4-Profil 1.2 Kap. 2.3.4.4).
-Inbound decryption selects the key, not the certificate, so a rollover runs
-the old and the new key side by side.
+- the signer: chain to a trust anchor, revocation, and that it may speak for
+  the claimed sender;
+- the signature, the digest of every signed part and the timestamp;
+- the addressee, decryption and duplicate detection;
+- on a receipt, that its digests equal what you signed; on an MDN, the MIC and
+  `Original-Message-ID`.
+
+`evidence()` is the audit record of the exchange.
 
 ## Design
 
-- **A profile, not knobs.** `Profile::bdew()`, `peppol()`, `edelivery_1_15()`,
-  `entsog()`, `as2()` and `bdew_as2()` fix algorithms, token references, packaging,
-  compression, party-id rules and receipt requirements. Nothing loosens a
-  profile; misconfiguration is refused at `build()`.
+- **A profile, not knobs.** The preset fixes algorithms, packaging, header
+  values and receipt rules. Nothing loosens it, and `build()` refuses a
+  configuration it does not allow.
 - **A verified signature is not an identity.** BDEW senders must carry their
-  MP-ID as the certificate subject's OU, Peppol access points their party id
-  as CN; other profiles accept configured partners only. Pinned partner
-  certificates always apply.
-- **BDEW end to end.** `build()` checks the SM-PKI certificate triple (MP-ID
-  in the OU, exactly one URI subjectAltName, the partner endpoint taken from
-  it: RzÜ AS4 2.6 Kap. 2, 5.2); the built-in client speaks BSI TR-03116-3
-  mutual TLS (details under Status). `Message::ping` sends the ebMS3 test and
-  the payload-less 4ÜNB Fahrplan connectivity test; received tests are
-  receipted, recorded and never delivered. `Profile::bdew_as2()` is the
-  AS2 side (RzÜ 1.11): RSASSA-PSS and AES-GCM under RSA-OAEP.
-- **Evidence you can query.** Every leg's `AuditRecord` reads as typed
-  evidence (`protocol()`, `direction()`, `is_test()`, `signer()`,
-  `references()`); `Receipt::is_nrr()` says whether the receipt proves
-  delivery with non-repudiation.
-- **Keys can live in an HSM or KMS.** `Signer` and `Decrypter` are async traits
-  for the private-key operation; `KeyPair` is the in-memory implementation.
-- **Integration points are traits.** `DedupStore`, `AuditSink` and
-  `HttpClient` are yours to implement; `asx::testkit` has the conformance
-  suites. No retry scheduler, storage backend or listener is built in.
+  MP-ID in the certificate, Peppol access points their party id; other profiles
+  accept configured partners only.
+- **Keys can live in an HSM or KMS**, behind the async `Signer` and
+  `Decrypter` traits.
+- **Storage is yours.** `DedupStore` and `AuditSink` are traits, and
+  `asx::testkit` has the conformance suites. No retry scheduler or listener is
+  built in.
 
-See the **[security model](https://hupe1980.github.io/asx/docs/security/)**
-for trust boundaries and what the library does *not* protect against, and the
-**[threat model](THREAT_MODEL.md)** (also on docs.rs as `asx::threat_model`)
-for every known threat class with its status and evidence.
+Read the [security model](https://hupe1980.github.io/asx/docs/security/) for
+trust boundaries and the [threat model](THREAT_MODEL.md) for every known threat
+class.
 
-## Status
+## Supported
 
-**Beta.** No `unsafe` (`#![forbid(unsafe_code)]`); MSRV Rust 1.88.
+| Profile | Implements |
+|---|---|
+| `Profile::bdew()` | BDEW AS4-Profil 1.2, RzÜ AS4 2.6, SM-PKI mutual TLS (BSI TR-03116-3), path switch, Fahrplan connectivity test |
+| `Profile::peppol()` | Peppol AS4 2.0.3, G3 PKI, SMP lookup, Message Level Status 1.1.0 |
+| `Profile::edelivery()` | eDelivery AS4 1.16, One-Way and Two-Way/Push-and-Push |
+| `Profile::entsog()` | ENTSOG AS4 Usage Profile 3.6 |
+| `Profile::as2()` | AS2 (RFC 4130), synchronous and asynchronous MDNs |
+| `Profile::bdew_as2()` | *Regelungen zum Übertragungsweg* 1.11: RSASSA-PSS, AES-GCM, RSA-OAEP |
 
-- Presets: BDEW AS4-Profil 1.2, Peppol AS4 2.0.3, eDelivery AS4 1.15,
-  ENTSOG 3.6, AS2 (RFC 4130), BDEW AS2 (RzÜ 1.11).
-- AS4 One-Way/Push: sign, then encrypt (WSS SwA 1.1), gzip; signed NRR
-  receipts, each recorded with its own id and time; duplicates, the test
-  service and the BDEW path switch handled; part properties
-  (`Payload::property`) under every profile.
-- AS2: signed and encrypted (RSA, RSASSA-PSS, ECDSA; AES-CBC or AES-GCM
-  `AuthEnvelopedData`; RSA-OAEP, ECDH), signed MDN with the MIC verified,
-  asynchronous MDNs (`PendingMdn`), duplicate detection.
-- WS-Security: RSA-SHA256, ECDSA-SHA256 (`r ‖ s`, brainpoolP256r1 for BDEW),
-  RSA-OAEP, ECDH-ES + ConcatKDF + AES-KW, AES-GCM.
-- Revocation from CRL distribution points (and OCSP outside BDEW), for
-  message signers and, under BDEW, the TLS server chain.
-- TLS: OpenSSL with connection pooling and SNI; under BDEW mutual TLS on
-  BrainpoolP256r1 (BSI TR-03116-3), the SM-PKI root as the only TLS trust,
-  the server chain CRL-checked before a request is written; TLS 1.3 from
-  OpenSSL 3.2, TLS 1.2 before; under BDEW AS2 BSI TR-03116-4.
-- Peppol: the G3 PKI shipped as anchors, SMP lookup returning a `Partner`,
-  the MLS 1.1.0 answer (`peppol::mls`) for the 2027 phase-in.
+Every setting with its source is on the
+[profiles page](https://hupe1980.github.io/asx/docs/profiles/). asx is tested
+against phase4, Holodeck B2B, xmlsec1 and OpenSSL
+([conformance](https://hupe1980.github.io/asx/docs/conformance/)); it holds no
+official conformance certificate.
 
-Independent witnesses (phase4, Holodeck B2B, xmlsec1, the openssl CLI, a
-production Peppol SMP signature, Redis) are listed on the
-**[conformance page](https://hupe1980.github.io/asx/docs/conformance/)**.
+Not supported: AS4 pull, split/join, a Two-Way answer on the same connection,
+sending asynchronous AS2 MDNs, streaming receive.
 
-Not supported: AS4 pull, split/join, Two-Way MEPs, sending asynchronous AS2
-MDNs, streaming AS2, LDAP CRL distribution points, a revocation cache shared
-between processes. There is no official conformance certificate.
+**Status:** beta. MSRV Rust 1.88, OpenSSL 3, no `unsafe`
+(`#![forbid(unsafe_code)]`).
 
 ## Contributing
 
@@ -244,9 +217,10 @@ the workflows. The site is built with [Zola](https://www.getzola.org) from
 
 ## Versioning
 
-Pre-1.0: breaking changes ship in minor versions. The
-[changelog](CHANGELOG.md) separates **wire/crypto** changes, which can break
-interop even when your code compiles, from **API** changes.
+Before 1.0, breaking changes ship in minor versions. The
+[changelog](CHANGELOG.md) separates wire and crypto changes, which can break
+interop even when your code compiles, from API changes, and has the upgrade
+notes.
 
 ## License
 

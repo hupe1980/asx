@@ -1,0 +1,37 @@
+# The landing page's FAQ, rendered as HTML and as FAQPage JSON-LD.
+
+[[faq]]
+q = "What is AS4?"
+a = "AS4 is the OASIS profile of ebMS 3.0 for exchanging business documents over HTTPS: a SOAP message, signed and encrypted with WS-Security, answered by a signed receipt. Peppol, eDelivery, the German energy market (BDEW) and ENTSOG run on it."
+
+[[faq]]
+q = "What is the difference between AS2 and AS4?"
+a = "Both deliver documents over HTTP with a signed proof of receipt. AS2 (RFC 4130) uses S/MIME and answers with an MDN; AS4 uses SOAP and WS-Security, answers with an ebMS receipt and adds message metadata such as service, action and parties. `asx` implements both behind the same API."
+
+[[faq]]
+q = "How do I send an AS4 message from Rust?"
+a = "Add the `asx` crate, build a client with `As4::builder(Profile::bdew())` (or `peppol()`, `edelivery()`, `entsog()`), and call `send`. It signs, encrypts and posts the message and returns the verified receipt. See [getting started](@/docs/getting-started.md)."
+
+[[faq]]
+q = "Is asx a gateway I have to run?"
+a = "No. It is a crate you link into your own service, without a container, database or JVM. Duplicate detection, the audit trail and keys are [traits you implement](@/docs/persistence.md)."
+
+[[faq]]
+q = "Does it support the German energy market (BDEW)?"
+a = "Yes, for AS4 and AS2. `Profile::bdew()` implements BDEW AS4-Profil 1.2 with SM-PKI mutual TLS on BrainpoolP256r1; `Profile::bdew_as2()` implements the *Regelungen zum Übertragungsweg* 1.11, binding from 1 April 2027. See [profiles](@/docs/profiles.md)."
+
+[[faq]]
+q = "Is it ready for the Peppol G3 PKI and Message Level Status?"
+a = "Yes. The Peppol PKI 2025 (G3) certificate authorities ship with the crate, and `peppol::mls` resolves the Message Level Status answer required from 2027. See [Peppol](@/docs/as4.md#peppol)."
+
+[[faq]]
+q = "How do I prove a message was delivered?"
+a = "`send` returns the partner's signed receipt or MDN only after verifying that it covers what you sent. `receipt.is_nrr()` confirms non-repudiation, and every completed exchange produces an [audit record](@/docs/observability.md#audit-records) with the signed evidence."
+
+[[faq]]
+q = "Is it conformance-certified?"
+a = "No. It is tested against independent implementations: phase4, Holodeck B2B, xmlsec1 and OpenSSL. See [conformance](@/docs/conformance.md)."
+
+[[faq]]
+q = "What does it need to build?"
+a = "Rust 1.88 or newer and OpenSSL 3 (3.2 for TLS 1.3 under BDEW). The library contains no `unsafe` code."

@@ -167,11 +167,17 @@ fn unsigned_bigint_bits(bytes: &[u8]) -> usize {
     }
 }
 
-/// Validate an end-entity certificate DER for validity period, CA flag, KeyUsage, and EKU.
-pub(crate) fn validate_x509_certificate(cert_der: &[u8]) -> Result<()> {
+/// Validate an end-entity certificate DER for its validity period at `now`,
+/// CA flag, KeyUsage, and EKU.
+pub(crate) fn validate_x509_certificate(cert_der: &[u8], now: std::time::SystemTime) -> Result<()> {
     let cert = parse_x509_certificate(cert_der)?;
 
-    if !cert.validity().is_valid_at(ASN1Time::now()) {
+    let now = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .and_then(|secs| ASN1Time::from_timestamp(secs).ok());
+    if !now.is_some_and(|now| cert.validity().is_valid_at(now)) {
         return Err(AsxError::new(
             ErrorCode::SecurityVerificationFailed,
             "X509 certificate is outside validity period",
@@ -179,6 +185,13 @@ pub(crate) fn validate_x509_certificate(cert_der: &[u8]) -> Result<()> {
         ));
     }
 
+    check_signer_usage(&cert)
+}
+
+/// Whether a certificate may sign WS-Security messages at all: key strength,
+/// CA flag, KeyUsage, EKU. `build()` asks the same question, so a certificate
+/// it accepts is not refused by the first message.
+pub(crate) fn check_signer_usage(cert: &X509Certificate<'_>) -> Result<()> {
     // Reject cryptographically weak signing keys. Only RSA has a realistic weak
     // variant in this profile (1024-bit); all supported EC curves are ≥ 256-bit.
     if let Ok(PublicKey::RSA(rsa)) = cert.public_key().parsed() {
@@ -249,7 +262,7 @@ pub(crate) fn validate_x509_certificate(cert_der: &[u8]) -> Result<()> {
                 ErrorContext::new("wssec_verify_signature_value"),
             ));
         }
-        if eku.time_stamping || eku.ocsp_signing || eku.server_auth {
+        if eku.time_stamping || eku.ocsp_signing {
             return Err(AsxError::new(
                 ErrorCode::SecurityVerificationFailed,
                 "X509 certificate ExtendedKeyUsage is incompatible with WS-Security signer use",

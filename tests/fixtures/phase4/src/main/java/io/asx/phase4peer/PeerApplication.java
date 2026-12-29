@@ -32,6 +32,10 @@ import com.helger.phase4.incoming.AS4RequestHandler;
 import com.helger.phase4.incoming.AS4ServerInitializer;
 import com.helger.phase4.incoming.IAS4ResponseAbstraction;
 import com.helger.phase4.incoming.crypto.AS4IncomingSecurityConfiguration;
+import com.helger.phase4.model.EMEP;
+import com.helger.phase4.model.EMEPBinding;
+import com.helger.phase4.model.pmode.IPMode;
+import com.helger.phase4.model.pmode.PMode;
 import com.helger.phase4.model.pmode.resolve.AS4DefaultPModeResolver;
 import com.helger.servlet.mock.MockServletContext;
 import com.helger.web.scope.mgr.WebScopeManager;
@@ -64,6 +68,9 @@ public final class PeerApplication
       if (a.startsWith ("--peer.config="))
         sConfig = a.substring ("--peer.config=".length ());
 
+    // Opened with the JDK's PKCS#12: BouncyCastle's cannot read ph-peppol's 2025 trust stores.
+    Class.forName ("com.helger.peppol.security.PeppolTrustStores$Config2025");
+
     // BrainpoolP256r1 needs BouncyCastle (SunEC dropped it); position 2 as in phase4's own tests.
     Security.insertProviderAt (new BouncyCastleProvider (), 2);
 
@@ -95,7 +102,7 @@ public final class PeerApplication
     return CAS4Version.BUILD_VERSION;
   }
 
-  /** The peer revision (pom version, e.g. 4.8.1-r1) from this JAR's manifest. */
+  /** The peer revision (pom version, e.g. 4.9.3-r1) from this JAR's manifest. */
   static String manifestVersion ()
   {
     return PeerApplication.class.getPackage ().getImplementationVersion ();
@@ -127,7 +134,7 @@ public final class PeerApplication
       {
         h.setCryptoFactorySign (v.signFactory);
         h.setCryptoFactoryCrypt (v.cryptFactory);
-        h.setPModeResolver (new AS4DefaultPModeResolver (v.profileId));
+        h.setPModeResolver (new PModeResolver (v.profileId));
         h.setIncomingProfileSelector (new AS4IncomingProfileSelectorConstant (v.profileId, true));
         h.setIncomingAttachmentFactory (IAS4IncomingAttachmentFactory.DEFAULT_INSTANCE);
         h.setIncomingSecurityConfiguration (AS4IncomingSecurityConfiguration.createDefaultInstance ());
@@ -141,6 +148,35 @@ public final class PeerApplication
     {
       e.printStackTrace ();
       send (ex, 500, "text/plain", ("peer error: " + e).getBytes (StandardCharsets.UTF_8));
+    }
+  }
+
+  /**
+   * phase4's default P-Mode is One-Way, and a message with a RefToMessageId needs a second leg. An
+   * action ending in "Response" is the second leg of a Two-Way/Push-and-Push exchange here.
+   */
+  private static final class PModeResolver extends AS4DefaultPModeResolver
+  {
+    PModeResolver (final String sProfileID)
+    {
+      super (sProfileID);
+    }
+
+    @Override
+    protected IPMode createDefaultPMode (final String sInitiatorID,
+                                         final String sResponderID,
+                                         final String sAddress,
+                                         final String sService,
+                                         final String sAction)
+    {
+      final IPMode ret = super.createDefaultPMode (sInitiatorID, sResponderID, sAddress, sService, sAction);
+      if (sAction != null && sAction.endsWith ("Response") && ret instanceof final PMode p)
+      {
+        p.setMEP (EMEP.TWO_WAY);
+        p.setMEPBinding (EMEPBinding.PUSH_PUSH);
+        p.setLeg2 (p.getLeg1 ());
+      }
+      return ret;
     }
   }
 

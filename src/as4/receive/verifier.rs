@@ -111,11 +111,7 @@ impl As4Verifier for As4WsSecVerifier {
         let signature_present = coverage.is_some();
 
         if policy.require_signed_push && !signature_present {
-            return Err(AsxError::new(
-                ErrorCode::SecurityVerificationFailed,
-                "AS4 push message signature is required but not present",
-                ErrorContext::for_session_with_message("as4_receive_push", session, message_id),
-            ));
+            return Err(unsigned(session, policy, message_id));
         }
 
         // A signature that verifies against the network's anchors proves
@@ -153,6 +149,20 @@ impl As4Verifier for As4WsSecVerifier {
 
         Ok(())
     }
+}
+
+/// The refusal of an unsigned message.
+pub(super) fn unsigned(
+    session: &SessionContext,
+    policy: &super::super::types::As4PushPolicy,
+    message_id: &str,
+) -> AsxError {
+    AsxError::new(
+        ErrorCode::SecurityVerificationFailed,
+        "AS4 push message signature is required but not present",
+        ErrorContext::for_session_with_message("as4_receive_push", session, message_id),
+    )
+    .answered(policy.unsigned)
 }
 
 /// Require that the payload attachment the pipeline is about to surface was
@@ -210,8 +220,6 @@ fn normalize_cid(value: &str) -> &str {
 
 /// ebMS3 core namespace.
 const EBMS3_NS: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/";
-const WSU_NS: &str =
-    "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd";
 
 /// Require that the single `eb:Messaging` header block is covered by a verified
 /// signature reference (matched by its `wsu:Id`).
@@ -243,15 +251,7 @@ fn enforce_messaging_signature_coverage(
         ));
     }
 
-    let messaging = messaging_nodes[0];
-    let messaging_id = messaging
-        .attribute((WSU_NS, "Id"))
-        .or_else(|| messaging.attribute("Id"));
-
-    let covered =
-        messaging_id.is_some_and(|id| coverage.signed_same_document_ids.iter().any(|s| s == id));
-
-    if !covered {
+    if !coverage.covers(messaging_nodes[0]) {
         return Err(AsxError::new(
             ErrorCode::SecurityVerificationFailed,
             "AS4 eb:Messaging header block is not covered by the verified WS-Security signature \
@@ -277,20 +277,22 @@ mod xsw_coverage_tests {
         SessionContext::new("s-xsw", "partner", "strict").expect("session")
     }
 
-    fn coverage(ids: &[&str]) -> VerifiedSignatureCoverage {
+    /// A signature over the elements of `doc` whose unprefixed local name is
+    /// `signed`.
+    fn coverage(doc: &Document<'_>, signed: &str) -> VerifiedSignatureCoverage {
         VerifiedSignatureCoverage {
-            signed_same_document_ids: ids.iter().map(|s| s.to_string()).collect(),
-            signed_cid_references: Vec::new(),
-            signer_certificate_der: None,
-            references: Vec::new(),
-            deferred: None,
-            signer_path: Vec::new(),
+            signed_nodes: doc
+                .descendants()
+                .filter(|n| n.tag_name().name() == signed)
+                .map(|n| n.id())
+                .collect(),
+            ..cid_coverage(&[])
         }
     }
 
     fn cid_coverage(cids: &[&str]) -> VerifiedSignatureCoverage {
         VerifiedSignatureCoverage {
-            signed_same_document_ids: Vec::new(),
+            signed_nodes: Vec::new(),
             signed_cid_references: cids.iter().map(|s| s.to_string()).collect(),
             signer_certificate_der: None,
             references: Vec::new(),
@@ -336,7 +338,7 @@ mod xsw_coverage_tests {
             &session(),
             "m1",
             &[("payload@example.com", b"bytes".as_slice())],
-            &coverage(&["as4-messaging"]),
+            &cid_coverage(&[]),
         )
         .expect_err("uncovered attachment must be rejected");
         assert_eq!(err.code, ErrorCode::SecurityVerificationFailed);
@@ -357,7 +359,7 @@ mod xsw_coverage_tests {
 
     #[test]
     fn no_attachment_needs_no_cid_coverage() {
-        enforce_attachment_signature_coverage(&session(), "m1", &[], &coverage(&["as4-messaging"]))
+        enforce_attachment_signature_coverage(&session(), "m1", &[], &cid_coverage(&[]))
             .expect("a message with no attachment has nothing to cover");
     }
 
@@ -402,60 +404,25 @@ mod xsw_coverage_tests {
         )
     }
 
-    #[test]
-    fn accepts_single_signed_messaging() {
-        let xml = envelope_with(
-            r#"<eb:Messaging wsu:Id="as4-messaging"><eb:UserMessage/></eb:Messaging>"#,
-        );
+    fn messaging(blocks: &str, signed: &str) -> crate::core::Result<()> {
+        let xml = envelope_with(blocks);
         let doc = Document::parse(&xml).unwrap();
-        enforce_messaging_signature_coverage(&session(), &doc, "m1", &coverage(&["as4-messaging"]))
-            .expect("signed eb:Messaging must be accepted");
+        enforce_messaging_signature_coverage(&session(), &doc, "m1", &coverage(&doc, signed))
     }
 
-    #[test]
-    fn rejects_uncovered_messaging_id() {
-        let xml =
-            envelope_with(r#"<eb:Messaging wsu:Id="attacker-id"><eb:UserMessage/></eb:Messaging>"#);
-        let doc = Document::parse(&xml).unwrap();
-        let err = enforce_messaging_signature_coverage(
-            &session(),
-            &doc,
-            "m1",
-            &coverage(&["as4-messaging"]),
-        )
-        .expect_err("eb:Messaging id not in signed set must reject");
-        assert_eq!(err.code, crate::core::ErrorCode::SecurityVerificationFailed);
-    }
+    const ONE: &str = r#"<eb:Messaging wsu:Id="m"><eb:UserMessage/></eb:Messaging>"#;
 
     #[test]
-    fn rejects_injected_second_messaging_block() {
-        // Signature covers the original block; attacker injected a second one.
-        let xml = envelope_with(
-            r#"<eb:Messaging wsu:Id="as4-messaging"><eb:UserMessage/></eb:Messaging>
-               <eb:Messaging><eb:UserMessage/></eb:Messaging>"#,
-        );
-        let doc = Document::parse(&xml).unwrap();
-        let err = enforce_messaging_signature_coverage(
-            &session(),
-            &doc,
-            "m1",
-            &coverage(&["as4-messaging"]),
-        )
-        .expect_err("two eb:Messaging blocks must reject");
-        assert_eq!(err.code, crate::core::ErrorCode::SecurityVerificationFailed);
-    }
-
-    #[test]
-    fn rejects_messaging_without_wsu_id() {
-        let xml = envelope_with(r#"<eb:Messaging><eb:UserMessage/></eb:Messaging>"#);
-        let doc = Document::parse(&xml).unwrap();
-        let err = enforce_messaging_signature_coverage(
-            &session(),
-            &doc,
-            "m1",
-            &coverage(&["as4-messaging"]),
-        )
-        .expect_err("unsigned eb:Messaging must reject");
-        assert_eq!(err.code, crate::core::ErrorCode::SecurityVerificationFailed);
+    fn only_one_signed_messaging_block_is_accepted() {
+        messaging(ONE, "Messaging").expect("signed");
+        messaging(ONE, "Envelope").expect("signed with all around it");
+        for (blocks, signed) in [
+            (ONE.to_string(), "Body"),
+            (ONE.to_string(), "UserMessage"),
+            (ONE.repeat(2), "Messaging"),
+        ] {
+            let err = messaging(&blocks, signed).expect_err(signed);
+            assert_eq!(err.code, ErrorCode::SecurityVerificationFailed, "{signed}");
+        }
     }
 }

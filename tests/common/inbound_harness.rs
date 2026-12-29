@@ -367,7 +367,7 @@ impl Genuine {
 pub fn resign(
     soap: &str,
     attachments: &[(String, Vec<u8>)],
-    signer: &asx::testkit::pki::KeyPair,
+    signer: &asx::testkit::pki::TestKey,
 ) -> String {
     const PLACEHOLDER: &str = "<!--asx-resign-->";
     let start = soap.find("<ds:Signature").expect("ds:Signature");
@@ -410,7 +410,7 @@ pub fn resign(
 pub fn resign_as(
     soap: &str,
     attachments: &[(String, Vec<u8>)],
-    signer: &asx::testkit::pki::KeyPair,
+    signer: &asx::testkit::pki::TestKey,
 ) -> String {
     use base64::Engine as _;
     let open = soap

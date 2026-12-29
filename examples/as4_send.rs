@@ -17,6 +17,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .decrypter(KeyPair::from_pem(&read("enc.crt")?, &read("enc.key")?)?)
             .tls_identity(KeyPair::from_pem(&read("tls.crt")?, &read("tls.key")?)?)) // BrainpoolP256r1 mutual TLS
         .trust_anchor(Certificate::from_pem(&read("sm-pki-root.crt")?)?)
+        .trust_anchor(Certificate::from_pem(&read("partner-sub-ca.crt")?)?) // issued the partner's certificates
         .partner(partner.clone())
         .build()?;
     let receipt = as4.send(Message::to(&partner).service("https://www.bdew.de/as4/communication/services/MP")

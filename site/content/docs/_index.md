@@ -1,15 +1,17 @@
 +++
 title = "Documentation"
-description = "Guides for embedding AS2 and AS4 messaging with asx."
+description = "Guides for sending and receiving AS2 and AS4 messages in Rust with asx: setup, network profiles, keys, persistence, observability and security."
 sort_by = "title"
 template = "section.html"
 page_template = "page.html"
 aliases = ["/docs/architecture/"]
+
+[extra]
+seo_title = "Documentation: AS2 and AS4 in Rust"
 +++
 
-Guides for embedding `asx` in a service you operate. They assume you know
-AS2 or AS4 and cover how this crate implements it: what is fixed, where the
-trust boundaries are, and what you decide.
+The guides assume you know AS2 or AS4 and say what asx fixes and what you
+decide.
 
 1. [Getting started](@/docs/getting-started.md): install, send, receive, handle errors.
 2. [Profiles](@/docs/profiles.md): what each network preset fixes and what `build()` refuses.
@@ -18,8 +20,9 @@ trust boundaries are, and what you decide.
 5. [Persistence](@/docs/persistence.md): duplicate detection and the audit sink.
 6. [Observability](@/docs/observability.md): spans, metrics, audit records.
 7. [Security model](@/docs/security.md): what is checked, in which order.
-8. [Testing](@/docs/testing.md) and [Conformance](@/docs/conformance.md).
-9. [Migrating](@/docs/migration.md) from 0.15, 0.16 or 0.17.
+8. [Testing](@/docs/testing.md): test PKI, loopback partner, store suites.
+9. [Conformance](@/docs/conformance.md): the independent implementations asx is tested against.
 
-Every Rust sample here is compiled in CI. For type-level detail see the
-[API documentation](https://docs.rs/asx).
+Every Rust sample is compiled in CI. Types are in the
+[API documentation](https://docs.rs/asx), releases and upgrade notes in the
+[changelog](https://github.com/hupe1980/asx/blob/main/CHANGELOG.md).

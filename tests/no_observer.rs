@@ -100,7 +100,7 @@ fn exchanges_succeed_unobserved_and_an_idle_observer_changes_nothing() {
         assert!(unobserved.as4_signed && unobserved.as4_nrr, "{preset:?}");
         assert_eq!(
             unobserved.as4_delivered_payload,
-            vec![b"nobody is watching".to_vec()]
+            vec![preset.wire_body(b"nobody is watching")]
         );
 
         // A subscriber that enables every span and event and does nothing

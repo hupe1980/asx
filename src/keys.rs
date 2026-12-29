@@ -13,7 +13,7 @@ use openssl::pkey::{Id, PKey, Private};
 use openssl::x509::X509;
 use std::fmt;
 use std::sync::Arc;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 // ── Certificate ─────────────────────────────────────────────────────────────
 
@@ -67,11 +67,36 @@ impl Certificate {
             .map_err(|err| Error::config(format!("certificate PEM is not parseable: {err}")))?;
         match certs.len() {
             1 => Self::from_x509(certs.into_iter().next().expect("one certificate")),
+            0 if pem.first() == Some(&0x30) => Err(Error::config(
+                "the certificate is DER, not PEM: use Certificate::from_der",
+            )),
             0 => Err(Error::config("certificate PEM contains no certificate")),
             n => Err(Error::config(format!(
                 "certificate PEM contains {n} certificates; exactly one is required"
             ))),
         }
+    }
+
+    /// Exactly one DER certificate.
+    pub fn from_der(der: &[u8]) -> Result<Certificate> {
+        let x509 = X509::from_der(der)
+            .map_err(|err| Error::config(format!("certificate DER is not parseable: {err}")))?;
+        Self::from_x509(x509)
+    }
+
+    /// The last instant this certificate is valid, to renew it in time.
+    pub fn not_after(&self) -> std::time::SystemTime {
+        let secs = openssl::asn1::Asn1Time::from_unix(0)
+            .and_then(|epoch| epoch.diff(self.0.x509.not_after()))
+            .map(|d| i64::from(d.days) * 86_400 + i64::from(d.secs))
+            .unwrap_or(0);
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0).unsigned_abs())
+    }
+
+    /// The SHA-256 digest of the DER encoding, 64 lowercase hex digits: what
+    /// `openssl x509 -fingerprint -sha256` prints, without colons.
+    pub fn sha256(&self) -> &str {
+        self.0.fingerprint.as_str()
     }
 
     /// The DER encoding.
@@ -89,12 +114,6 @@ impl Certificate {
             x509,
             fingerprint,
         })))
-    }
-
-    pub(crate) fn from_der(der: &[u8]) -> Result<Certificate> {
-        let x509 = X509::from_der(der)
-            .map_err(|err| Error::config(format!("certificate DER is not parseable: {err}")))?;
-        Self::from_x509(x509)
     }
 
     pub(crate) fn x509(&self) -> &X509 {
@@ -340,6 +359,63 @@ pub trait Signer: Send + Sync + fmt::Debug + 'static {
     ) -> BoxFuture<'a, std::result::Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>>>;
 }
 
+/// Why a [`Decrypter`] gave no key material. The partner's answer depends on
+/// it, so there is no blanket conversion from another error.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DecryptError {
+    /// The key operation ran and refused its input, or cannot be performed
+    /// with this key. The sender gets the uniform decryption failure and does
+    /// not send the message again.
+    ///
+    /// Everything the input can cause belongs here, RSA padding errors above
+    /// all: reported as [`Unavailable`](Self::Unavailable) they would tell
+    /// the sender about the plaintext.
+    Failed(BoxError),
+    /// The key store could not be asked: a timeout, lost network, throttling,
+    /// expired credentials. The sender gets HTTP 500 and sends the message
+    /// again.
+    Unavailable(BoxError),
+}
+
+impl fmt::Display for DecryptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecryptError::Failed(err) => write!(f, "the key operation failed: {err}"),
+            DecryptError::Unavailable(err) => write!(f, "the key store is unavailable: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for DecryptError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            DecryptError::Failed(err) | DecryptError::Unavailable(err) => err.source(),
+        }
+    }
+}
+
+/// Ask `decrypter`: `None` when it refused (logged; the partner sees the
+/// uniform failure), an error when the message must be sent again.
+#[cfg(any(feature = "as2", feature = "as4"))]
+pub(crate) async fn ask(
+    decrypter: &dyn Decrypter,
+    operation: KeyOp<'_>,
+) -> crate::core::Result<Option<Zeroizing<Vec<u8>>>> {
+    match decrypter.decrypt(operation).await {
+        Ok(secret) => Ok(Some(secret)),
+        Err(err @ DecryptError::Failed(_)) => {
+            tracing::warn!(target: "asx", error = %err, "the decrypter failed");
+            Ok(None)
+        }
+        Err(err @ DecryptError::Unavailable(_)) => Err(crate::core::AsxError::new(
+            crate::core::ErrorCode::StorageBackendFailure,
+            err.to_string(),
+            crate::core::ErrorContext::new("decrypter"),
+        )),
+    }
+}
+
 /// A decryption key, in memory or in an HSM/KMS. Performs only the
 /// private-key step; the library does KDF, key unwrap and content decryption.
 /// Object-safe.
@@ -352,7 +428,7 @@ pub trait Decrypter: Send + Sync + fmt::Debug + 'static {
     fn decrypt<'a>(
         &'a self,
         operation: KeyOp<'a>,
-    ) -> BoxFuture<'a, std::result::Result<Zeroizing<Vec<u8>>, BoxError>>;
+    ) -> BoxFuture<'a, std::result::Result<Zeroizing<Vec<u8>>, DecryptError>>;
 }
 
 /// A signature algorithm a profile selects (never negotiated from inbound
@@ -388,7 +464,7 @@ impl SignatureAlgorithm {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum KeyOp<'a> {
-    /// RSA-OAEP, MGF1-SHA-256, SHA-256, empty label (eDelivery AS4 1.15
+    /// RSA-OAEP, MGF1-SHA-256, SHA-256, empty label (eDelivery AS4 1.16
     /// §3.2.6). Returns the content-encryption key.
     RsaOaep(&'a [u8]),
     /// RSA-OAEP, MGF1-SHA-512, SHA-512, empty label (AS2 receive under
@@ -407,7 +483,7 @@ pub enum KeyOp<'a> {
 // ── KeyPair ─────────────────────────────────────────────────────────────────
 
 /// An in-memory private key with its certificate chain. Implements [`Signer`]
-/// and [`Decrypter`]. Zeroized on drop; `Debug` prints the certificate only.
+/// and [`Decrypter`]. The key material is cleared on drop; `Debug` prints the certificate only.
 #[derive(Clone)]
 pub struct KeyPair(Arc<KeyPairInner>);
 
@@ -416,22 +492,10 @@ struct KeyPairInner {
     secret: SecretKey,
 }
 
-/// The private key. `Debug` prints `[redacted]`; the PEM is zeroized on drop.
+/// The private key. `Debug` prints `[redacted]`; OpenSSL clears the key
+/// material when the last reference is dropped.
 struct SecretKey {
     pkey: PKey<Private>,
-    pem: Zeroizing<Vec<u8>>,
-}
-
-#[cfg(test)]
-pub(crate) static SECRETS_ZEROIZED: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-impl Drop for SecretKey {
-    fn drop(&mut self) {
-        self.pem.zeroize();
-        #[cfg(test)]
-        SECRETS_ZEROIZED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 impl fmt::Debug for SecretKey {
@@ -476,10 +540,7 @@ impl KeyPair {
         }
         Ok(KeyPair(Arc::new(KeyPairInner {
             chain,
-            secret: SecretKey {
-                pkey,
-                pem: Zeroizing::new(key_pem.to_vec()),
-            },
+            secret: SecretKey { pkey },
         })))
     }
 
@@ -618,8 +679,10 @@ impl Decrypter for KeyPair {
     fn decrypt<'a>(
         &'a self,
         operation: KeyOp<'a>,
-    ) -> BoxFuture<'a, std::result::Result<Zeroizing<Vec<u8>>, BoxError>> {
-        let result = self.decrypt_now(operation).map_err(BoxError::from);
+    ) -> BoxFuture<'a, std::result::Result<Zeroizing<Vec<u8>>, DecryptError>> {
+        let result = self
+            .decrypt_now(operation)
+            .map_err(|err| DecryptError::Failed(err.into()));
         Box::pin(std::future::ready(result))
     }
 }
@@ -896,14 +959,6 @@ mod tests {
             .collect();
         assert!(!debug.contains(&body[..40]));
         assert!(!debug.contains("PRIVATE KEY"));
-    }
-
-    #[test]
-    fn secret_is_zeroized_on_drop() {
-        let (cert, key) = rsa();
-        let before = SECRETS_ZEROIZED.load(std::sync::atomic::Ordering::SeqCst);
-        drop(KeyPair::from_pem(&cert, &key).unwrap());
-        assert!(SECRETS_ZEROIZED.load(std::sync::atomic::Ordering::SeqCst) > before);
     }
 
     #[tokio::test]

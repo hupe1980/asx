@@ -5,8 +5,8 @@
 use super::*;
 use crate::clock::ManualClock;
 use crate::error::{BoxError, BoxFuture};
-use asx::testkit::pki::{Cdp, Idp, IssueOptions, KeyAlg, KeyPair, TestCa};
-use std::sync::atomic::AtomicUsize;
+use asx::testkit::pki::{Cdp, Idp, IssueOptions, KeyAlg, TestCa, TestKey};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HOUR: Duration = Duration::from_secs(3600);
 const S: Duration = Duration::from_secs(1);
@@ -129,7 +129,7 @@ impl World {
     }
 
     /// A CRL of `ca` issued at t0 with `next` after t0.
-    fn crl(&self, ca: &TestCa, revoked: &[&KeyPair], next: Duration) -> Vec<u8> {
+    fn crl(&self, ca: &TestCa, revoked: &[&TestKey], next: Duration) -> Vec<u8> {
         let mut b = ca
             .crl_builder()
             .this_update(self.t0 - HOUR)
@@ -140,7 +140,7 @@ impl World {
         b.build()
     }
 
-    fn path(&self, leaf: &KeyPair) -> Vec<X509> {
+    fn path(&self, leaf: &TestKey) -> Vec<X509> {
         vec![x509(&leaf.cert_pem), x509(self.root.cert_pem())]
     }
 }
@@ -235,26 +235,27 @@ async fn a_crl_that_does_not_verify_or_does_not_apply_counts_as_not_obtainable()
     }
 }
 
+/// Several SM-PKI Sub-CAs publish their CRL over LDAP only.
 #[tokio::test]
-async fn ldap_only_distribution_points_are_skipped_and_not_obtainable() {
+async fn an_ldap_only_distribution_point_is_read() {
     let w = World::new();
+    let url = "ldap://dir.example/serialNumber=1,cn=root?certificateRevocationList";
     let leaf = w.root.issue_with_options(
         "ldap",
         KeyAlg::EcP256,
         IssueOptions {
-            cdp: Cdp::Points(vec![vec!["ldap://dir.example/cn=root".into()]]),
+            cdp: Cdp::Points(vec![vec![url.into()]]),
             ..IssueOptions::default()
         },
     );
-    let outcome = w
-        .revocation(RevocationRule::bdew())
-        .check(&w.path(&leaf))
-        .await;
+    let revocation = w.revocation(RevocationRule::bdew());
+    let outcome = revocation.check(&w.path(&leaf)).await;
     assert!(
         matches!(outcome, Outcome::NotObtainable { .. }),
         "{outcome:?}"
     );
-    assert_eq!(w.http.total(), 0, "no ldap request");
+    w.http.serve(url, w.root.crl_builder().build());
+    assert_eq!(revocation.check(&w.path(&leaf)).await, Outcome::Good);
 }
 
 #[tokio::test]
@@ -634,7 +635,7 @@ async fn a_failed_fetch_is_shared_by_concurrent_waiters_too() {
 
 // ── CRL-DP, then OCSP ───────────────────────────────────────────────────────
 
-fn ocsp_leaf(w: &World, cdp: Cdp) -> KeyPair {
+fn ocsp_leaf(w: &World, cdp: Cdp) -> TestKey {
     w.root.issue_with_options(
         "ocsp leaf",
         KeyAlg::EcP256,
@@ -644,6 +645,78 @@ fn ocsp_leaf(w: &World, cdp: Cdp) -> KeyPair {
             ..IssueOptions::default()
         },
     )
+}
+
+/// An answer and an outage are each fetched once for all waiting checks: a
+/// responder that is down is not asked once per message, one after another.
+#[tokio::test]
+async fn concurrent_checks_share_one_ocsp_request() {
+    for up in [true, false] {
+        let mut w = World::new();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        w.http = Arc::new(Scripted {
+            gate: Some(gate.clone()),
+            ..Scripted::default()
+        });
+        let leaf = ocsp_leaf(&w, Cdp::None);
+        let (urls, _) = ocsp::responders(&x509(&leaf.cert_pem));
+        if up {
+            let body = w.root.ocsp(&leaf, false, w.t0 - HOUR, w.t0 + HOUR);
+            w.http.serve(&urls[0], body);
+        } else {
+            w.http.fail(&urls[0]);
+        }
+        let rev = w.revocation(RevocationRule::crl_then_ocsp(MissingSource::Refuse));
+        let path = w.path(&leaf);
+        let tasks: Vec<_> = (0..20)
+            .map(|_| {
+                let (rev, path) = (rev.clone(), path.clone());
+                tokio::spawn(async move { rev.check(&path).await })
+            })
+            .collect();
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+        }
+        gate.add_permits(100);
+        for task in tasks {
+            let outcome = task.await.unwrap();
+            if up {
+                assert_eq!(outcome, Outcome::Good);
+            } else {
+                assert!(matches!(outcome, Outcome::NotObtainable { .. }));
+            }
+        }
+        assert_eq!(w.http.count(&urls[0]), 1, "responder up: {up}");
+    }
+}
+
+/// Parsing a large CRL must not hold an async thread: other tasks of a
+/// single-threaded runtime run meanwhile.
+#[tokio::test]
+async fn a_large_crl_is_parsed_off_the_async_threads() {
+    let mut w = World::new();
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    w.http = Arc::new(Scripted {
+        gate: Some(gate.clone()),
+        ..Scripted::default()
+    });
+    let leaf = w.root.issue("leaf", KeyAlg::EcP256);
+    let revoked = vec![&leaf; 20_000];
+    w.http
+        .serve(w.root.crl_url(), w.crl(&w.root, &revoked, DAY));
+    let (rev, path) = (w.revocation(RevocationRule::bdew()), w.path(&leaf));
+    let check = tokio::spawn(async move { rev.check(&path).await });
+    while w.http.total() == 0 {
+        tokio::task::yield_now().await;
+    }
+    gate.add_permits(1);
+    let mut turns = 0;
+    while !check.is_finished() {
+        tokio::task::yield_now().await;
+        turns += 1;
+    }
+    assert!(check.await.unwrap().is_revoked());
+    assert!(turns > 10, "{turns} turns while the CRL was parsed");
 }
 
 #[tokio::test]

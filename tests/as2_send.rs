@@ -128,9 +128,10 @@ async fn requests_a_signed_sha256_mdn_and_encrypts() {
 
 #[tokio::test]
 async fn partner_decryption_failure_is_a_partner_error() {
-    let other = asx::testkit::pki::TestCa::new("other", asx::testkit::pki::KeyAlg::Rsa2048)
-        .as2_party("OTHER");
-    let p = pair_with(
+    let ca = asx::testkit::pki::TestCa::new("root", asx::testkit::pki::KeyAlg::Rsa2048);
+    let other = ca.as2_party("OTHER");
+    let p = as2_peers::pair_of(
+        ca,
         |b| {
             b.partner(B_URL)
                 .encryption_cert(other.encryption.certificate())
@@ -484,7 +485,8 @@ async fn another_messages_mdn_is_rejected() {
         )
         .await
         .unwrap();
-    let mdn_one = as_request(&captured.lock().unwrap().pop().unwrap());
+    let resp_one = captured.lock().unwrap().pop().unwrap();
+    let mdn_one = as_request(&resp_one);
     let second = p
         .sender
         .send_async_mdn(
@@ -495,10 +497,7 @@ async fn another_messages_mdn_is_rejected() {
         .unwrap();
     let err = p
         .sender
-        .verify_async_mdn(
-            as_request(&http::Response::new(mdn_one.body().clone())),
-            &second,
-        )
+        .verify_async_mdn(as_request(&resp_one), &second)
         .await
         .expect_err("not this pending's MDN");
     assert_eq!(err.kind(), ErrorKind::Rejected, "{err}");

@@ -1,9 +1,9 @@
 [package]
 name = "asx"
-version = "0.24.0"
+version = "0.25.0"
 edition = "2024"
 authors = ["hupe1980"]
-description = "AS2 and AS4 (ebMS3) B2B messaging: BDEW, Peppol, eDelivery and ENTSOG profiles, signed receipts and MDNs, one tower Service to receive"
+description = "AS2 and AS4 (ebMS3) B2B messaging for EDI: BDEW, Peppol, eDelivery and ENTSOG profiles, with verified receipts and MDNs"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/hupe1980/asx"
 readme = "README.md"
@@ -12,7 +12,7 @@ documentation = "https://docs.rs/asx"
 # The `peppol` feature's DNS client needs 1.88. A bump is a breaking change.
 rust-version = "1.88"
 keywords = ["as2", "as4", "ebms3", "edi", "peppol"]
-categories = ["network-programming", "cryptography", "encoding"]
+categories = ["network-programming", "cryptography", "asynchronous"]
 # Published: the library, its examples and the documents rustdoc includes.
 # An allowlist, so a new top-level file or folder stays unpublished until
 # listed. The one test fixture is read by `testkit::audit::sample_records`.
@@ -34,6 +34,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [workspace]
 members = ["xtask"]
+exclude = ["fuzz"]
 default-members = ["."]
 
 [features]
@@ -44,8 +45,8 @@ as2 = ["dep:openssl", "dep:cms", "dep:der", "dep:flate2", "dep:aes-kw"]
 as4 = ["dep:openssl", "dep:roxmltree", "dep:aes-gcm", "dep:aes-kw", "dep:flate2"]
 ## The built-in HTTPS client (hyper over OpenSSL TLS).
 http-client = ["dep:openssl", "dep:hyper", "dep:hyper-util", "dep:tokio-openssl", "dep:rustls-native-certs", "tokio/net"]
-## Peppol: SMP lookup through BDXL with the bundled resolver; implies `as4`.
-peppol = ["as4", "dep:hickory-resolver"]
+## Peppol (`asx::peppol`): envelopes, G3 trust anchors, SMP lookup, Message Level Status.
+peppol = ["as4", "http-client", "dep:hickory-resolver", "dep:once_cell"]
 ## Counters and histograms through the `metrics` facade.
 metrics = ["dep:metrics"]
 ## Test support (`asx::testkit`). Dev-dependencies only; adds helpers, changes nothing.
@@ -61,9 +62,8 @@ unreachable_pub = "warn"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
-# Not enabled: `indexing_slicing`, `unwrap_used`, `expect_used` (they fire on
-# provably in-range sites); panic-freedom on untrusted input is tested by the
-# fuzz and property suites instead.
+# `indexing_slicing`, `unwrap_used` and `expect_used` fire on provably in-range
+# sites; the fuzz and property suites test panic-freedom instead.
 
 [dependencies]
 tracing = "0.1"
@@ -79,8 +79,8 @@ aes-gcm = { version = "0.11", optional = true }
 # RFC 3394 AES Key Wrap (XML Encryption kw-aes*).
 aes-kw = { version = "0.3", optional = true, default-features = false, features = ["zeroize"] }
 flate2 = { version = "1", optional = true }
-# The built-in HTTPS client (D92): hyper's pooled client over a crate-private
-# connector (SSRF filter, pins, OpenSSL TLS — Brainpool for BDEW, TR-03116-3).
+# The built-in HTTPS client: hyper's pool over a connector with the SSRF filter,
+# pins and OpenSSL TLS.
 hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"], optional = true }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "tokio", "http1", "http2"], optional = true }
 tokio-openssl = { version = "0.6", optional = true }
@@ -100,13 +100,16 @@ cms = { version = "0.2", optional = true }
 der = { version = "0.7", optional = true }
 roxmltree = { version = "0.21", optional = true }
 hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio"], optional = true }
+# For its `std` feature only: hickory asks for `once_cell/critical-section`,
+# which without `std` leaves an application with undefined symbols.
+once_cell = { version = "1", optional = true }
 metrics = { version = "0.24", optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 serde_json = { version = "1.0.157", optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"], optional = true }
 
 [dev-dependencies]
-# Doc examples only (`as4/signals.rs`, `as4/types.rs`).
+# Doc examples and message ids in the interop suites.
 uuid = { version = "1", features = ["v4"] }
 # The tests use the test helpers (`asx::testkit`).
 asx = { path = ".", features = ["test-util"] }

@@ -1,9 +1,7 @@
-# Names deleted or made crate-private by spec 042 (contracts/deletions.md,
-# every `del` and `crate` row of "Removed by this feature"). `just public-api`
-# fails if one appears as a segment of an `asx::` path in tests/public-api.txt.
-# Live names reused by the new API (`Result`, `BoxFuture`,
-# `SignatureAlgorithm`, the `as2`/`as4`/`peppol` modules, `peppol::mls` now a
-# function, spec 027) are left out.
+# Names removed from the public API. `just public-api` fails if one appears as a
+# segment of an `asx::` path in tests/public-api.txt, `scripts/check-docs.sh` if
+# the docs mention one. Names the API uses again (`Result`, `BoxFuture`,
+# `SignatureAlgorithm`, `as2`, `as4`, `peppol`, `mls`) are left out.
 As2AxumHandler
 As2GeneratedMdn
 As2HttpIngress

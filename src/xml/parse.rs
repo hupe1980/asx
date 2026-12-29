@@ -1,7 +1,8 @@
 //! `xml::parse`: the only way the library turns text into a DOM.
 //!
 //! Order: byte limit → a linear pre-scan that refuses
-//! `DOCTYPE`, bounds the nesting depth and the attributes per element →
+//! `DOCTYPE`, bounds the nesting depth and the attributes per element → the
+//! declared encoding →
 //! `roxmltree` with `allow_dtd: false` and the node limit. The pre-scan exists
 //! because `roxmltree` 0.21's tokenizer recurses once per nesting level, so a
 //! depth check after `Document::parse` is too late: a 5,000-level document
@@ -30,6 +31,7 @@ pub(crate) fn parse<'a>(
         ));
     }
     prescan(text.as_bytes(), limits, stage)?;
+    check_declaration(text, stage)?;
     let options = ParsingOptions {
         allow_dtd: false,
         nodes_limit: limits.max_nodes,
@@ -51,6 +53,51 @@ pub(crate) fn parse<'a>(
     })
 }
 
+/// Refuse an XML declaration that is malformed or names an encoding other
+/// than UTF-8. `roxmltree` ignores both, but another reader decodes the same
+/// octets with that encoding (XML 1.0 §4.3.3), and C14N drops the declaration,
+/// so no signature covers it.
+fn check_declaration(text: &str, stage: &'static str) -> Result<()> {
+    const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    /// ` name = "value"`, taken off the front of `rest`.
+    fn take<'a>(rest: &mut &'a str, name: &str) -> Option<&'a str> {
+        let field = rest.strip_prefix(SPACE)?.trim_start_matches(SPACE);
+        let value = field.strip_prefix(name)?.trim_start_matches(SPACE);
+        let value = value.strip_prefix('=')?.trim_start_matches(SPACE);
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, after) = value[1..].split_once(quote)?;
+        *rest = after;
+        Some(value)
+    }
+    let Some(mut rest) = text
+        .strip_prefix("<?xml")
+        .filter(|rest| rest.starts_with(SPACE))
+    else {
+        return Ok(());
+    };
+    let version = take(&mut rest, "version");
+    let encoding = take(&mut rest, "encoding").unwrap_or("UTF-8");
+    let standalone = take(&mut rest, "standalone").unwrap_or("no");
+    if !version
+        .and_then(|v| v.strip_prefix("1."))
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        || !matches!(standalone, "yes" | "no")
+        || !rest.trim_start_matches(SPACE).starts_with("?>")
+    {
+        return Err(fail(stage, "the XML declaration is malformed".to_string()));
+    }
+    if !["utf-8", "utf8", "us-ascii"]
+        .iter()
+        .any(|e| encoding.eq_ignore_ascii_case(e))
+    {
+        return Err(fail(
+            stage,
+            format!("the XML document declares the encoding {encoding:?}; only UTF-8 is accepted"),
+        ));
+    }
+    Ok(())
+}
+
 /// One linear pass over the markup: refuses `<!DOCTYPE` (and any other
 /// markup declaration), and bounds nesting depth and attributes per element
 /// before a tree exists. Comments, CDATA sections, processing instructions and
@@ -62,10 +109,21 @@ fn prescan(bytes: &[u8], limits: XmlLimits, stage: &'static str) -> Result<()> {
             .map(|at| from + at + needle.len())
             .unwrap_or(bytes.len())
     };
+    // What `roxmltree` repairs instead of refusing. The canonical form would
+    // hide the difference: a signature would cover octets it does not.
+    let malformed = |what: &str| fail(stage, format!("XML is not well-formed: {what}"));
     let mut depth: usize = 0;
     let mut i = 0;
     while let Some(at) = memchr::memchr(b'<', &bytes[i..]) {
         let start = i + at;
+        // `roxmltree` keeps such a CR instead of making it a line feed.
+        let text = &bytes[i..start];
+        if memchr::memmem::find(text, b"\r&").is_some() || text.ends_with(b";\r") {
+            return Err(fail(
+                stage,
+                "a lone carriage return next to a reference is not supported".to_string(),
+            ));
+        }
         let rest = &bytes[start..];
         if rest.starts_with(b"<!--") {
             i = skip_to(start + 4, b"-->");
@@ -73,6 +131,14 @@ fn prescan(bytes: &[u8], limits: XmlLimits, stage: &'static str) -> Result<()> {
             i = skip_to(start + 9, b"]]>");
         } else if rest.starts_with(b"<?") {
             i = skip_to(start + 2, b"?>");
+            // `roxmltree` takes `<?a"b?>` for `<?a "b?>`, and a colon.
+            let target = rest[2..]
+                .iter()
+                .position(|b| !(b.is_ascii_alphanumeric() || b"-._".contains(b) || *b >= 0x80));
+            let end = target.map_or(rest, |at| &rest[2 + at..]);
+            if !end.starts_with(b"?>") && !end.first().is_some_and(u8::is_ascii_whitespace) {
+                return Err(malformed("a processing instruction target"));
+            }
         } else if rest.starts_with(b"<!") {
             // `<!DOCTYPE`, or a markup declaration that is only legal inside one.
             return Err(fail(
@@ -94,8 +160,23 @@ fn prescan(bytes: &[u8], limits: XmlLimits, stage: &'static str) -> Result<()> {
                     Some(q) if b == q => quote = None,
                     Some(_) => {}
                     None => match b {
-                        b'"' | b'\'' => quote = Some(b),
+                        b'"' | b'\'' => {
+                            quote = Some(b);
+                            let name = attribute_name(&bytes[start..j]);
+                            // `roxmltree` takes `p:xmlns` for `xmlns`.
+                            if name.ends_with(b":xmlns") {
+                                return Err(malformed("a prefixed xmlns attribute"));
+                            }
+                            // Only the default namespace can be undeclared.
+                            if name.starts_with(b"xmlns:") && bytes.get(j + 1) == Some(&b) {
+                                return Err(malformed("a prefix bound to no namespace"));
+                            }
+                        }
                         b'=' => attributes += 1,
+                        // `roxmltree` takes `:name` for `name`.
+                        b':' if matches!(bytes[j - 1], b'<' | b' ' | b'\t' | b'\r' | b'\n') => {
+                            return Err(malformed("a name that starts with a colon"));
+                        }
                         b'>' => {
                             self_closing = bytes[j - 1] == b'/';
                             break;
@@ -133,6 +214,14 @@ fn prescan(bytes: &[u8], limits: XmlLimits, stage: &'static str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The name of the attribute whose value follows `tag`.
+fn attribute_name(tag: &[u8]) -> &[u8] {
+    let tag = tag.trim_ascii_end();
+    let tag = tag.strip_suffix(b"=").unwrap_or(tag).trim_ascii_end();
+    let at = tag.iter().rposition(u8::is_ascii_whitespace);
+    &tag[at.map_or(0, |at| at + 1)..]
 }
 
 /// [`parse`] for bytes: the input must be UTF-8 (a leading BOM is skipped).
@@ -271,6 +360,63 @@ mod tests {
         assert!(parse_bytes(b"\xef\xbb\xbf<r/>", XmlLimits::ENVELOPE, STAGE).is_ok());
         let err = parse_bytes(b"<r>\xff</r>", XmlLimits::ENVELOPE, STAGE).unwrap_err();
         assert_eq!(err.code, ErrorCode::ParseFailed);
+    }
+
+    /// `roxmltree` accepts these; libxml2, and with it xmlsec1, does not.
+    #[test]
+    fn markup_another_parser_refuses_is_refused() {
+        for xml in [
+            "<:r/>",
+            "<r :a='b'/>",
+            "<r\n:a='b'/>",
+            "<?a\"b?><r/>",
+            "<r><?a:b c?></r>",
+            "<r xmlns:p=''/>",
+            "<r xmlns:p = \"\"/>",
+            "<r p:xmlns='u'/>",
+        ] {
+            assert!(roxmltree::Document::parse(xml).is_ok(), "{xml}");
+            let err = parse(xml, XmlLimits::ENVELOPE, STAGE).unwrap_err();
+            assert!(err.message.contains("not well-formed"), "{}", err.message);
+        }
+        for xml in ["<r>a\r&lt;</r>", "<r>&#13;\r</r>"] {
+            let err = parse(xml, XmlLimits::ENVELOPE, STAGE).unwrap_err();
+            assert!(err.message.contains("carriage return"), "{}", err.message);
+        }
+        for xml in [
+            "<p:r xmlns:p='u' p:a=':b' b=''><c xmlns=''/> :d<?e f:?><?g?></p:r>",
+            "<r a='xmlns:p' b=''/>",
+            "<r>a&#13;\r\n&lt;\r\n</r>",
+        ] {
+            parse(xml, XmlLimits::ENVELOPE, STAGE).expect(xml);
+        }
+    }
+
+    #[test]
+    fn another_declared_encoding_is_refused() {
+        for accepted in ["UTF-8", "utf-8", "UTF8", "US-ASCII"] {
+            let xml = format!("<?xml version='1.0' encoding = '{accepted}'?><r/>");
+            parse(&xml, XmlLimits::ENVELOPE, STAGE).expect(accepted);
+        }
+        for other in ["ISO-8859-1", "UTF-16", "UTF-7", ""] {
+            let xml = format!("<?xml version=\"1.0\" encoding=\"{other}\"?><r/>");
+            let err = parse(&xml, XmlLimits::ENVELOPE, STAGE).unwrap_err();
+            assert!(err.message.contains("only UTF-8"), "{}", err.message);
+        }
+        for malformed in [
+            "<?xml encoding='UTF-8'?><r/>",
+            "<?xml version='2.0'?><r/>",
+            "<?xml version='1.x'?><r/>",
+            "<?xml version='1.0'encoding='UTF-8'?><r/>",
+            "<?xml version='1.0' standalone='maybe'?><r/>",
+            "<?xml version='1.0' x='UTF-7'?><r/>",
+        ] {
+            let err = parse(malformed, XmlLimits::ENVELOPE, STAGE).unwrap_err();
+            assert!(err.message.contains("declaration"), "{}", err.message);
+        }
+        for no_declaration in ["<r encoding='x'/>", "<?xml-a encoding='x'?><r/>"] {
+            parse(no_declaration, XmlLimits::ENVELOPE, STAGE).expect(no_declaration);
+        }
     }
 
     /// The repository's XML fixtures parse to the same tree as plain

@@ -1,6 +1,9 @@
 +++
 title = "Persistence"
-description = "Implementing a durable DedupStore and AuditSink, and checking them with the testkit conformance suites."
+description = "Implement a durable DedupStore for AS2 and AS4 duplicate detection and an AuditSink for evidence, and test both."
+
+[extra]
+seo_title = "AS4 duplicate detection and audit storage"
 +++
 
 The library keeps no state between requests. Two stores are yours, each a
@@ -13,7 +16,7 @@ trait with a conformance suite in `asx::testkit`:
 
 ## Duplicate detection: claim, then accept or abandon
 
-Every target profile requires duplicate detection (AS4 §3.2, eDelivery 1.15
+Every target profile requires duplicate detection (AS4 §3.2, eDelivery 1.16
 §3.3.2, BDEW Kap. 2.2.5, RFC 4130 §9.3). After a message verified and decrypted,
 the `Inbound` calls:
 
@@ -232,11 +235,11 @@ to whom, who signed the receipt and which digests it covers.
   duplicate's receipt is withheld the same way); on send you get
   `ErrorKind::Backend` with the verified receipt as `evidence()` (the message
   was delivered: do not resend it).
+- `BestEffort`: an `ERROR` event and a counted metric; the exchange proceeds.
 
 The library writes each `record_id` once, and only the final record of a leg.
 The handler's `Verified::evidence()` carries the same id. Do not write it
 yourself: an idempotent sink would keep that receipt-less copy.
-- `BestEffort`: an `ERROR` event and a counted metric; the exchange proceeds.
 
 `asx::testkit::audit::conformance` checks the durability claim; see
 [check your sink](@/docs/observability.md#check-your-sink-before-production).

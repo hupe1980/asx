@@ -2,15 +2,15 @@
 //! it reports checked at run time. Pure; no Docker access.
 
 /// The phase4 release inside the pinned peer.
-pub const PHASE4_VERSION: &str = "4.8.1";
+pub const PHASE4_VERSION: &str = "4.9.3";
 
-/// The default peer: the local image id of the `4.8.1-r3` build recorded in
+/// The default peer: the local image id of the `4.9.3-r2` build recorded in
 /// `tests/fixtures/phase4/PROVENANCE.md`. CI and `just interop` build the
 /// image from `tests/fixtures/phase4` and pass its id in [`IMAGE_ENV`]; this
 /// default resolves only on a machine that built that exact image, elsewhere
 /// the run fails `INFRA:` (no such image), never passes.
 pub const PHASE4_PEER_IMAGE: &str =
-    "sha256:5d343139a158d5270f143819b9a3545664bd24070229399d22e0be25a32b8bc7";
+    "sha256:0ec2e980cb66aae2ddfbe50a93d04296d363181d188a04fadfd7ef8cca86777b";
 
 /// The environment variable that overrides the compiled-in pin.
 pub const IMAGE_ENV: &str = "ASX_PHASE4_IMAGE";
@@ -20,7 +20,7 @@ pub const IMAGE_ENV: &str = "ASX_PHASE4_IMAGE";
 pub struct PinnedImage {
     /// `registry/repository`, e.g. `ghcr.io/hupe1980/asx-phase4-peer`; `sha256` for a local id.
     pub name: String,
-    /// e.g. `4.8.1-r1`; informational only.
+    /// e.g. `4.9.3-r2`; informational only.
     pub tag: Option<String>,
     /// `sha256:` + 64 lowercase hex.
     pub digest: String,
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn image_rejects_bare_tag() {
         assert!(matches!(
-            parse_pinned("ghcr.io/hupe1980/asx-phase4-peer:4.8.1-r1"),
+            parse_pinned("ghcr.io/hupe1980/asx-phase4-peer:4.9.3-r2"),
             Err(ImagePinError::Unpinned { .. })
         ));
     }
@@ -209,7 +209,7 @@ mod tests {
         let upper = HEX.to_ascii_uppercase();
         assert!(matches!(
             parse_pinned(&format!(
-                "ghcr.io/hupe1980/asx-phase4-peer:4.8.1-r1@sha256:{upper}"
+                "ghcr.io/hupe1980/asx-phase4-peer:4.9.3-r2@sha256:{upper}"
             )),
             Err(ImagePinError::MalformedDigest { .. })
         ));
@@ -236,10 +236,10 @@ mod tests {
 
     #[test]
     fn image_accepts_name_tag_digest() {
-        let reference = format!("ghcr.io/hupe1980/asx-phase4-peer:4.8.1-r1@sha256:{HEX}");
+        let reference = format!("ghcr.io/hupe1980/asx-phase4-peer:4.9.3-r2@sha256:{HEX}");
         let pinned = parse_pinned(&reference).expect("pinned");
         assert_eq!(pinned.name, "ghcr.io/hupe1980/asx-phase4-peer");
-        assert_eq!(pinned.tag.as_deref(), Some("4.8.1-r1"));
+        assert_eq!(pinned.tag.as_deref(), Some("4.9.3-r2"));
         assert_eq!(pinned.digest, format!("sha256:{HEX}"));
         assert!(!pinned.local_id);
         assert_eq!(pinned.reference(), reference);
@@ -263,12 +263,12 @@ mod tests {
 
     #[test]
     fn image_version_mismatch_fails() {
-        assert!(check_version(PHASE4_VERSION, "4.8.1").is_ok());
+        assert!(check_version(PHASE4_VERSION, "4.9.3").is_ok());
         assert_eq!(
-            check_version(PHASE4_VERSION, "4.8.0"),
+            check_version(PHASE4_VERSION, "4.8.1"),
             Err(ImagePinError::VersionMismatch {
-                expected: "4.8.1".into(),
-                reported: "4.8.0".into()
+                expected: "4.9.3".into(),
+                reported: "4.8.1".into()
             })
         );
     }

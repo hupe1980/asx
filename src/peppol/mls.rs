@@ -3,18 +3,20 @@
 //! document (a UBL ApplicationResponse) and the decision accept/reject are
 //! the access point's.
 
+use super::sbdh::{self, Header};
 use crate::as4::UserMessage;
 use crate::error::{Error, ErrorKind, Result};
-use crate::sbdh::{SbdhHeader, StandardBusinessDocument, peppol_scope};
 use crate::verified::Verified;
 
-/// The MLS process identifier, scheme `cenbii-procid-ubl` (MLS 1.1.0 §9.1;
-/// SPOG on MLS 1.0.0 §4.1.3): the Service of an MLS.
-pub const MLS_PROCESS: &str = "urn:peppol:edec:mls";
+/// The process of an MLS, with its scheme, as `Smp::lookup` takes it (MLS 1.1.0 §9.1; SPOG on MLS 1.0.0 §4.1.3).
+pub const MLS_PROCESS: &str = "cenbii-procid-ubl::urn:peppol:edec:mls";
 
-/// The MLS document type identifier, scheme `busdox-docid-qns` (MLS 1.1.0
-/// §9.1; SPOG on MLS 1.0.0 §4.1.2): the Action of an MLS.
-pub const MLS_DOCUMENT_TYPE: &str = "urn:oasis:names:specification:ubl:schema:xsd:ApplicationResponse-2::ApplicationResponse##urn:peppol:edec:mls:1.0::2.1";
+/// Its value alone: the `eb:Service` of an MLS.
+const MLS_SERVICE: &str = "urn:peppol:edec:mls";
+
+/// The document type of an MLS, with its scheme, as `Smp::lookup` takes it
+/// (MLS 1.1.0 §9.1; SPOG on MLS 1.0.0 §4.1.2): also the `eb:Action`.
+pub const MLS_DOCUMENT_TYPE: &str = "busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:ApplicationResponse-2::ApplicationResponse##urn:peppol:edec:mls:1.0::2.1";
 
 /// The Peppol BIS MLR 3.0 process (retired 2027-05-01): no MLS answers it.
 const MLR_PROCESS: &str = "urn:fdc:peppol.eu:poacc:bis:mlr:3";
@@ -42,12 +44,11 @@ impl Mls {
         self.always_send
     }
 
-    /// The participant to send the MLS to (scheme `iso6523-actorid-upis`):
-    /// a valid `MLS_TO` of the sending provider, else its SPIS Main ID
+    /// The participant to send the MLS to, as `scheme::value`: a valid
+    /// `MLS_TO` of the sending provider, else its SPIS Main ID
     /// `0242:<6 digits>` from the access point certificate (MLS 1.1.0 §4.1;
-    /// SPOG on MLS §5.1). Look it up with
-    /// [`Smp::lookup`](super::Smp::lookup) and [`MLS_DOCUMENT_TYPE`] /
-    /// [`MLS_PROCESS`].
+    /// SPOG on MLS §5.1). Look it up with `Smp::lookup`,
+    /// [`MLS_DOCUMENT_TYPE`] and [`MLS_PROCESS`].
     pub fn receiver(&self) -> &str {
         &self.receiver
     }
@@ -88,7 +89,7 @@ impl Mls {
 /// # Ok(()) }
 /// ```
 pub fn mls(message: &Verified<UserMessage>) -> Result<Option<Mls>> {
-    if [MLS_PROCESS, MLR_PROCESS].contains(&message.service()) {
+    if [MLS_SERVICE, MLR_PROCESS].contains(&message.service()) {
         return Ok(None);
     }
     let [payload] = message.payloads() else {
@@ -96,12 +97,12 @@ pub fn mls(message: &Verified<UserMessage>) -> Result<Option<Mls>> {
             "a Peppol business message carries exactly one envelope",
         ));
     };
-    let envelope = StandardBusinessDocument::unwrap(payload.bytes())
+    let envelope = sbdh::read(payload.bytes())
         .map_err(|e| rejected(&format!("the Business Message Envelope: {}", e.message)))?;
     let cn = message.signer().subject_cn().unwrap_or_default();
     let main_id = seat_main_id(&cn)
         .ok_or_else(|| rejected(&format!("the signer CN {cn:?} is no Peppol seat id (SPIS)")))?;
-    Ok(Some(resolve(&envelope.header, main_id)))
+    Ok(Some(resolve(&envelope, main_id)))
 }
 
 fn rejected(detail: &str) -> Error {
@@ -120,27 +121,19 @@ fn seat_main_id(cn: &str) -> Option<&str> {
     .then(|| &cn[3..])
 }
 
-/// The one value of a scope type; a repeated or absent scope has none.
-fn single<'a>(header: &'a SbdhHeader, scope: &str) -> Option<&'a crate::sbdh::SbdhScope> {
-    let mut found = header
-        .business_scope
-        .iter()
-        .filter(|s| s.scope_type == scope);
-    let first = found.next()?;
-    found.next().is_none().then_some(first)
-}
-
-fn resolve(header: &SbdhHeader, main_id: &str) -> Mls {
+fn resolve(header: &Header, main_id: &str) -> Mls {
     let fallback = format!("{SPIS_ICD}:{main_id}");
     // §4.2: case sensitive; anything else is the default.
-    let always_send = single(header, peppol_scope::MLS_TYPE)
-        .is_some_and(|s| s.instance_identifier.trim() == "ALWAYS_SEND");
+    let always_send = header
+        .scope("MLS_TYPE")
+        .is_some_and(|s| s.value == "ALWAYS_SEND");
     // §4.1 / SPOG §4.1.1, §5.1: the SPIS scheme, the C2 Main ID, optionally
     // the use case "MLS" (`-MLS`, `-MLS.<anything>`).
-    let receiver = single(header, peppol_scope::MLS_TO)
-        .filter(|s| s.identifier.as_deref() == Some(PARTICIPANT_SCHEME))
+    let receiver = header
+        .scope("MLS_TO")
+        .filter(|s| s.scheme.as_deref() == Some(PARTICIPANT_SCHEME))
         .map(|s| {
-            let value = s.instance_identifier.trim();
+            let value = s.value.as_str();
             value
                 .strip_prefix(PARTICIPANT_SCHEME)
                 .and_then(|v| v.strip_prefix("::"))
@@ -153,45 +146,34 @@ fn resolve(header: &SbdhHeader, main_id: &str) -> Mls {
                     || rest.strip_prefix("-MLS.").is_some_and(|x| !x.is_empty())
             })
         })
-        .map_or_else(|| fallback.clone(), str::to_string);
+        .unwrap_or(&fallback);
     Mls {
         always_send,
-        receiver,
-        fallback,
-        reference: header.document_identification.instance_identifier.clone(),
+        receiver: format!("{PARTICIPANT_SCHEME}::{receiver}"),
+        fallback: format!("{PARTICIPANT_SCHEME}::{fallback}"),
+        reference: header.instance_identifier.clone(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sbdh::{SbdhDocumentIdentification, SbdhParty, SbdhScope};
+    use crate::peppol::sbdh::Scope;
 
-    fn header(scopes: &[(&str, &str, Option<&str>)]) -> SbdhHeader {
-        let party = |id: &str| SbdhParty {
-            identifier: id.into(),
-            authority: PARTICIPANT_SCHEME.into(),
-        };
-        SbdhHeader {
-            header_version: "1.0".into(),
+    fn header(scopes: &[(&str, &str, Option<&str>)]) -> Header {
+        let party = |id: &str| (PARTICIPANT_SCHEME.to_string(), id.to_string());
+        Header {
             sender: party("0088:1"),
             receiver: party("0088:2"),
-            business_scope: scopes
+            instance_identifier: "90f14eff-3705-4869-ad3c-caae270a234e".into(),
+            scopes: scopes
                 .iter()
-                .map(|(t, v, i)| SbdhScope {
-                    scope_type: (*t).into(),
-                    instance_identifier: (*v).into(),
-                    identifier: i.map(Into::into),
+                .map(|(kind, value, scheme)| Scope {
+                    kind: (*kind).into(),
+                    value: (*value).into(),
+                    scheme: scheme.map(Into::into),
                 })
                 .collect(),
-            document_identification: SbdhDocumentIdentification {
-                standard: "s".into(),
-                type_version: "2.1".into(),
-                instance_identifier: "90f14eff-3705-4869-ad3c-caae270a234e".into(),
-                r#type: "Invoice".into(),
-                multiple_type: false,
-                creation_date_and_time: "2026-12-16T12:00:00Z".into(),
-            },
         }
     }
 
@@ -314,8 +296,16 @@ mod tests {
         for (clause, scopes, always_send, receiver) in rows {
             let mls = resolve(&header(scopes), "987654");
             assert_eq!(mls.always_send(), *always_send, "{clause}");
-            assert_eq!(mls.receiver(), *receiver, "{clause}");
-            assert_eq!(mls.fallback_receiver(), "0242:987654", "{clause}");
+            assert_eq!(
+                mls.receiver(),
+                format!("{PARTICIPANT_SCHEME}::{receiver}"),
+                "{clause}"
+            );
+            assert_eq!(
+                mls.fallback_receiver(),
+                "iso6523-actorid-upis::0242:987654",
+                "{clause}"
+            );
             assert_eq!(
                 mls.document_reference(),
                 "90f14eff-3705-4869-ad3c-caae270a234e"

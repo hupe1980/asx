@@ -50,9 +50,7 @@ jobs:
           RUSTFLAGS: -D warnings
       # The library alone: the dev-dependencies enable `test-util` on every
       # `--tests` build and would hide a missing feature gate.
-      - run: cargo hack check -p asx --each-feature --no-dev-deps --lib
-        env:
-          RUSTFLAGS: -D warnings
+      - run: bash scripts/features-no-dev-deps.sh
 
   msrv:
     runs-on: ubuntu-latest
@@ -75,7 +73,7 @@ jobs:
 
   # Foreign implementations as oracles (the `#[ignore]`d interop tests):
   # openssl CLI (AS2 S/MIME, BDEW Brainpool mutual TLS), xmlsec1 (XML-DSig), Redis (async storage) and
-  # phase4 4.8.1 as the BDEW counterparty, built here from tests/fixtures/phase4.
+  # phase4 4.9.3 as the BDEW, Peppol and eDelivery counterparty, built here from tests/fixtures/phase4.
   interop:
     runs-on: ubuntu-latest
     timeout-minutes: 30

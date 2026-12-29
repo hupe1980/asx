@@ -11,13 +11,8 @@
 //! | Encrypted but unsigned | the decrypted MIME entity — headers and content |
 //! | Neither signed nor encrypted | the content **only**, with no MIME headers at all |
 //!
-//! The last row is not an oversight in the RFC: unprotected messages travel
-//! through intermediaries that reorder and rewrite headers, so including them
-//! would make the MIC unreproducible.
-//!
-//! Everything here works on exact octets. Nothing re-serializes, re-folds, or
-//! normalizes a header — doing so is the classic way to produce a MIC that is
-//! self-consistent but matches no partner on earth.
+//! Everything here works on exact octets: nothing re-serializes, re-folds or
+//! normalizes a header.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -66,17 +61,15 @@ pub(super) fn build_mime_entity(
     entity
 }
 
-/// Build the outbound entity, picking a transfer encoding that survives
-/// `multipart/signed`.
+/// Build the outbound entity, picking a transfer encoding that survives a
+/// partner's S/MIME reader.
 ///
-/// RFC 5751 §3.1.1 requires binary content to be transfer-encoded before
-/// signing. MIME line-ending canonicalization would otherwise rewrite bytes
-/// inside a compressed or encrypted blob and break the signature — the digest
-/// covers the entity *as transmitted*, so the encoding has to be settled before
-/// the MIC is taken.
+/// The digest covers the entity as transmitted, and a reader may canonicalize
+/// line ends before it digests (RFC 8551 §3.1.1): content that would change is
+/// base64-encoded, before the MIC is taken.
 ///
-/// Text-shaped payloads (EDI, XML, CSV) keep `binary` transfer encoding, which
-/// is what AS2 partners expect and avoids inflating them by a third.
+/// Text with CRLF line ends (EDI, XML, CSV) keeps `binary` transfer encoding,
+/// which is what AS2 partners expect and avoids inflating it by a third.
 pub(super) fn build_outbound_entity(content_type: &str, content: &[u8]) -> Vec<u8> {
     if content_requires_base64(content) {
         let encoded = wrap_base64_lines(&STANDARD.encode(content));
@@ -86,14 +79,19 @@ pub(super) fn build_outbound_entity(content_type: &str, content: &[u8]) -> Vec<u
     }
 }
 
-/// Whether `content` contains octets that MIME processing would not preserve.
-///
-/// Control characters outside tab/CR/LF, NUL bytes, and 8-bit octets all mark
-/// content as binary.
+/// Whether `content` contains octets that MIME processing would not preserve:
+/// control characters, 8-bit octets, and a CR or LF that is not half of a
+/// CRLF.
 fn content_requires_base64(content: &[u8]) -> bool {
-    content
-        .iter()
-        .any(|&b| b >= 0x80 || (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')))
+    let mut previous = 0;
+    for &b in content {
+        let bare = (b == b'\n') != (previous == b'\r');
+        if bare || b >= 0x80 || (b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) {
+            return true;
+        }
+        previous = b;
+    }
+    previous == b'\r'
 }
 
 /// Fold base64 into 76-character lines (RFC 2045 §6.8).
@@ -129,6 +127,26 @@ mod tests {
             entity,
             b"Content-Type: application/xml\r\n\r\n<x/>".to_vec()
         );
+    }
+
+    /// RFC 8551 §3.1.1: only text in canonical form travels unencoded.
+    #[test]
+    fn content_a_reader_would_canonicalize_is_encoded() {
+        for text in [&b""[..], b"ISA*00~", b"a\r\nb\r\n", b"\ta b"] {
+            assert!(!content_requires_base64(text), "{text:?}");
+        }
+        for binary in [
+            &b"a\nb"[..],
+            b"\n",
+            b"\r",
+            b"a\rb",
+            b"a\r\r\n",
+            b"a\r\n\n",
+            b"\0",
+            b"\xc3\xa9",
+        ] {
+            assert!(content_requires_base64(binary), "{binary:?}");
+        }
     }
 
     #[test]

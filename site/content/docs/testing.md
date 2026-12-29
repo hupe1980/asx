@@ -1,6 +1,9 @@
 +++
 title = "Testing"
-description = "Testing an asx integration with the test-util feature: test PKI, loopback partner, a TLS MSH for mutual TLS end to end, counting keys, store suites and trace capture."
+description = "Test an AS2 or AS4 integration with a throw-away PKI, a loopback partner, a mutual-TLS endpoint and store conformance suites."
+
+[extra]
+seo_title = "Testing an AS2 or AS4 integration in Rust"
 +++
 
 The `test-util` feature adds `asx::testkit`: helpers built on the public API.
@@ -9,7 +12,7 @@ throw-away keys.
 
 ```toml
 [dev-dependencies]
-asx = { version = "0.24", features = ["test-util"] }
+asx = { version = "0.25", features = ["test-util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 ```
 

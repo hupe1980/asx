@@ -119,9 +119,7 @@ pub enum WsSecOutboundKeyInfoProfile {
     /// by `wsu:Id` instead of an inline `ds:X509Certificate`.
     ///
     /// Required by BDEW AS4-Profil Kap. 2.2.6.2.1 and some German energy market
-    /// profiles.  When this profile is selected, the caller must also use
-    /// [`WsSecurityHeaderBuilder::with_signing_cert_pkipath_der`](crate::crypto::soap_builder::WsSecurityHeaderBuilder::with_signing_cert_pkipath_der) so that the
-    /// BST element and `ds:KeyInfo` reference are consistent.
+    /// profiles.
     X509PKIPathv1,
 }
 
@@ -181,6 +179,16 @@ pub struct WsSecSignatureReference {
     /// inside the `<ds:Transforms>` element for this reference.
     /// Only meaningful when `c14n_kind == Exclusive`.
     pub inclusive_ns_prefixes: Vec<String>,
+    /// The `ds:Transform`s as declared, for a receipt to repeat.
+    pub transforms: Vec<DeclaredTransform>,
+}
+
+/// One `ds:Transform` of a reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredTransform {
+    pub algorithm: String,
+    /// `InclusiveNamespaces/@PrefixList`, if any.
+    pub inclusive_ns_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,10 +227,7 @@ pub use canonicalize::{
     canonicalize_reference_from_doc, canonicalize_reference_from_doc_with_inclusive_ns,
 };
 #[cfg(feature = "as4")]
-pub use sign::{
-    generate_xmlsig_signature, generate_xmlsig_signature_with_external_references,
-    generate_xmlsig_signature_with_external_references_preparsed,
-};
+pub use sign::{generate_xmlsig_signature, generate_xmlsig_signature_with_external_references};
 #[cfg(feature = "as4")]
 pub(crate) use verify::signer_is_x509v3_token;
 #[cfg(feature = "as4")]
@@ -240,7 +245,7 @@ pub use x509::validate_certificate_chain;
 #[cfg(all(test, feature = "as4"))]
 mod tests {
     use super::*;
-    use crate::crypto::signing::SignatureAlgorithm;
+    use crate::crypto::alg::SignatureAlgorithm;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
     use openssl::asn1::Asn1Time;
@@ -1120,7 +1125,7 @@ mod tests {
             .decode(TEST_CA_CERT_B64)
             .expect("decode test certificate");
 
-        let err = validate_x509_certificate(&cert_der)
+        let err = validate_x509_certificate(&cert_der, crate::clock::system().now())
             .expect_err("CA certificate must be rejected for end-entity signing");
         assert_eq!(err.code, crate::core::ErrorCode::SecurityVerificationFailed);
     }

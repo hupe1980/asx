@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 /// Application code for one verified inbound message. `Ok` accepts (receipt
 /// / MDN `processed`), `Err` refuses (EBMS:0202 / `processed/error:
 /// unexpected-processing-error`) and releases the dedup claim. Must be
-/// idempotent on the message id (delivery is at-least-once). Object-safe.
+/// idempotent on the message's `dedup_key()` (delivery is at-least-once). Object-safe.
 pub trait Handler<M>: Send + Sync + 'static {
     /// Handle one verified message.
     fn handle(&self, message: Verified<M>) -> BoxFuture<'_, std::result::Result<(), Reject>>;
@@ -35,7 +35,6 @@ where
 #[derive(Debug)]
 pub struct Reject {
     pub(crate) fault: Fault,
-    #[allow(dead_code)]
     source: Option<BoxError>,
 }
 
@@ -68,6 +67,9 @@ impl Reject {
     /// Refuse the message for good, e.g. after dead-lettering it: the
     /// sender does not retry (AS4: EBMS:0004 Other). The claim is released,
     /// not accepted, so a retransmission is never answered with a receipt.
+    ///
+    /// AS2 has no such answer: the partner gets the same
+    /// `unexpected-processing-error` as for [`new`](Self::new).
     pub fn permanent(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Reject {
         Reject {
             fault: Fault::Permanent,
@@ -81,6 +83,21 @@ impl Reject {
             fault,
             source: None,
         }
+    }
+
+    /// Why, for the closing event: the source and what caused it.
+    #[cfg_attr(not(any(feature = "as2", feature = "as4")), allow(dead_code))]
+    pub(crate) fn describe(&self) -> String {
+        let mut text = "the handler refused the message".to_string();
+        let mut cause = self
+            .source
+            .as_deref()
+            .map(|s| s as &(dyn std::error::Error + 'static));
+        while let Some(err) = cause {
+            text.push_str(&format!(": {err}"));
+            cause = err.source();
+        }
+        text
     }
 
     pub(crate) fn panicked() -> Reject {
@@ -199,6 +216,19 @@ where
             Ok(core.process(request).await)
         })
     }
+}
+
+/// Run `work` to its end even when the caller goes away: a sender that closes
+/// the connection, or a timeout layer around the endpoint, must not stop a
+/// claimed message between its handler and its evidence. `None` if it
+/// panicked.
+#[cfg_attr(not(any(feature = "as2", feature = "as4")), allow(dead_code))]
+pub(crate) async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    tokio::task::spawn(tracing::Instrument::in_current_span(work))
+        .await
+        .ok()
 }
 
 /// Run the handler on its own task: a panic becomes a refusal, never an

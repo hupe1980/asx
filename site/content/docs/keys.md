@@ -1,6 +1,9 @@
 +++
 title = "Keys and certificates"
-description = "In-memory keys, HSM and KMS keys, key rollover and the mTLS identity."
+description = "Use in-memory, HSM or KMS keys for AS2 and AS4, roll signing and decryption keys over, and configure the mTLS identity."
+
+[extra]
+seo_title = "AS2 and AS4 keys: HSM, KMS, rollover and mTLS"
 +++
 
 The library does everything around a private-key operation (XMLDSig and CMS
@@ -11,9 +14,10 @@ in an HSM or KMS.
 
 ## Certificates
 
-`Certificate::from_pem` parses exactly one PEM certificate. `Debug` prints
-subject, issuer, serial and SHA-256 fingerprint; equality and hashing compare
-the DER (`der()`).
+`Certificate::from_pem` and `from_der` parse exactly one certificate.
+`not_after()` tells when to renew it, `sha256()` is the fingerprint to compare
+with a partner over another channel. `Debug` prints subject, issuer, serial
+and fingerprint; equality and hashing compare the DER (`der()`).
 
 `Certificate::same_key(&other)` compares the certified public keys by value
 (OpenSSL `EVP_PKEY_eq`): one key with a compressed or uncompressed point, or a
@@ -47,21 +51,20 @@ signing, decryption and TLS (B Kap. 2.3.4.4).
 ## HSM and KMS: implementing `Signer` and `Decrypter`
 
 Both traits are object-safe and async, returning a
-[`BoxFuture`](https://docs.rs/asx/latest/asx/type.BoxFuture.html). An error
-fails the operation with `ErrorKind::Backend`.
+[`BoxFuture`](https://docs.rs/asx/latest/asx/type.BoxFuture.html).
 
 | Trait | Method | Contract |
 |---|---|---|
 | `Signer` | `certificate_chain()` | leaf first; BDEW emits the chain in its `#X509PKIPathv1` token |
-| `Signer` | `sign(algorithm, message)` | sign the **unhashed** `message`. `SignatureAlgorithm::RsaSha256`: PKCS #1 v1.5 signature octets. `SignatureAlgorithm::EcdsaSha256`: an ASN.1 DER `ECDSA-Sig-Value` (what HSMs and KMS return); the library converts it to XMLDSig 1.1 `r ‖ s`; any other encoding fails signing |
+| `Signer` | `sign(algorithm, message)` | sign the **unhashed** `message`. `SignatureAlgorithm::RsaSha256`: PKCS #1 v1.5 signature octets. `SignatureAlgorithm::EcdsaSha256`: an ASN.1 DER `ECDSA-Sig-Value` (what HSMs and KMS return); the library converts it to XMLDSig 1.1 `r ‖ s`; any other encoding fails signing. `SignatureAlgorithm::RsaPssSha256` (`bdew_as2()`): RSASSA-PSS with SHA-256, MGF1-SHA-256 and a 32-octet salt |
 | `Decrypter` | `certificate()` | identifies the key for inbound key-reference matching (SKI, BST, issuer-serial) |
-| `Decrypter` | `decrypt(op)` | `KeyOp::RsaOaep(wrapped)`: RSA-OAEP with SHA-256, MGF1-SHA-256, empty label; return the content key. `KeyOp::RsaPkcs1v15(wrapped)`: RSAES-PKCS1-v1_5 (CMS, AS2); return the content key and do not distinguish padding failures. `KeyOp::Ecdh(peer_spki_der)`: ECDH with the originator's ephemeral public key (SubjectPublicKeyInfo DER); return the shared secret Z |
+| `Decrypter` | `decrypt(op)` | `KeyOp::RsaOaep(wrapped)`: RSA-OAEP with SHA-256, MGF1-SHA-256, empty label; return the content key. `KeyOp::RsaOaepSha512(wrapped)` (AS2): the same with SHA-512. `KeyOp::RsaPkcs1v15(wrapped)`: RSAES-PKCS1-v1_5 (CMS, AS2); return the content key and do not distinguish padding failures. `KeyOp::Ecdh(peer_spki_der)`: ECDH with the originator's ephemeral public key (SubjectPublicKeyInfo DER); return the shared secret Z |
 
 Both enums are `#[non_exhaustive]`: return an error for an operation your key
 cannot perform.
 
 ```rust
-use asx::{BoxFuture, Certificate, Decrypter, KeyOp, SignatureAlgorithm, Signer};
+use asx::{BoxFuture, Certificate, DecryptError, Decrypter, KeyOp, SignatureAlgorithm, Signer};
 use zeroize::Zeroizing;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -95,12 +98,12 @@ impl Decrypter for KmsKey {
         &self.chain[0]
     }
 
-    fn decrypt<'a>(&'a self, op: KeyOp<'a>) -> BoxFuture<'a, Result<Zeroizing<Vec<u8>>, BoxError>> {
+    fn decrypt<'a>(&'a self, op: KeyOp<'a>) -> BoxFuture<'a, Result<Zeroizing<Vec<u8>>, DecryptError>> {
         Box::pin(async move {
             match op {
                 KeyOp::Ecdh(peer_spki_der) => kms_derive_shared_secret(&self.key_id, peer_spki_der).await,
                 KeyOp::RsaOaep(wrapped) => kms_decrypt(&self.key_id, "RSAES_OAEP_SHA_256", wrapped).await,
-                _ => Err("unsupported key operation".into()),
+                _ => Err(DecryptError::Failed("unsupported key operation".into())),
             }
         })
     }
@@ -110,19 +113,30 @@ impl Decrypter for KmsKey {
 async fn kms_sign(_key: &str, _alg: &str, _msg: &[u8]) -> Result<Vec<u8>, BoxError> {
     Err("not connected".into())
 }
-async fn kms_decrypt(_key: &str, _alg: &str, _wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>, BoxError> {
-    Err("not connected".into())
+async fn kms_decrypt(_key: &str, _alg: &str, _wrapped: &[u8]) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
+    // A timeout or a throttled call. "Invalid ciphertext" is `Failed`.
+    Err(DecryptError::Unavailable("not connected".into()))
 }
-async fn kms_derive_shared_secret(_key: &str, _peer: &[u8]) -> Result<Zeroizing<Vec<u8>>, BoxError> {
-    Err("not connected".into())
+async fn kms_derive_shared_secret(_key: &str, _peer: &[u8]) -> Result<Zeroizing<Vec<u8>>, DecryptError> {
+    Err(DecryptError::Unavailable("not connected".into()))
 }
 ```
 
 Expect one `sign` per outbound message, receipt or MDN, and one `decrypt` per
 inbound encrypted message, only after the sender authenticated and the key
-reference selected this key. A failing decrypter gives the same uniform
-decryption failure as a wrong key. For tests,
-`asx::testkit::keys::CountingKeys` counts operations.
+reference selected this key. For tests, `asx::testkit::keys::CountingKeys`
+counts operations, and its `fail()` simulates an outage.
+
+`DecryptError` decides what the sender does next:
+
+| Your key store | Return | The sender |
+|---|---|---|
+| refused the ciphertext or the operation | `Failed` | gets the same decryption failure as for a wrong key and stops |
+| timed out, throttled, lost its credentials | `Unavailable` | gets HTTP 500 and sends the message again |
+
+Never report a padding or ciphertext error as `Unavailable`: the difference
+would tell a sender about the plaintext. A failed `sign` is always an outage:
+on receive the sender gets HTTP 500, on send you get `ErrorKind::Backend`.
 
 ## Key rollover
 
@@ -135,8 +149,8 @@ decryption failure as a wrong key. For tests,
   act as one key. `Profile::bdew()` refuses it (CP SM-PKI §4.5).
 - `build()` refuses one certificate configured twice and one subject key
   identifier over different keys, naming both decrypters.
-- **Your signing key.** Exactly one signer (a second is refused). Partners pin your certificate, so
-  send them the new one first.
+- **Your signing key.** Exactly one signer (a second is refused). Partners pin
+  your certificate, so send them the new one first.
 - **A partner's signing key.** Call `Partner::signing_cert` for old and new.
 - **A partner's encryption key.** Replace `Partner::encryption_cert`.
 

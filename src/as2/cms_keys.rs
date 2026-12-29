@@ -6,8 +6,7 @@
 //! - **Signing**: the `SignedData` is assembled with the RustCrypto `cms`/`der`
 //!   types. The signed attributes (content-type, message-digest, signing-time)
 //!   are DER-encoded as a `SET OF` and handed to one [`Signer::sign`]; the
-//!   result is emitted as the detached `multipart/signed` entity, laid out
-//!   as OpenSSL writes it.
+//!   result is emitted as a detached `multipart/signed`.
 //! - **Decryption**: the `EnvelopedData` is parsed, the one
 //!   `KeyTransRecipientInfo` naming a configured decrypter's certificate (by
 //!   issuer-serial or SKI) is selected — never trial decryption — and one
@@ -19,6 +18,7 @@
 //! neither needs a private key.
 
 use super::cms_seal::AuthEnvelopedData;
+use super::mime::Outgoing;
 use crate::crypto::cms_alg::{
     As2Algorithms, ContentAlg, GcmParams, Hash, ID_AUTH_ENVELOPED_DATA, ID_DATA, ID_EC_PUBLIC_KEY,
     ID_ENVELOPED_DATA, ID_SHA256, ID_SIGNED_DATA, KeyAgreement, KeyTransport,
@@ -39,6 +39,7 @@ use cms::signed_data::{
 };
 use der::asn1::{ObjectIdentifier as Oid, OctetString, SetOfVec, UtcTime};
 use der::{Any, Decode, Encode};
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -213,47 +214,48 @@ fn assemble(unsigned: Unsigned, signature: Vec<u8>) -> Result<Vec<u8>, SignError
     .map_err(build_err)
 }
 
-/// The detached S/MIME entity, laid out octet for octet as OpenSSL's
-/// `SMIME_write_PKCS7(DETACHED | BINARY)` writes it: LF line ends around the
-/// parts, the entity verbatim.
-fn multipart_signed(entity: &[u8], signature_der: &[u8]) -> Result<Vec<u8>, SignError> {
+/// The detached S/MIME form (RFC 8551 §3.5.3): the entity verbatim, then the
+/// signature, between CRLF delimiter lines (RFC 2046 §5.1.1).
+fn multipart_signed(entity: &[u8], signature_der: &[u8]) -> Result<Outgoing, SignError> {
     use base64::Engine as _;
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(build_err)?;
     let boundary: String = random.iter().map(|b| format!("{b:02X}")).collect();
-    let mut out = format!(
-        "MIME-Version: 1.0\nContent-Type: multipart/signed; \
-         protocol=\"application/x-pkcs7-signature\"; micalg=\"sha-256\"; \
-         boundary=\"----{boundary}\"\n\nThis is an S/MIME signed message\n\n------{boundary}\n"
-    )
-    .into_bytes();
-    out.extend_from_slice(entity);
-    out.extend_from_slice(
+    let encoded = base64::engine::general_purpose::STANDARD.encode(signature_der);
+    let mut body = Vec::with_capacity(entity.len() + encoded.len() + encoded.len() / 32 + 384);
+    body.extend_from_slice(format!("------{boundary}\r\n").as_bytes());
+    body.extend_from_slice(entity);
+    body.extend_from_slice(
         format!(
-            "\n------{boundary}\nContent-Type: application/x-pkcs7-signature; \
-             name=\"smime.p7s\"\nContent-Transfer-Encoding: base64\n\
-             Content-Disposition: attachment; filename=\"smime.p7s\"\n\n"
+            "\r\n------{boundary}\r\nContent-Type: application/pkcs7-signature; \
+             name=\"smime.p7s\"\r\nContent-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"smime.p7s\"\r\n\r\n"
         )
         .as_bytes(),
     );
-    let encoded = base64::engine::general_purpose::STANDARD.encode(signature_der);
     for line in encoded.as_bytes().chunks(64) {
-        out.extend_from_slice(line);
-        out.push(b'\n');
+        body.extend_from_slice(line);
+        body.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(format!("\n------{boundary}--\n\n").as_bytes());
-    Ok(out)
+    body.extend_from_slice(format!("------{boundary}--\r\n").as_bytes());
+    Ok(Outgoing {
+        content_type: format!(
+            "multipart/signed; protocol=\"application/pkcs7-signature\"; micalg=\"sha-256\"; \
+             boundary=\"----{boundary}\""
+        ),
+        body,
+    })
 }
 
 /// Sign `entity` (the complete MIME entity) with one `Signer::sign` and
-/// return the `multipart/signed` S/MIME entity.
+/// return the `multipart/signed`.
 /// `now` is the CMS `signingTime` (the client's clock).
 pub(crate) async fn sign_detached(
     signer: &dyn Signer,
     algorithm: SignatureAlgorithm,
     entity: &[u8],
     now: SystemTime,
-) -> Result<Vec<u8>, SignError> {
+) -> Result<Outgoing, SignError> {
     let span = tracing::debug_span!(
         target: "asx",
         "asx.sign",
@@ -278,7 +280,7 @@ pub(crate) fn sign_detached_ready(
     algorithm: SignatureAlgorithm,
     entity: &[u8],
     now: SystemTime,
-) -> Result<Vec<u8>, SignError> {
+) -> Result<Outgoing, SignError> {
     use std::future::Future as _;
     let future = sign_detached(signer, algorithm, entity, now);
     let mut future = std::pin::pin!(future);
@@ -319,6 +321,14 @@ pub(crate) struct Envelope {
     /// `AuthEnvelopedData` only: the GCM tag and the DER `authAttrs`.
     tag: Vec<u8>,
     aad: Vec<u8>,
+}
+
+impl Envelope {
+    /// Whether the content carries an authentication tag (AES-GCM). AES-CBC
+    /// content is whatever its sender, or anyone on the way, made of it.
+    pub(crate) fn is_authenticated(&self) -> bool {
+        matches!(self.content, ContentAlg::AesGcm(_))
+    }
 }
 
 /// Why an envelope is not opened. The algorithms are public in the message,
@@ -367,43 +377,19 @@ fn names(rid: &RecipientIdentifier, cert: &Certificate, parsed: &X509Certificate
     }
 }
 
-/// The DER `ContentInfo` carried by the S/MIME entity `smime`: the body with
-/// its transfer encoding removed. DER passes unchanged; anything else (BER
-/// from a streaming sender) is re-encoded through OpenSSL.
-fn content_info_der(smime: &[u8]) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    let raw = mailparse::parse_mail(smime).ok()?.get_body_raw().ok()?;
-    // DER (a SEQUENCE) as it is, otherwise base64 — what an S/MIME reader
-    // assumes for `application/pkcs7-mime` without a transfer encoding.
-    let raw = if raw.first() == Some(&0x30) {
-        raw
-    } else {
-        let text: Vec<u8> = raw
-            .into_iter()
-            .filter(|b| !b.is_ascii_whitespace())
-            .collect();
-        base64::engine::general_purpose::STANDARD
-            .decode(text)
-            .ok()?
-    };
-    // A re-encode need not reproduce `authAttrs`, the AES-GCM AAD, byte for
-    // byte (OpenSSL 3.0 releases differ), so DER is never re-encoded.
-    let strict = ContentInfo::from_der(&raw).is_ok_and(|info| {
+/// `ber` as DER: DER passes unchanged, anything else (BER from a streaming
+/// sender) is re-encoded through OpenSSL. A re-encode need not reproduce
+/// `authAttrs`, the AES-GCM AAD, byte for byte (OpenSSL 3.0 releases differ),
+/// so DER is never re-encoded.
+fn content_info_der(ber: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let strict = ContentInfo::from_der(ber).is_ok_and(|info| {
         info.content.decode_as::<EnvelopedData>().is_ok()
             || info.content.decode_as::<AuthEnvelopedData>().is_ok()
     });
     if strict {
-        return Some(raw);
+        return Some(Cow::Borrowed(ber));
     }
-    // The `openssl` crate panics on an error string that is not UTF-8;
-    // hostile input must end in the uniform failure instead.
-    std::panic::catch_unwind(|| {
-        openssl::cms::CmsContentInfo::from_der(&raw)
-            .and_then(|cms| cms.to_der())
-            .ok()
-    })
-    .ok()
-    .flatten()
+    crate::crypto::as2_smime::normalize_cms(ber).map(Cow::Owned)
 }
 
 /// The originator's ephemeral key as an SPKI on the curve of `recipient`:
@@ -475,18 +461,18 @@ enum RecipientRef<'a> {
     Kari(&'a KeyAgreeRecipientInfo),
 }
 
-/// Parse the S/MIME `EnvelopedData` or `AuthEnvelopedData` in `smime` and
+/// Parse the `EnvelopedData` or `AuthEnvelopedData` in `cms` (BER) and
 /// select the one recipient entry that names `recipients` (RSA keys for key
 /// transport, EC keys for key agreement), and of the recipients it names the
 /// first, when they all certify one key. No match, more than one matching
 /// entry, or several keys is [`DecryptionFailed`]. An algorithm `algorithms`
 /// does not accept is [`Unopened::Refused`]. No key is used either way.
 pub(crate) fn parse_envelope(
-    smime: &[u8],
+    cms: &[u8],
     recipients: &[Certificate],
     algorithms: As2Algorithms,
 ) -> Result<Envelope, Unopened> {
-    let der = content_info_der(smime).ok_or(DecryptionFailed)?;
+    let der = content_info_der(cms).ok_or(DecryptionFailed)?;
     let info = ContentInfo::from_der(&der).map_err(|_| DecryptionFailed)?;
     let (recip_infos, content, tag, aad, authenticated) = match info.content_type {
         oid if oid == ID_ENVELOPED_DATA => {
@@ -697,7 +683,7 @@ fn aes_unwrap(kek: &[u8], wrapped: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
 pub(crate) async fn unwrap_cek(
     envelope: &Envelope,
     decrypters: &[Arc<dyn Decrypter>],
-) -> Zeroizing<Vec<u8>> {
+) -> crate::core::Result<Zeroizing<Vec<u8>>> {
     let key_len = envelope.content.cipher().key_len();
     let op = match &envelope.recipient {
         Recipient::Transport(KeyTransport::RsaPkcs1v15) => KeyOp::RsaPkcs1v15(&envelope.wrapped),
@@ -708,7 +694,7 @@ pub(crate) async fn unwrap_cek(
         Recipient::Agreement { originator, .. } => KeyOp::Ecdh(originator),
     };
     let output = match decrypters.get(envelope.decrypter) {
-        Some(decrypter) => decrypter.decrypt(op).await.ok(),
+        Some(decrypter) => crate::keys::ask(decrypter.as_ref(), op).await?,
         None => None,
     };
     let unwrapped = match (&envelope.recipient, output) {
@@ -718,7 +704,7 @@ pub(crate) async fn unwrap_cek(
         }
         (_, output) => output,
     };
-    match unwrapped {
+    Ok(match unwrapped {
         Some(cek) if cek.len() == key_len => cek,
         _ => {
             let mut random = Zeroizing::new(vec![0u8; key_len]);
@@ -726,7 +712,7 @@ pub(crate) async fn unwrap_cek(
             let _ = getrandom::fill(&mut random);
             random
         }
-    }
+    })
 }
 
 /// Decrypt the content with `cek`: AES-CBC, or AES-GCM with the tag checked.
@@ -751,7 +737,7 @@ pub(crate) fn decrypt_content(
         ),
     }
     .map_err(|_| DecryptionFailed)?;
-    if super::body_starts_with_mime_header(&plain) {
+    if super::mime::starts_with_field(&plain) {
         Ok(plain)
     } else {
         Err(DecryptionFailed)
@@ -819,7 +805,9 @@ mod tests {
             let signed =
                 sign_detached_ready(&keys, algorithm, ENTITY, crate::clock::system().now())
                     .unwrap();
-            let (pkcs7, content) = openssl::pkcs7::Pkcs7::from_smime(&signed).unwrap();
+            assert!(signed.content_type.contains("micalg=\"sha-256\""));
+            let entity = signed.into_entity();
+            let (pkcs7, content) = openssl::pkcs7::Pkcs7::from_smime(&entity).unwrap();
             let content = content.expect("detached content");
             assert_eq!(content, ENTITY);
             let mut certs = openssl::stack::Stack::new().unwrap();
@@ -838,8 +826,6 @@ mod tests {
                 )
                 .unwrap_or_else(|e| panic!("rsa={rsa}: {e}"));
             assert_eq!(out, ENTITY);
-            let text = String::from_utf8_lossy(&signed);
-            assert!(text.contains("micalg=\"sha-256\""));
         }
     }
 
@@ -855,7 +841,7 @@ mod tests {
             crate::clock::system().now(),
         )
         .unwrap();
-        let (pkcs7, content) = openssl::pkcs7::Pkcs7::from_smime(&signed).unwrap();
+        let (pkcs7, content) = openssl::pkcs7::Pkcs7::from_smime(&signed.into_entity()).unwrap();
         let der = pkcs7.to_der().unwrap();
         let mut cms = openssl::cms::CmsContentInfo::from_der(&der).unwrap();
         let mut certs = openssl::stack::Stack::new().unwrap();
@@ -902,23 +888,22 @@ mod tests {
             openssl::pkcs7::Pkcs7Flags::BINARY,
         )
         .unwrap();
-        p7.to_smime(ENTITY, openssl::pkcs7::Pkcs7Flags::BINARY)
-            .unwrap()
+        p7.to_der().unwrap()
     }
 
-    async fn open(smime: &[u8], keys: &KeyPair) -> Result<Vec<u8>, Unopened> {
-        open_under(smime, keys, As2Algorithms::Rfc4130).await
+    async fn open(cms: &[u8], keys: &KeyPair) -> Result<Vec<u8>, Unopened> {
+        open_under(cms, keys, As2Algorithms::Rfc4130).await
     }
 
     async fn open_under(
-        smime: &[u8],
+        cms: &[u8],
         keys: &KeyPair,
         algorithms: As2Algorithms,
     ) -> Result<Vec<u8>, Unopened> {
         let certs = [Decrypter::certificate(keys).clone()];
-        let envelope = parse_envelope(smime, &certs, algorithms)?;
+        let envelope = parse_envelope(cms, &certs, algorithms)?;
         let decrypters: Vec<Arc<dyn Decrypter>> = vec![Arc::new(keys.clone())];
-        let cek = unwrap_cek(&envelope, &decrypters).await;
+        let cek = unwrap_cek(&envelope, &decrypters).await.unwrap();
         Ok(decrypt_content(&envelope, &cek)?)
     }
 
@@ -989,12 +974,7 @@ mod tests {
         }
         .to_der()
         .unwrap();
-        use base64::Engine as _;
-        let smime = format!(
-            "MIME-Version: 1.0\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\nContent-Transfer-Encoding: base64\n\n{}\n",
-            base64::engine::general_purpose::STANDARD.encode(&der)
-        );
-        assert_eq!(open(smime.as_bytes(), &keys).await.unwrap(), ENTITY);
+        assert_eq!(open(&der, &keys).await.unwrap(), ENTITY);
     }
 
     #[tokio::test]
@@ -1039,9 +1019,7 @@ mod tests {
             openssl::pkcs7::Pkcs7Flags::BINARY,
         )
         .unwrap();
-        let smime = p7
-            .to_smime(ENTITY, openssl::pkcs7::Pkcs7Flags::BINARY)
-            .unwrap();
+        let smime = p7.to_der().unwrap();
         let a = Decrypter::certificate(&a).clone();
         let b = Decrypter::certificate(&b).clone();
         // One configured: its recipient info alone matches.
@@ -1063,11 +1041,11 @@ mod tests {
         let decrypters: Vec<Arc<dyn Decrypter>> = vec![Arc::new(keys.clone())];
         let mut bad_key = parse_envelope(&smime, &certs, As2Algorithms::Rfc4130).unwrap();
         bad_key.wrapped[10] ^= 0xff;
-        let cek = unwrap_cek(&bad_key, &decrypters).await;
+        let cek = unwrap_cek(&bad_key, &decrypters).await.unwrap();
         assert_eq!(decrypt_content(&bad_key, &cek), Err(DecryptionFailed));
         let mut bad_content = parse_envelope(&smime, &certs, As2Algorithms::Rfc4130).unwrap();
         bad_content.ciphertext.pop();
-        let cek = unwrap_cek(&bad_content, &decrypters).await;
+        let cek = unwrap_cek(&bad_content, &decrypters).await.unwrap();
         assert_eq!(decrypt_content(&bad_content, &cek), Err(DecryptionFailed));
     }
 
@@ -1081,12 +1059,7 @@ mod tests {
             openssl::cms::CMSOptions::BINARY,
         )
         .unwrap();
-        use base64::Engine as _;
-        format!(
-            "MIME-Version: 1.0\nContent-Type: application/pkcs7-mime; smime-type=authEnveloped-data\nContent-Transfer-Encoding: base64\n\n{}\n",
-            base64::engine::general_purpose::STANDARD.encode(cms.to_der().unwrap())
-        )
-        .into_bytes()
+        cms.to_der().unwrap()
     }
 
     #[tokio::test]
@@ -1139,7 +1112,7 @@ mod tests {
         let certs = [Decrypter::certificate(&keys).clone()];
         let decrypters: Vec<Arc<dyn Decrypter>> = vec![Arc::new(keys.clone())];
         let envelope = parse_envelope(&sealed, &certs, As2Algorithms::Rzue111).unwrap();
-        let cek = unwrap_cek(&envelope, &decrypters).await;
+        let cek = unwrap_cek(&envelope, &decrypters).await.unwrap();
         assert_eq!(decrypt_content(&envelope, &cek).unwrap(), ENTITY);
         let mut tag = parse_envelope(&sealed, &certs, As2Algorithms::Rzue111).unwrap();
         tag.tag[0] ^= 1;
@@ -1149,7 +1122,7 @@ mod tests {
         assert_eq!(decrypt_content(&body, &cek), Err(DecryptionFailed));
     }
 
-    /// SR-002: `authAttrs` are the GCM AAD — present and intact they open,
+    /// `authAttrs` are the GCM AAD — present and intact they open,
     /// changed they are the uniform failure.
     #[tokio::test]
     async fn auth_attrs_are_authenticated_as_the_aad() {
@@ -1204,33 +1177,26 @@ mod tests {
         data.auth_encrypted_content.encrypted_content = Some(OctetString::new(ciphertext).unwrap());
         data.auth_attrs = Some(attrs);
         data.mac = OctetString::new(tag.to_vec()).unwrap();
-        use base64::Engine as _;
-        let smime = format!(
-            "Content-Type: {}\nContent-Transfer-Encoding: base64\n\n{}\n",
-            super::super::cms_seal::CONTENT_TYPE,
-            base64::engine::general_purpose::STANDARD.encode(
-                ContentInfo {
-                    content_type: ID_AUTH_ENVELOPED_DATA,
-                    content: Any::encode_from(&data).unwrap(),
-                }
-                .to_der()
-                .unwrap()
-            )
-        );
+        let smime = ContentInfo {
+            content_type: ID_AUTH_ENVELOPED_DATA,
+            content: Any::encode_from(&data).unwrap(),
+        }
+        .to_der()
+        .unwrap();
         assert_eq!(
-            open_under(smime.as_bytes(), &keys, As2Algorithms::Rzue111)
+            open_under(&smime, &keys, As2Algorithms::Rzue111)
                 .await
                 .unwrap(),
             ENTITY
         );
         let certs = [Decrypter::certificate(&keys).clone()];
-        let mut changed = parse_envelope(smime.as_bytes(), &certs, As2Algorithms::Rzue111).unwrap();
+        let mut changed = parse_envelope(&smime, &certs, As2Algorithms::Rzue111).unwrap();
         let last = changed.aad.len() - 1;
         changed.aad[last] ^= 1;
         assert_eq!(decrypt_content(&changed, &cek), Err(DecryptionFailed));
     }
 
-    /// SR-003: the originator key must lie on the recipient's curve.
+    /// The originator key must lie on the recipient's curve.
     #[test]
     fn an_originator_key_on_another_curve_is_refused() {
         use openssl::ec::{EcGroup, EcKey, PointConversionForm};
@@ -1289,7 +1255,7 @@ mod tests {
         assert!(originator_spki(&originator(own, Some(p256_oid)), &recipient, &parsed).is_none());
     }
 
-    /// SR-004: a fresh nonce and a fresh wrapped key per seal.
+    /// A fresh nonce and a fresh wrapped key per seal.
     #[test]
     fn every_seal_has_its_own_nonce_and_wrapped_key() {
         let (keys, cert, _) = pair(true);

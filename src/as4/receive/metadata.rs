@@ -1,6 +1,6 @@
 use super::super::parser::{parse_as4_user_message_document, parse_as4_user_message_from_doc};
 use super::super::stream::extract_multipart_related_payload_if_present;
-use super::super::types::As4PushPolicy;
+use super::super::types::{As4PushPolicy, Ebms};
 use super::{As4Verifier, payload};
 use crate::core::{Result, SessionContext};
 
@@ -37,16 +37,26 @@ pub(super) fn parse_and_verify_receive_push_metadata<'a>(
         http_content_type,
         session,
         "as4_receive_push",
-    )?;
+    )
+    .map_err(|e| e.malformed(Ebms::MimeInconsistency))?;
     let soap_bytes = multipart
         .as_ref()
         .map(|m| m.soap_xml)
         .unwrap_or(payload_bytes);
 
-    let xml = crate::core::bytes_to_utf8_str(soap_bytes, "as4_receive_push", session)?;
-    let doc = parse_as4_user_message_document(xml, session)?;
+    let header = |e: crate::core::AsxError| e.malformed(Ebms::InvalidHeader);
+    let xml =
+        crate::core::bytes_to_utf8_str(soap_bytes, "as4_receive_push", session).map_err(header)?;
+    let doc = parse_as4_user_message_document(xml, session).map_err(header)?;
 
-    let parsed = parse_as4_user_message_from_doc(session, &doc)?;
+    let parsed = parse_as4_user_message_from_doc(session, &doc).map_err(header)?;
+    if !parsed.has_ws_security_header && policy.require_signed_push {
+        let mut err = super::verifier::unsigned(session, policy, &parsed.message_id);
+        err.message =
+            "the message is not signed: no wsse:Security header is addressed to this receiver"
+                .to_string();
+        return Err(err);
+    }
     // Resolved from the *claimed* sender, then checked against the *verified*
     // signer — which is what turns a valid signature into proof of identity.
     //
@@ -64,23 +74,25 @@ pub(super) fn parse_and_verify_receive_push_metadata<'a>(
     let signer_check = authorization.as_ref().and_then(|a| a.check.as_deref());
 
     let evidence = std::sync::OnceLock::new();
-    verifier.verify_security(super::verifier::As4SecurityVerification {
-        session,
-        policy,
-        soap_xml: xml,
-        soap_doc: &doc,
-        message_id: &parsed.message_id,
-        external_references: &[],
-        from_party_id: parsed.sender_party_id(),
-        permitted_signers: &permitted_signers,
-        signer_check,
-        evidence: &evidence,
-    })?;
+    verifier
+        .verify_security(super::verifier::As4SecurityVerification {
+            session,
+            policy,
+            soap_xml: xml,
+            soap_doc: &doc,
+            message_id: &parsed.message_id,
+            external_references: &[],
+            from_party_id: parsed.sender_party_id(),
+            permitted_signers: &permitted_signers,
+            signer_check,
+            evidence: &evidence,
+        })
+        .map_err(|e| e.malformed(Ebms::FailedAuthentication))?;
 
     // The payload set is what the signed header declares;
     // each declared part must be covered by a signed `cid:` reference, whose
     // digest waits for the decrypted bytes.
-    let declared = payload::declared_parts(session, &doc, &parsed.message_id)?;
+    let declared = payload::declared_parts(session, &doc, &parsed.message_id).map_err(header)?;
     if let Some(signature) = evidence.get() {
         let coverage: Vec<(&str, &[u8])> = declared.iter().map(|c| (c.as_str(), &[][..])).collect();
         super::verifier::enforce_attachment_signature_coverage(
@@ -93,7 +105,8 @@ pub(super) fn parse_and_verify_receive_push_metadata<'a>(
 
     // Part properties are read from the verified DOM — the one eb:Messaging
     // the signature covers — not from a re-parse of the bytes.
-    let part_properties = payload::part_properties(session, &doc, &parsed.message_id)?;
+    let part_properties =
+        payload::part_properties(session, &doc, &parsed.message_id).map_err(header)?;
 
     Ok(VerifiedHeader {
         soap_xml: xml,

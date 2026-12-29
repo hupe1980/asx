@@ -38,8 +38,6 @@ pub(crate) const SWA_CIPHERTEXT_TRANSFORM: &str =
     "http://docs.oasis-open.org/wss/oasis-wss-SwAProfile-1.1#Attachment-Ciphertext-Transform";
 /// `wsse:BinarySecurityToken/@EncodingType` base64.
 pub(crate) const WSSE_BASE64_ENCODING: &str = "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-soap-message-security-1.0#Base64Binary";
-/// WS-Addressing 1.0.
-pub(crate) const WSA: &str = "http://www.w3.org/2005/08/addressing";
 /// XML Signature.
 pub(crate) const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
 /// XML Signature 1.1 (`dsig11:ECKeyValue`, `NamedCurve`, `PublicKey`).
@@ -53,7 +51,5 @@ pub(crate) const XENC11: &str = "http://www.w3.org/2009/xmlenc11#";
 /// UN/CEFACT Standard Business Document Header.
 pub(crate) const SBDH: &str =
     "http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader";
-/// Peppol non-XML payload envelope.
-pub(crate) const PEPPOL_ENVELOPE: &str = "http://peppol.eu/xsd/ticc/envelope/1.0";
 /// The `xml:` prefix (`xml:id`, `xml:lang`).
 pub(crate) const XML: &str = "http://www.w3.org/XML/1998/namespace";

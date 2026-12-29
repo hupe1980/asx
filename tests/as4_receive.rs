@@ -330,7 +330,7 @@ async fn unconfigured_edelivery_sender_is_refused() {
     let p = pair(Preset::Edelivery);
     let d = p.ca.rsa_party("party-d");
     p.loopback
-        .mount(B_URL, stranger_receiver(&p, Profile::edelivery_1_15(), &d));
+        .mount(B_URL, stranger_receiver(&p, Profile::edelivery(), &d));
     let err = p
         .sender
         .send(Preset::Edelivery.message(&p.to_b, b"x"))
@@ -416,7 +416,7 @@ async fn bdew_mp_id_must_be_in_the_ou() {
 /// A genuine message from `a` re-signed by `signer`, posted to a receiver
 /// that does not know `a` (the BDEW Kap. 2.3.2 unregistered-sender path), is
 /// refused as EBMS:0101 and never delivered.
-async fn assert_forged_signer_refused(signer: &asx::testkit::pki::KeyPair) {
+async fn assert_forged_signer_refused(signer: &asx::testkit::pki::TestKey) {
     let g = inbound_harness::genuine(Preset::Bdew).await;
     let forged = g.with_soap(&inbound_harness::resign_as(
         &g.soap(),
@@ -445,7 +445,7 @@ async fn assert_forged_signer_refused(signer: &asx::testkit::pki::KeyPair) {
 #[tokio::test(flavor = "current_thread")]
 async fn bdew_signer_uri_san_required() {
     use asx::testkit::pki::{IssueOptions, KeyAlg, Nid};
-    fn issue(ca: &asx::testkit::pki::TestCa, uris: &[&str]) -> asx::testkit::pki::KeyPair {
+    fn issue(ca: &asx::testkit::pki::TestCa, uris: &[&str]) -> asx::testkit::pki::TestKey {
         ca.issue_with_options(
             "sig",
             KeyAlg::EcBrainpoolP256r1,

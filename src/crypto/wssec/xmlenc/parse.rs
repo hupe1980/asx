@@ -6,6 +6,7 @@
 //! `xenc11`, the XMLDSig 1.1 ones (`ECKeyValue`, `NamedCurve`, `PublicKey`)
 //! only in `dsig11`.
 
+use crate::xml::NodeExt as _;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use roxmltree::Node;
@@ -80,7 +81,7 @@ fn exactly_one<'a, 'i>(nodes: Vec<Node<'a, 'i>>, what: &str) -> Result<Node<'a, 
 }
 
 fn algorithm<'a>(node: Node<'a, '_>, what: &str) -> Result<&'a str> {
-    node.attribute("Algorithm")
+    node.plain("Algorithm")
         .map(str::trim)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| malformed(format!("{what} has no Algorithm")))
@@ -88,10 +89,9 @@ fn algorithm<'a>(node: Node<'a, '_>, what: &str) -> Result<&'a str> {
 
 fn base64_text(node: Node<'_, '_>, what: &str) -> Result<Vec<u8>> {
     let text: String = node
-        .descendants()
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .flat_map(str::chars)
+        .value()
+        .unwrap_or_default()
+        .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
     if text.is_empty() {
@@ -115,7 +115,7 @@ fn cipher_value(parent: Node<'_, '_>, what: &str) -> Result<Vec<u8>> {
 }
 
 /// RSA-OAEP parameters. Only SHA-256 / MGF1-SHA-256 with no label are accepted
-/// (BDEW AS4-Profil 1.2 Kap. 2.2.6.2.2; eDelivery AS4 1.15).
+/// (BDEW AS4-Profil 1.2 Kap. 2.2.6.2.2; eDelivery AS4 1.16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RsaOaepParams {
     pub(crate) digest: WsSecDigestMethod,
@@ -177,7 +177,7 @@ fn recipient_ref(key: Node<'_, '_>) -> Option<RecipientRef> {
                 && a.tag_name().name() == "OriginatorKeyInfo"
         })
     };
-    let text = |n: Node<'_, '_>| n.text().map(|t| t.split_whitespace().collect::<String>());
+    let text = |n: Node<'_, '_>| n.value().map(|t| t.split_whitespace().collect::<String>());
     for node in key
         .descendants()
         .filter(|n| n.is_element() && !under_originator(n))
@@ -200,8 +200,7 @@ fn recipient_ref(key: Node<'_, '_>) -> Option<RecipientRef> {
                 let child = |local: &str| {
                     node.children()
                         .find(|c| c.is_element() && c.tag_name().name() == local)
-                        .and_then(|c| c.text())
-                        .map(|t| t.trim().to_string())
+                        .and_then(|c| c.value())
                 };
                 return Some(RecipientRef::IssuerSerial {
                     issuer: child("X509IssuerName")?,
@@ -209,7 +208,7 @@ fn recipient_ref(key: Node<'_, '_>) -> Option<RecipientRef> {
                 });
             }
             (Some(ns::WSSE), "KeyIdentifier") => {
-                let value_type = node.attribute("ValueType").unwrap_or_default();
+                let value_type = node.plain("ValueType").unwrap_or_default();
                 let bytes = BASE64_STANDARD.decode(text(node)?).ok()?;
                 if value_type.ends_with("#X509SubjectKeyIdentifier") {
                     return Some(RecipientRef::Ski(bytes));
@@ -306,12 +305,7 @@ pub(crate) fn parse_rsa_oaep_params(method: Node<'_, '_>) -> Result<RsaOaepParam
         }
     };
     for label in children_in(method, ns::XENC, "OAEPparams")? {
-        if label
-            .descendants()
-            .filter(|n| n.is_text())
-            .filter_map(|n| n.text())
-            .any(|t| !t.trim().is_empty())
-        {
+        if label.value().is_some() {
             return Err(refused(
                 "RSA-OAEP OAEPparams (a label) is not supported; it must be absent or empty"
                     .to_string(),
@@ -388,10 +382,7 @@ pub(crate) fn parse_agreement_method(
         children_in(ec, ns::DSIG11, "NamedCurve")?,
         "dsig11:NamedCurve",
     )?;
-    let urn = curve_node
-        .attribute("URI")
-        .map(str::trim)
-        .unwrap_or_default();
+    let urn = curve_node.plain("URI").map(str::trim).unwrap_or_default();
     let originator_curve = NamedCurve::from_uri(urn)?;
     let point_node = exactly_one(
         children_in(ec, ns::DSIG11, "PublicKey")?,
@@ -472,7 +463,7 @@ fn elements_with_id<'a, 'i>(doc: &'a roxmltree::Document<'i>, id: &str) -> Vec<N
     doc.descendants()
         .filter(|n| {
             n.is_element()
-                && (n.attribute("Id") == Some(id)
+                && (n.plain("Id") == Some(id)
                     || n.attribute((ns::WSU, "Id")) == Some(id)
                     || n.attribute((ns::XML, "id")) == Some(id))
         })
@@ -530,7 +521,7 @@ pub(crate) fn resolve_envelope(
             return Err(refused(format!(
                 "{} outside an xenc:EncryptedKey, xenc:EncryptedData or xenc:ReferenceList \
                  of the targeted wsse:Security header (eb:Messaging and the Body are never encrypted; \
-                 eDelivery AS4 1.15 §3.2.6)",
+                 eDelivery AS4 1.16 §3.2.6)",
                 node.tag_name().name()
             )));
         }
@@ -572,7 +563,7 @@ pub(crate) fn resolve_envelope(
     let key_id = element_id(key)?;
 
     // The ReferenceLists name each EncryptedData exactly once. A list
-    // sits inside the EncryptedKey (eDelivery 1.15 §5) or directly in the
+    // sits inside the EncryptedKey (eDelivery 1.16 §5) or directly in the
     // header (WSS SOAP Message Security 1.1 §9.3; phase4/WSS4J under BDEW).
     let mut lists = children_in(key, ns::XENC, "ReferenceList")?;
     lists.extend(
@@ -589,7 +580,7 @@ pub(crate) fn resolve_envelope(
                     reference.tag_name().name()
                 )));
             }
-            let uri = reference.attribute("URI").unwrap_or_default();
+            let uri = reference.plain("URI").unwrap_or_default();
             let id = fragment(uri).ok_or_else(|| {
                 refused(format!(
                     "xenc:DataReference URI {uri:?} is not a same-document reference"
@@ -624,7 +615,7 @@ pub(crate) fn resolve_envelope(
     if let Some(orphan) = datas.iter().find(|d| !named.contains(d)) {
         return Err(refused(format!(
             "xenc:EncryptedData {:?} is named by no xenc:DataReference",
-            orphan.attribute("Id").unwrap_or_default()
+            orphan.plain("Id").unwrap_or_default()
         )));
     }
 
@@ -657,7 +648,7 @@ pub(crate) fn resolve_envelope(
 /// transform list.
 fn resolve_data(node: Node<'_, '_>, key_id: Option<&str>, declared: &[String]) -> Result<DataSpec> {
     element_id(node)?;
-    let type_uri = node.attribute("Type").unwrap_or("(absent)");
+    let type_uri = node.plain("Type").unwrap_or("(absent)");
     if type_uri != ns::SWA_CONTENT_ONLY {
         return Err(refused(format!(
             "xenc:EncryptedData Type {type_uri} is not supported; only \
@@ -683,8 +674,8 @@ fn resolve_data(node: Node<'_, '_>, key_id: Option<&str>, declared: &[String]) -
             {
                 let refs: Vec<_> = str_.children().filter(|n| n.is_element()).collect();
                 matches!(refs.as_slice(), [r] if is(r, ns::WSSE, "Reference")
-                    && r.attribute("URI").and_then(fragment).is_some()
-                    && r.attribute("URI").and_then(fragment) == key_id)
+                    && r.plain("URI").and_then(fragment).is_some()
+                    && r.plain("URI").and_then(fragment) == key_id)
             }
             _ => false,
         };
@@ -711,7 +702,7 @@ fn resolve_data(node: Node<'_, '_>, key_id: Option<&str>, declared: &[String]) -
         children_in(cipher_data, ns::XENC, "CipherReference")?,
         "xenc:CipherData/xenc:CipherReference",
     )?;
-    let uri = reference.attribute("URI").unwrap_or_default();
+    let uri = reference.plain("URI").unwrap_or_default();
     if !uri
         .trim()
         .get(..4)
@@ -732,7 +723,7 @@ fn resolve_data(node: Node<'_, '_>, key_id: Option<&str>, declared: &[String]) -
         .flat_map(|t| t.children().filter(|n| n.is_element()))
         .collect();
     let exactly_ciphertext = matches!(transforms.as_slice(), [t] if is(t, ns::DS, "Transform")
-        && t.attribute("Algorithm") == Some(ns::SWA_CIPHERTEXT_TRANSFORM));
+        && t.plain("Algorithm") == Some(ns::SWA_CIPHERTEXT_TRANSFORM));
     if !exactly_ciphertext || reference.children().filter(|n| n.is_element()).count() != 1 {
         return Err(refused(format!(
             "xenc:CipherReference cid:{cid} must carry exactly the \
@@ -742,14 +733,14 @@ fn resolve_data(node: Node<'_, '_>, key_id: Option<&str>, declared: &[String]) -
     Ok(DataSpec {
         cid,
         cipher,
-        mime_type: node.attribute("MimeType").map(str::to_owned),
+        mime_type: node.plain("MimeType").map(str::to_owned),
     })
 }
 
 /// The suite check on the identifiers as written.
 fn check_suite(key: Node<'_, '_>, datas: &[Node<'_, '_>], suite: &Suite) -> Result<()> {
     let attr_of = |node: Option<Node<'_, '_>>| {
-        node.and_then(|n| n.attribute("Algorithm"))
+        node.and_then(|n| n.plain("Algorithm"))
             .map(str::trim)
             .unwrap_or("(absent)")
             .to_string()
@@ -833,7 +824,7 @@ fn bst_reference(
     else {
         return Ok(None);
     };
-    let uri = reference.attribute("URI").unwrap_or_default();
+    let uri = reference.plain("URI").unwrap_or_default();
     let Some(id) = fragment(uri) else {
         return Ok(None);
     };
@@ -842,7 +833,7 @@ fn bst_reference(
         _ => return Ok(None),
     };
     if !token
-        .attribute("ValueType")
+        .plain("ValueType")
         .is_some_and(|v| v.ends_with("#X509v3"))
     {
         return Ok(None);

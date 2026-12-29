@@ -39,6 +39,6 @@ describes what a minor version may change.
 ## Dependencies and releases
 
 Dependencies are checked against the RustSec advisory database and a licence
-and source policy (`deny.toml`) on every push and pull request. From 0.16.0,
-releases are published only by the CI-gated release workflow with crates.io
+and source policy (`deny.toml`) on every push and pull request. Releases are
+published only by the CI-gated release workflow with crates.io
 trusted publishing; see [RELEASING.md](RELEASING.md).

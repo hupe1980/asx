@@ -14,7 +14,7 @@ use openssl::x509::X509;
 use serde_json::{Value, json};
 
 use super::sha256_hex;
-use super::variant::ProfileVariant;
+use super::variant::{PEPPOL_PARTY_TYPE, ProfileVariant};
 
 /// The partner endpoint the crate is configured with for phase4. HTTPS (the
 /// presets refuse anything else); `PeerHttp` maps this host to the container.
@@ -70,7 +70,7 @@ impl std::fmt::Debug for PemPair {
 }
 
 impl PemPair {
-    fn from_testkit(pair: asx::testkit::pki::KeyPair) -> PemPair {
+    fn from_testkit(pair: asx::testkit::pki::TestKey) -> PemPair {
         PemPair {
             cert_pem: pair.cert_pem,
             key_pem: pair.key_pem,
@@ -110,7 +110,7 @@ pub struct PeerIdentity {
 const CRATE_ENDPOINT: &str = "https://asx.peer.test/as4";
 
 /// The run's PKI: one CA, the crate's and phase4's identities for a variant.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RunPki {
     pub ca: TestCa,
     pub crate_side: PeerIdentity,
@@ -164,6 +164,18 @@ fn identity(
             },
         ))
     };
+    // Peppol: one certificate per access point, its CN the seat id.
+    if party_type == PEPPOL_PARTY_TYPE {
+        let ap = PemPair::from_testkit(ca.issue(party_id, suite.alg()));
+        return PeerIdentity {
+            suite,
+            sign: ap.clone(),
+            enc: ap,
+            tls: None,
+            party_id: party_id.clone(),
+            party_type: party_type.clone(),
+        };
+    }
     PeerIdentity {
         suite,
         sign: issue("sig"),
@@ -180,7 +192,7 @@ impl RunPki {
         let collab = variant.collaboration();
         let (ca, suite) = match variant {
             ProfileVariant::Bdew => (TestCa::sm_pki(), KeySuite::BrainpoolP256r1),
-            ProfileVariant::Cef => (
+            ProfileVariant::Cef | ProfileVariant::Peppol => (
                 TestCa::new("asx phase4 interop CA", KeyAlg::Rsa2048),
                 KeySuite::Rsa2048,
             ),
@@ -205,10 +217,14 @@ impl RunPki {
     }
 
     /// The crate's `LocalParty`: signer, decrypter and TLS identity.
-    pub fn local_party(&self, _variant: &ProfileVariant) -> LocalParty {
+    pub fn local_party(&self, variant: &ProfileVariant) -> LocalParty {
         let side = &self.crate_side;
-        let mut local = LocalParty::new(&side.party_id)
-            .party_type(&side.party_type)
+        let mut local = LocalParty::new(&side.party_id);
+        // `Profile::peppol()` fixes the party type.
+        if *variant != ProfileVariant::Peppol {
+            local = local.party_type(&side.party_type);
+        }
+        local = local
             .signer(side.sign.key_pair())
             .decrypter(side.enc.key_pair());
         if let Some(tls) = &side.tls {
@@ -221,8 +237,15 @@ impl RunPki {
     /// signing certificate pinned, its encryption certificate.
     pub fn phase4_partner(&self, variant: &ProfileVariant) -> Partner {
         let side = &self.phase4_side;
-        Partner::new(&side.party_id)
-            .party_type(&side.party_type)
+        let mut partner = Partner::new(&side.party_id);
+        if *variant != ProfileVariant::Peppol {
+            partner = partner.party_type(&side.party_type);
+        }
+        if let (ProfileVariant::Cef, Some(agreement)) = (variant, variant.collaboration().agreement)
+        {
+            partner = partner.agreement(agreement);
+        }
+        partner
             .endpoint(format!("https://{PHASE4_HOST}{}", variant.path()))
             .signing_cert(side.sign.certificate())
             .encryption_cert(side.enc.certificate())

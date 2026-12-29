@@ -2,11 +2,11 @@
 //! `Certificate::same_key`: the key comparison `build()` and inbound key
 //! selection use, as an embedder sees it.
 
-use asx::testkit::pki::{IssueOptions, KeyAlg, KeyPair as TestKeyPair, TestCa};
+use asx::testkit::pki::{IssueOptions, KeyAlg, TestCa, TestKey};
 
 /// A certificate over `pair`'s key (another serial), optionally with the EC
 /// point compressed.
-fn recertify(ca: &TestCa, pair: &TestKeyPair, alg: KeyAlg, compressed: bool) -> TestKeyPair {
+fn recertify(ca: &TestCa, pair: &TestKey, alg: KeyAlg, compressed: bool) -> TestKey {
     ca.issue_with_options(
         "recertified",
         alg,
@@ -20,7 +20,7 @@ fn recertify(ca: &TestCa, pair: &TestKeyPair, alg: KeyAlg, compressed: bool) -> 
 
 /// The EC point as the certificate encodes it: the BIT STRING that follows
 /// the brainpoolP256r1 curve OID in its `subjectPublicKeyInfo`.
-fn point(pair: &TestKeyPair) -> Vec<u8> {
+fn point(pair: &TestKey) -> Vec<u8> {
     const BRAINPOOL_P256R1: &[u8] = &[
         0x06, 0x09, 0x2b, 0x24, 0x03, 0x03, 0x02, 0x08, 0x01, 0x01, 0x07,
     ];
@@ -78,4 +78,27 @@ fn a_certificate_certifies_its_own_key() {
     assert!(a.same_key(&a));
     assert!(a.same_key(&b) && b.same_key(&a));
     assert_ne!(a, b);
+}
+
+/// What an operator needs from a certificate: read it in either encoding,
+/// see when it expires, and compare its fingerprint with what a partner sent.
+#[test]
+fn a_certificate_reads_from_der_and_tells_its_expiry_and_fingerprint() {
+    let key = TestKey::self_signed("der", KeyAlg::Rsa2048);
+    let pem = asx::Certificate::from_pem(&key.cert_pem).unwrap();
+    let der = asx::Certificate::from_der(pem.der()).unwrap();
+    assert_eq!(der.sha256(), pem.sha256());
+    let x509 = openssl::x509::X509::from_pem(&key.cert_pem).unwrap();
+    let digest = x509.digest(openssl::hash::MessageDigest::sha256()).unwrap();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(pem.sha256(), hex);
+    let secs = pem
+        .not_after()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expected = openssl::asn1::Asn1Time::from_unix(i64::try_from(secs).unwrap()).unwrap();
+    assert!(x509.not_after().compare(&expected).unwrap().is_eq());
+    let err = asx::Certificate::from_pem(pem.der()).unwrap_err();
+    assert!(err.to_string().contains("from_der"), "{err}");
 }

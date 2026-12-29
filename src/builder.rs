@@ -3,7 +3,7 @@
 
 use crate::audit::AuditSink;
 use crate::clock::SharedClock;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorKind, Result};
 use crate::http_client::HttpClient;
 use crate::keys::{Certificate, KeyKind};
 use crate::party::{LocalParty, Partner};
@@ -81,8 +81,13 @@ impl<C> Builder<C> {
         self
     }
 
-    /// A certificate every signer must chain to (partners, SMP). At least one
-    /// is required.
+    /// A certificate every signer and every partner's encryption certificate
+    /// must chain to. At least one is required.
+    ///
+    /// Repeat it for each CA that issued a partner's encryption certificate:
+    /// under BDEW the SM-PKI root and the partners' Sub-CAs. A CA configured
+    /// next to its issuer is an intermediate, not a trust point of its own,
+    /// so its issuer can still revoke it.
     pub fn trust_anchor(mut self, certificate: Certificate) -> Builder<C> {
         self.anchors.push(certificate);
         self
@@ -228,6 +233,9 @@ const RZUE_5_2: &str = "RzÜ AS4 2.6 Kap. 5.2";
 /// Signatur, die Verschlüsselung und den Aufbau der TLS-Verbindung MÜSSEN
 /// unterschiedliche Schlüsselpaare verwendet werden."
 fn check_key_roles(p: &Profile, local: &LocalParty, signer: &Certificate) -> Result<()> {
+    if let Some(detail) = unusable_signer(p, signer) {
+        return Err(refuse(p, "LocalParty::signer", detail, ""));
+    }
     if !p.separate_keys() {
         return Ok(());
     }
@@ -363,31 +371,44 @@ pub(crate) fn check_endpoint(url: &str) -> std::result::Result<(), String> {
 }
 
 /// Whether `leaf` (with `intermediates`) chains to one of `anchors` at `now`.
-pub(crate) fn chains_to(
+fn chains_to(
     leaf: &Certificate,
     intermediates: &[Certificate],
     anchors: &[Certificate],
     now: std::time::SystemTime,
 ) -> bool {
-    use openssl::stack::Stack;
+    certification_path(leaf, intermediates, anchors, now).is_some()
+}
+
+/// The path from `leaf` (first) over `intermediates` to one of `anchors`
+/// (last), valid at `now`.
+fn certification_path(
+    leaf: &Certificate,
+    intermediates: &[Certificate],
+    anchors: &[Certificate],
+    now: std::time::SystemTime,
+) -> Option<Vec<Certificate>> {
     use openssl::x509::{X509, X509StoreContext};
-    let Ok(store) = crate::crypto::anchor_store(anchors.iter().map(Certificate::x509), Some(now))
-    else {
-        return false;
-    };
-    let Ok(mut chain) = Stack::<X509>::new() else {
-        return false;
-    };
+    let anchors = anchors.iter().map(Certificate::x509);
+    let store = crate::crypto::anchor_store(anchors, Some(now)).ok()?;
+    let mut chain = openssl::stack::Stack::<X509>::new().ok()?;
     for cert in intermediates {
-        if chain.push(cert.x509().clone()).is_err() {
-            return false;
-        }
+        chain.push(cert.x509().clone()).ok()?;
     }
-    let Ok(mut ctx) = X509StoreContext::new() else {
-        return false;
-    };
-    ctx.init(&store, leaf.x509(), &chain, |c| c.verify_cert())
-        .unwrap_or(false)
+    X509StoreContext::new()
+        .ok()?
+        .init(&store, leaf.x509(), &chain, |c| {
+            Ok(if c.verify_cert()? {
+                c.chain()
+                    .map(|path| path.iter().map(|c| c.to_owned()).collect::<Vec<_>>())
+            } else {
+                None
+            })
+        })
+        .ok()??
+        .into_iter()
+        .map(|cert| Certificate::from_x509(cert).ok())
+        .collect()
 }
 
 /// Peppol: an OpenPeppol anchor is a G3 access point CA, of one network.
@@ -501,9 +522,48 @@ fn check_bdew_partner(profile: &Profile, partner: &Partner) -> Result<()> {
     check_endpoint(endpoint).map_err(|d| refuse(profile, &setting("endpoint"), d, ""))
 }
 
-/// Check one partner against the profile. Shared with
-/// `send` for unregistered partners.
-pub(crate) fn check_partner(
+/// Why an AS4 receiver would refuse every signature under `cert`, if so.
+#[cfg_attr(not(feature = "as4"), allow(unused_variables))]
+fn unusable_signer(profile: &Profile, cert: &Certificate) -> Option<String> {
+    #[cfg(feature = "as4")]
+    if profile.protocol() == crate::profile::Protocol::As4 {
+        return crate::crypto::wssec::x509::parse_x509_certificate(cert.der())
+            .and_then(|parsed| crate::crypto::wssec::x509::check_signer_usage(&parsed))
+            .err()
+            .map(|err| err.message);
+    }
+    None
+}
+
+/// Check `partner` against the profile and resolve its policy: at `build()`
+/// for a registered partner, at `send` for any other.
+pub(crate) fn resolve_partner(
+    profile: &Profile,
+    partner: &Partner,
+    registered: bool,
+    anchors: &[Certificate],
+    clock: &SharedClock,
+) -> Result<PartnerPolicy> {
+    let now = clock.now();
+    check_partner(profile, partner, registered, now)?;
+    let mut policy = crate::profile::resolve(profile, partner, clock);
+    if let Some(cert) = &policy.encryption_cert {
+        // Without its issuer the certificate's revocation cannot be checked.
+        policy.encryption_path = certification_path(cert, &[], anchors, now).ok_or_else(|| {
+            refuse(
+                profile,
+                &format!("Partner({})::encryption_cert", partner.id()),
+                "the certificate does not chain to a trust anchor; add its issuing CA with \
+                 Builder::trust_anchor",
+                "",
+            )
+        })?;
+    }
+    Ok(policy)
+}
+
+/// Check one partner against the profile.
+fn check_partner(
     profile: &Profile,
     partner: &Partner,
     registered: bool,
@@ -559,6 +619,9 @@ pub(crate) fn check_partner(
                 "the certificate is expired or not yet valid",
                 "",
             ));
+        }
+        if let Some(detail) = unusable_signer(profile, cert) {
+            return Err(refuse(profile, &setting("signing_cert"), detail, ""));
         }
         match profile.sender_rule() {
             SenderRule::AnchorAndSubject if !bdew_subject_carries(cert, id) => {
@@ -617,6 +680,7 @@ pub(crate) fn check_partner(
         }
     }
     check_party_type(profile, &setting("party_type"), partner.type_ref())?;
+    check_agreements(profile, partner)?;
     if profile.rzue_as2() {
         check_rzue_partner(profile, partner)?;
     }
@@ -736,7 +800,7 @@ fn signature_section(profile: &Profile) -> &'static str {
     match profile.id() {
         ProfileId::Bdew12 => "2.2.6.2.1",
         ProfileId::Peppol203 => "3",
-        ProfileId::Edelivery115 => "3.2.6",
+        ProfileId::Edelivery1 => "3.2.6",
         ProfileId::Entsog36 => "2.2.6.2",
         ProfileId::As2 => "2.4",
         ProfileId::BdewAs2 => "5.3",
@@ -747,10 +811,51 @@ fn encryption_section(profile: &Profile) -> &'static str {
     match profile.id() {
         ProfileId::Bdew12 => "2.2.6.2.2",
         ProfileId::Peppol203 => "3",
-        ProfileId::Edelivery115 => "3.2.6",
+        ProfileId::Edelivery1 => "3.2.6",
         ProfileId::Entsog36 => "2.2.6.3",
         ProfileId::As2 => "2.4",
         ProfileId::BdewAs2 => "5.3",
+    }
+}
+
+/// `eb:AgreementRef`: fixed by the profile, required, or optional.
+fn check_agreements(profile: &Profile, partner: &Partner) -> Result<()> {
+    let id = partner.id();
+    let refuse = |detail: String, section: &str| {
+        Err(refuse(
+            profile,
+            &format!("Partner({id})::agreement"),
+            detail,
+            section,
+        ))
+    };
+    let agreements = partner.agreements();
+    if let Some(set) = agreements.first() {
+        if profile.protocol() == Protocol::As2 {
+            return refuse("AS2 has no agreement header".into(), "");
+        }
+        if let Some(fixed) = profile.agreement_ref() {
+            return refuse(
+                format!("the profile fixes the agreement to {fixed:?}; do not set {set:?}"),
+                "",
+            );
+        }
+    } else if profile.agreement_required() {
+        return refuse(
+            format!(
+                "an agreement is required; recommended is \
+                 http://entsog.eu/communication/agreements/<EIC A>/<EIC B>/1 with your code and \
+                 {id:?} in alphabetical order"
+            ),
+            "2.3.2",
+        );
+    }
+    match agreements.iter().find(|a| !crate::party::is_header_text(a)) {
+        Some(bad) => refuse(
+            format!("{bad:?} is empty, padded or has a control character"),
+            "",
+        ),
+        None => Ok(()),
     }
 }
 
@@ -771,13 +876,13 @@ fn check_party_type(profile: &Profile, setting: &str, party_type: Option<&str>) 
                 "2.3.1.1",
             )),
         },
-        PartyTypeRule::Fixed(fixed) => match party_type {
+        PartyTypeRule::Fixed(fixed, section) => match party_type {
             None => Ok(()),
             Some(_) => Err(refuse(
                 profile,
                 setting,
                 format!("the profile fixes the party type to {fixed:?}; do not set it"),
-                "4.5",
+                section,
             )),
         },
         PartyTypeRule::CallerSet => Ok(()),
@@ -806,9 +911,8 @@ fn validate<C>(builder: Builder<C>, protocol: Protocol) -> Result<ClientConfig> 
             p,
             "Profile",
             format!(
-                "{} is a {:?} profile; use the {:?} client",
+                "\"{}\" is a profile for {:?}::builder",
                 profile.name(),
-                profile.protocol(),
                 profile.protocol()
             ),
             "",
@@ -970,7 +1074,7 @@ fn validate<C>(builder: Builder<C>, protocol: Protocol) -> Result<ClientConfig> 
     }
     let mut resolved = HashMap::new();
     for partner in &partners {
-        check_partner(p, partner, true, now)?;
+        let policy = resolve_partner(p, partner, true, &anchors, &clock)?;
         if partner.id() == local.id {
             return Err(refuse(
                 p,
@@ -988,7 +1092,7 @@ fn validate<C>(builder: Builder<C>, protocol: Protocol) -> Result<ClientConfig> 
                 "",
             ));
         }
-        resolved.insert(key, crate::profile::resolve(p, partner, &clock));
+        resolved.insert(key, policy);
     }
     check_crl_signers(p, &crl_signers, &anchors, now)?;
     let pins = check_pins(p, pins, http.is_some())?;
@@ -1015,6 +1119,60 @@ fn validate<C>(builder: Builder<C>, protocol: Protocol) -> Result<ClientConfig> 
         clock,
         revocation,
     })
+}
+
+impl ClientConfig {
+    /// The certificates were valid at `build()`; they must be now.
+    pub(crate) fn check_validity_at_use(&self, policy: &PartnerPolicy) -> Result<()> {
+        let now = policy.clock.now();
+        let expired = |c: &Certificate| !c.is_valid_at(now);
+        let signer = &self.local.signer_ref().signer;
+        if signer.certificate_chain().first().is_some_and(expired) {
+            return Err(Error::config(
+                "LocalParty::signer: the signing certificate is expired or not yet valid",
+            ));
+        }
+        if policy.encryption_path.iter().any(expired) {
+            return Err(Error::config(
+                "Partner::encryption_cert: the certificate or its issuing CA is expired or not \
+                 yet valid",
+            ));
+        }
+        if let Some(partner) = &policy.partner
+            && partner.signing_certs().iter().all(expired)
+            && !partner.signing_certs().is_empty()
+        {
+            return Err(Error::config(
+                "Partner::signing_cert: every pinned certificate is expired or not yet valid",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The certificate a message is about to be encrypted to is not revoked,
+    /// by the profile's rule, which is the one for signers.
+    pub(crate) async fn check_recipient(&self, policy: &PartnerPolicy) -> Result<()> {
+        use crate::revocation::Outcome;
+        let path: Vec<_> = policy
+            .encryption_path
+            .iter()
+            .map(|c| c.x509().clone())
+            .collect();
+        let outcome = self.revocation.check(&path).await;
+        if !outcome.refused() {
+            return Ok(());
+        }
+        // A missing status may be there on the next attempt.
+        let kind = match outcome {
+            Outcome::NotObtainable { .. } | Outcome::Distrusted { .. } => ErrorKind::Transport,
+            _ => ErrorKind::Config,
+        };
+        let id = policy.partner.as_ref().map_or("", Partner::id);
+        Err(Error::new(
+            kind,
+            format!("Partner({id})::encryption_cert: {}", outcome.describe()),
+        ))
+    }
 }
 
 /// An indirect-CRL signer chains to a trust anchor, asserts `cRLSign`,
@@ -1321,9 +1479,9 @@ mod tests {
             let client = builder().clock(manual.clone()).build().unwrap();
             let config = client.config();
             let policy = config.partners.values().next().unwrap();
-            crate::as2::client::check_validity_at_use(config, policy).unwrap();
+            config.check_validity_at_use(policy).unwrap();
             manual.advance(YEAR);
-            let err = crate::as2::client::check_validity_at_use(config, policy).unwrap_err();
+            let err = config.check_validity_at_use(policy).unwrap_err();
             assert_eq!(err.kind(), crate::ErrorKind::Config);
         }
     }

@@ -16,7 +16,7 @@ use asx::testkit::loopback::Loopback;
 use asx::testkit::pki::{KeyAlg, TestCa, TestParty};
 use asx::{MemoryDedup, Payload, Profile, Reject, Verified};
 use inbound_harness::{Answer, Genuine, Receiver, genuine, request};
-use peers::{Preset, pair_with};
+use peers::Preset;
 use proptest::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -100,8 +100,10 @@ async fn an_as4_message_with_a_flipped_byte_is_refused() {
 /// EBMS:0102.
 #[tokio::test]
 async fn an_as4_message_for_another_recipient_is_refused() {
-    let other = TestCa::new("other root", KeyAlg::Rsa2048).rsa_party("party-b");
-    let p = pair_with(
+    let ca = Preset::Edelivery.ca();
+    let other = ca.rsa_party("party-b");
+    let p = peers::pair_of(
+        ca,
         Preset::Edelivery,
         |b| {
             let partner = asx::Partner::new(&b.id)
@@ -270,8 +272,11 @@ fn as2_inbound(
 /// The payloads an AS2 handler received.
 type Delivered = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
 
-fn as2_pair_with(to_b: impl FnOnce(&TestParty) -> asx::Partner) -> As2Pair {
-    let ca = TestCa::new("asx-test AS2 root", KeyAlg::Rsa2048);
+fn as2_ca() -> TestCa {
+    TestCa::new("asx-test AS2 root", KeyAlg::Rsa2048)
+}
+
+fn as2_pair_of(ca: TestCa, to_b: impl FnOnce(&TestParty) -> asx::Partner) -> As2Pair {
     let a = ca.as2_party("asx-fuzz-a");
     let b = ca.as2_party("asx-fuzz-b");
     let loopback = Loopback::new();
@@ -298,7 +303,7 @@ fn as2_pair_with(to_b: impl FnOnce(&TestParty) -> asx::Partner) -> As2Pair {
 }
 
 fn as2_pair() -> As2Pair {
-    as2_pair_with(|b| b.partner(AS2_B_URL))
+    as2_pair_of(as2_ca(), |b| b.partner(AS2_B_URL))
 }
 
 fn as2_message(p: &As2Pair) -> asx::as2::Message {
@@ -401,8 +406,9 @@ async fn an_as2_message_with_a_changed_digit_is_refused_or_intact() {
 /// A message encrypted to another party's certificate: `decryption-failed`.
 #[tokio::test]
 async fn an_as2_message_for_another_recipient_is_refused() {
-    let other = TestCa::new("other AS2 root", KeyAlg::Rsa2048).as2_party("asx-fuzz-b");
-    let p = as2_pair_with(|b| {
+    let ca = as2_ca();
+    let other = ca.as2_party("asx-fuzz-b");
+    let p = as2_pair_of(ca, |b| {
         asx::Partner::new(&b.id)
             .endpoint(AS2_B_URL)
             .signing_cert(b.signing.certificate())

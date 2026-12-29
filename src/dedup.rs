@@ -85,13 +85,31 @@ impl ClaimToken {
 /// otherwise.
 #[derive(Debug, Default)]
 pub struct MemoryDedup {
-    entries: Mutex<HashMap<String, Entry>>,
+    entries: Mutex<Entries>,
 }
+
+#[derive(Debug, Default)]
+struct Entries {
+    by_key: HashMap<String, Entry>,
+    /// When expired entries are dropped next: sweeping on every claim would
+    /// make each one cost a walk over seven days of keys.
+    sweep_at: Option<Instant>,
+}
+
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 enum Entry {
     Held { token: ClaimToken, until: Instant },
     Accepted { until: Instant },
+}
+
+impl Entry {
+    fn until(&self) -> Instant {
+        match self {
+            Entry::Held { until, .. } | Entry::Accepted { until } => *until,
+        }
+    }
 }
 
 const LEASE: Duration = Duration::from_secs(5 * 60);
@@ -105,22 +123,23 @@ const RETENTION: Duration = MIN_RETENTION;
 pub(crate) const MIN_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 impl MemoryDedup {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn claim_now(&self, key: &str) -> std::result::Result<Claim, BoxError> {
         let now = Instant::now();
         let mut entries = self.lock();
-        entries.retain(|_, entry| match entry {
-            Entry::Held { until, .. } | Entry::Accepted { until } => *until > now,
-        });
-        match entries.get(key) {
+        if entries.sweep_at.is_none_or(|at| at <= now) {
+            entries.by_key.retain(|_, entry| entry.until() > now);
+            entries.sweep_at = Some(now + SWEEP_EVERY);
+        }
+        match entries.by_key.get(key).filter(|entry| entry.until() > now) {
             Some(Entry::Accepted { .. }) => Ok(Claim::Duplicate),
             Some(Entry::Held { .. }) => Ok(Claim::InFlight),
             None => {
                 let token = ClaimToken(fresh_token()?);
-                entries.insert(
+                entries.by_key.insert(
                     key.to_string(),
                     Entry::Held {
                         token: token.clone(),
@@ -140,17 +159,17 @@ impl MemoryDedup {
     ) -> std::result::Result<(), BoxError> {
         let now = Instant::now();
         let mut entries = self.lock();
-        match entries.get(key) {
+        match entries.by_key.get(key) {
             Some(Entry::Held { token: held, until }) if held == token && *until > now => {
                 if accept {
-                    entries.insert(
+                    entries.by_key.insert(
                         key.to_string(),
                         Entry::Accepted {
                             until: now + RETENTION,
                         },
                     );
                 } else {
-                    entries.remove(key);
+                    entries.by_key.remove(key);
                 }
                 Ok(())
             }

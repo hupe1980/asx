@@ -35,7 +35,7 @@ use testcontainers::{GenericImage, ImageExt};
 /// A self-signed RSA-2048 certificate and key from the test PKI.
 fn self_signed_rsa(subject_cn: &str) -> (Vec<u8>, Vec<u8>) {
     let pair =
-        asx::testkit::pki::KeyPair::self_signed(subject_cn, asx::testkit::pki::KeyAlg::Rsa2048);
+        asx::testkit::pki::TestKey::self_signed(subject_cn, asx::testkit::pki::KeyAlg::Rsa2048);
     (pair.cert_pem, pair.key_pem)
 }
 
@@ -152,7 +152,7 @@ const PAYLOAD_CID: &str = "payload-1@asx.test";
 /// Body and the `cid:` attachment, with the signature in `wsse:Security`.
 /// Returns (certificate, SOAP envelope, attachment octets).
 fn signed_as4_message() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    use asx::__fuzz::soap_builder::{SoapEnvelopeBuilder, WsSecurityHeaderBuilder};
+    use asx::__fuzz::soap_builder::SoapEnvelopeBuilder;
     use asx::__fuzz::wssec::{
         WsSecOutboundKeyInfoProfile, generate_xmlsig_signature_with_external_references,
     };
@@ -190,11 +190,10 @@ fn signed_as4_message() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         WsSecOutboundKeyInfoProfile::X509DataAndRsaKeyValue,
     )
     .expect("sign");
-    let security = WsSecurityHeaderBuilder::new()
-        .with_signature_xml(signature)
-        .build()
-        .expect("wsse:Security");
-    let security = String::from_utf8(security).expect("utf8 header");
+    let security = format!(
+        "<wsse:Security xmlns:wsse=\"http://docs.oasis-open.org/wss/2004/01/\
+         oasis-200401-wss-wssecurity-secext-1.0.xsd\">{signature}</wsse:Security>"
+    );
 
     // The `wsse:Security` header goes first in the SOAP Header, outside both
     // signed subtrees (as the send path's security slot does).
@@ -356,8 +355,8 @@ fn ecdsa_dir(tag: &str) -> std::path::PathBuf {
     dir
 }
 
-fn ecdsa_key(alg: asx::testkit::pki::KeyAlg) -> asx::testkit::pki::KeyPair {
-    asx::testkit::pki::KeyPair::self_signed("asx-xmlsec-ecdsa", alg)
+fn ecdsa_key(alg: asx::testkit::pki::KeyAlg) -> asx::testkit::pki::TestKey {
+    asx::testkit::pki::TestKey::self_signed("asx-xmlsec-ecdsa", alg)
 }
 
 fn xmlsec_verify_script(file: &str) -> String {
@@ -368,7 +367,7 @@ fn xmlsec_verify_script(file: &str) -> String {
     )
 }
 
-fn asx_ecdsa_signed(pair: &asx::testkit::pki::KeyPair) -> String {
+fn asx_ecdsa_signed(pair: &asx::testkit::pki::TestKey) -> String {
     let signature = asx::__fuzz::wssec::generate_xmlsig_signature(
         ECDSA_ENVELOPE,
         &["#body"],

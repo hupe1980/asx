@@ -1,7 +1,7 @@
 //! `As4::send`: construction, the signer `await`, packaging, the HTTP
 //! exchange and receipt verification.
 
-use super::client::{As4, Message, as4_receipt, check_message, check_validity_at_use};
+use super::client::{As4, Message, as4_receipt, check_message};
 use super::receipt_verify::{As4SyncSignal, outbound_record, verify_signal};
 use super::send::{DraftInputs, PrimaryPartOverrides, draft_send, finish_send};
 use super::types::As4SendOutput;
@@ -11,6 +11,10 @@ use crate::error::{Error, ErrorKind, Result, Stage};
 use crate::keys::Certificate;
 use crate::profile::{PartnerPolicy, Quirk};
 use crate::verified::{Receipt, Verified};
+
+/// phase4's own code for a message id it has seen. It sends this instead of
+/// the receipt the first delivery earned.
+const PHASE4_DUPLICATE: &str = "EBMS:4001";
 
 pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Receipt>> {
     let config = client.config();
@@ -24,13 +28,13 @@ pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Rece
         Some((policy, Some(session))) => (policy, session),
         _ => {
             // An unregistered partner (e.g. from SMP) is validated at send time.
-            crate::builder::check_partner(
+            let policy = crate::builder::resolve_partner(
                 &config.profile,
                 &message.partner,
                 false,
-                config.clock.now(),
+                &config.anchors,
+                &config.clock,
             )?;
-            let policy = crate::profile::resolve(&config.profile, &message.partner, &config.clock);
             let session = super::client::session_for(config, &policy)?;
             (policy, session)
         }
@@ -41,7 +45,7 @@ pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Rece
             message.partner.id()
         )));
     };
-    let checked = check_message(config, &policy, &message)?;
+    let checked = check_message(config, &message)?;
     // A payload-less message (path switch, ping) has nothing to encrypt.
     let recipient = policy.encryption_cert.clone();
     if recipient.is_none() && !checked.header.payload_less {
@@ -50,7 +54,7 @@ pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Rece
             message.partner.id()
         )));
     }
-    check_validity_at_use(config, &policy)?;
+    config.check_validity_at_use(&policy)?;
     let view = policy.send_view(&checked.header);
     let profile = &config.profile;
 
@@ -72,7 +76,7 @@ pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Rece
     let mut additional = Vec::new();
     for part in parts {
         let mut extra =
-            As4AdditionalPayload::new(part.bytes().to_vec(), part_type(part.mime_type()));
+            As4AdditionalPayload::new(part.bytes().clone(), part_type(part.mime_type()));
         if let Some(name) = filename(part.name())? {
             extra = extra.with_filename(name);
         }
@@ -87,7 +91,7 @@ pub(crate) async fn send(client: &As4, message: Message) -> Result<Verified<Rece
         .collect();
     let inputs = DraftInputs {
         message_id: checked.message_id.clone(),
-        payload: primary.as_ref().map(|p| p.bytes().to_vec()),
+        payload: primary.as_ref().map(|p| p.bytes().clone()),
         policy: view,
         payload_filename: filename(primary.as_ref().and_then(|p| p.name()))?,
         primary_overrides: PrimaryPartOverrides {
@@ -167,6 +171,9 @@ async fn exchange(
     endpoint: String,
 ) -> Result<Verified<Receipt>> {
     let config = client.config();
+    if inputs.payload.is_some() {
+        config.check_recipient(policy).await?;
+    }
     let draft = {
         let session = session.clone();
         let recipient = recipient.map(|c| c.x509().clone());
@@ -199,7 +206,7 @@ async fn exchange(
 
     let request = http::Request::post(endpoint.as_str())
         .header(http::header::CONTENT_TYPE, sent.http_content_type.as_str())
-        .body(bytes::Bytes::from(sent.soap_envelope.body.to_vec()))
+        .body(sent.soap_envelope.body.clone())
         .map_err(|err| Error::config(format!("Partner::endpoint: {err}")))?;
     let response = config
         .http
@@ -320,25 +327,27 @@ async fn exchange(
             Ok(Verified::new(as4_receipt(&record), signer, record))
         }
         Ok(As4SyncSignal::Error(signal)) => {
-            let code = signal
-                .errors
-                .first()
-                .map(|e| e.error_code.clone())
-                .unwrap_or_else(|| "EBMS:0004".to_string());
-            let detail = signal
-                .errors
-                .first()
-                .and_then(|e| e.short_description.clone())
-                .unwrap_or_default();
+            let first = signal.errors.first();
+            let code = first.map_or("EBMS:0004", |e| e.error_code.as_str());
+            let mut told = String::new();
+            for text in first
+                .into_iter()
+                .flat_map(|e| [&e.short_description, &e.description, &e.error_detail])
+                .flatten()
+            {
+                told.push_str(": ");
+                told.extend(text.chars().filter(|c| !c.is_control()).take(500));
+            }
             if let Err(err) = written {
                 return Err(Error::internal(err).with_evidence(record));
             }
-            Err(Error::partner_ebms(
-                code.clone(),
-                format!("the partner refused the message with {code} {detail}"),
-            )
-            .retryable_if(status.is_server_error())
-            .with_evidence(record))
+            let err = if code == PHASE4_DUPLICATE {
+                Error::already_received(code, format!("the partner already has this message{told}"))
+            } else {
+                Error::partner_ebms(code, format!("the partner refused the message{told}"))
+                    .retryable_if(status.is_server_error())
+            };
+            Err(err.with_evidence(record))
         }
         Err(err) => {
             let mapped = Error::from_internal(Stage::ResponseVerify, err).with_evidence(record);

@@ -1,6 +1,9 @@
 +++
 title = "Security model"
-description = "What asx checks, in which order, and the test that fails when a check is removed."
+description = "What asx checks on every AS2 and AS4 message, in which order, and the test behind each claim."
+
+[extra]
+seo_title = "AS2 and AS4 security model: verification order and limits"
 +++
 
 Each claim names the test that fails when the check is removed (in `tests/`,
@@ -35,8 +38,8 @@ Certificates are re-checked for validity at use.
 Inbound AS4, in order; a failing step stops the pipeline:
 
 1. size limit (HTTP 413) and structure: one parser with per-class limits
-   (bytes, nodes, depth, attributes), `DOCTYPE` and every `<!` declaration
-   refused (`tests/xml_limits.rs`; ebMS header rules in
+   (bytes, nodes, depth, attributes), UTF-8 only, `DOCTYPE`, every `<!`
+   declaration and anything libxml2 would call malformed refused (`tests/xml_limits.rs`; ebMS header rules in
    `tests/as4_ebms_adversarial.rs`);
 2. the signer chains to a trust anchor offline and is authorized for the
    claimed sender (pinned certificate, or the profile's identity rule) (`tests/as4_receive.rs`:
@@ -52,10 +55,10 @@ Inbound AS4, in order; a failing step stops the pipeline:
 5. revocation (below);
 6. `eb:Timestamp`: at most 300 s in the future, at most 7 days in the past;
 7. a test message — the ebMS3 test service or the Fahrplan service with the
-   ebMS3 test action — is receipted here and never claimed, decrypted or
-   delivered; a payload-less one may carry no `xenc:` element
+   ebMS3 test action — is receipted and recorded, never claimed or delivered;
+   its payloads, if any, are decrypted and their digests checked first
    (`ping_is_receipted_without_a_claim`,
-   `tests/as4_path_switch.rs::{a_fahrplan_test_with_a_payload_is_not_opened,
+   `tests/as4_path_switch.rs::{a_fahrplan_test_with_a_payload_is_checked_and_not_delivered,
    a_payload_less_test_with_xenc_is_refused}`);
 8. the payload set equals the signed `eb:PartInfo` set (a part property
    repeated in one `eb:PartInfo` is refused; each payload carries its
@@ -85,8 +88,9 @@ entity when RFC 5402-compressed.
 | Check | Answer | Test |
 |---|---|---|
 | Unsigned, unencrypted, or both: every AS4 preset requires signed and encrypted | see the matrix below | `tests/as4_swa_encryption_inbound.rs::inbound_security_matrix`; phase4 `bdew_unencrypted_push_phase4_to_crate_is_refused` |
-| Unsigned or unencrypted AS2 message | `insufficient-message-security` | `tests/as2_receive.rs::unsigned_or_unencrypted_is_insufficient_message_security` |
-| Bad AS2 signature | `authentication-failed` | `bad_signature_is_authentication_failed` |
+| Unencrypted AS2 message | `insufficient-message-security` | `tests/as2_receive.rs::an_unencrypted_message_is_insufficient_message_security` |
+| Unsigned or badly signed AS2 message | under AES-GCM `insufficient-message-security` or `authentication-failed`; under AES-CBC the `decryption-failed` of a ciphertext that does not decrypt, because CBC content can be altered by anyone | `a_bad_or_missing_signature_is_named_only_behind_an_authentication_tag` |
+| Octets after the signed structure in an AES-CBC envelope | `decryption-failed`: appended ciphertext blocks would otherwise reveal their padding | `appended_ciphertext_blocks_never_tell_whether_their_padding_is_right` |
 | Any decryption failure (wrong key, bad padding, bad tag) | one indistinguishable answer: `EBMS:0102` / `decryption-failed` (RFC 3218 §2.3.2: a random content key is substituted) | `one_identical_decryption_failure`; `every_decryption_failure_is_the_same_decryption_failed`, `padding_and_content_failures_produce_identical_mdns` |
 | A receipt that is unsigned, from an unpinned signer, for another message, or with NRR digests that differ | `Indeterminate` | `tests/as4_send.rs`: `unsigned_receipt_is_indeterminate`, `receipt_from_an_unpinned_signer_is_indeterminate`, `receipt_for_another_message_is_indeterminate`, `tampered_receipt_digest_is_indeterminate`; `tests/as4_receipt_verification.rs::nrr_missing_a_reference_is_indeterminate` |
 | An MDN with a wrong MIC, a wrong `Original-Message-ID`, another signer, or no signature without the quirk | `Indeterminate` | `tests/as2_send.rs`: `wrong_mic_is_indeterminate`, `wrong_original_message_id_is_indeterminate`, `mdn_signed_by_another_certificate_is_indeterminate`, `unsigned_mdn_is_indeterminate_without_the_quirk`, `unsigned_mdn_quirk_still_refuses_a_failing_signature` |
@@ -105,8 +109,11 @@ handler; each row is one case of `inbound_security_matrix`.
 | Profile | Unsigned | Signed, unencrypted | Unsigned and unencrypted |
 |---|---|---|---|
 | `bdew()` | `EBMS:0101` (RzÜ AS4 2.6 Kap. 5, Verstoßvariante 2) | `EBMS:0103` (Verstoßvariante 4) | `EBMS:0101` (Verstoßvariante 2) |
-| `peppol()`, `edelivery_1_15()`, `entsog()` | `EBMS:0103` (ebMS3 §6.7.2 PolicyNoncompliance) | `EBMS:0103` | `EBMS:0103` |
-| `as2()`, `bdew_as2()` | `processed/error: insufficient-message-security` (RFC 4130 §7.5.3) | same | same |
+| `peppol()`, `edelivery()`, `entsog()` | `EBMS:0103` (ebMS3 §6.7.2 PolicyNoncompliance) | `EBMS:0103` | `EBMS:0103` |
+
+AS2 signatures are inside the envelope, so AS2 differs: an unencrypted message
+is `insufficient-message-security` before any key operation; whether a message
+is signed is known only after decrypting it (rows above).
 
 ## Algorithms
 
@@ -122,6 +129,14 @@ registry.
 
 ## Revocation
 
+Before a message is signed, `send` checks the partner's encryption certificate
+and the CAs above it by the profile's rule. A revoked one is
+`ErrorKind::Config`; a status that cannot be obtained is
+`ErrorKind::Transport`, so the message can be sent again. Either way nothing
+was signed or sent
+(`tests/revocation.rs::nothing_is_signed_for_a_revoked_encryption_certificate`,
+`::an_unobtainable_status_of_an_encryption_certificate_can_be_retried`).
+
 Every non-anchor certificate of a verified signer's path is checked (AS4 and
 AS2 inbound, AS4 receipts, AS2 MDNs) after the signature and the sender rule,
 so an unauthenticated sender cannot make the client fetch anything (`tests/revocation.rs::an_unauthorized_signer_triggers_no_revocation_request`,
@@ -129,7 +144,10 @@ so an unauthenticated sender cannot make the client fetch anything (`tests/revoc
 and runs outside the crypto pool.
 
 - **CRL-DP.** The CRL comes from the distribution point each certificate names
-  (RFC 5280 §4.2.1.13), over `http` or `https` only. A CRL counts only if its
+  (RFC 5280 §4.2.1.13), over `http`, `https` or `ldap`: SM-PKI Sub-CAs may
+  choose LDAP alone (BSI TR-03109-4), and some do. The built-in client reads
+  the one entry the address names, without a login and without following a
+  referral. A CRL counts only if its
   signature verifies with the issuing key (or, for the indirect SM-PKI Root-CA
   CRL, with a `Builder::crl_signer` certificate that chains to an anchor and
   asserts `cRLSign`, TR-03109-4 §4.2.1), it is complete (no delta), its
@@ -148,11 +166,13 @@ and runs outside the crypto pool.
   `CertID`, `thisUpdate` within 300 s and at most 24 h old, `nextUpdate` not
   passed — all judged at the client clock's instant.
 - **Fetching.** Through the client's `HttpClient`; the built-in client allows
-  plain `http` for these signed objects only, applies the private-address
+  plain `http` and `ldap` for these signed objects only, applies the private-address
   filter and pinning, follows no redirect, presents no client certificate,
   times out at 3 s / 10 s and reads at most 10 MiB (CRL) / 64 KiB (OCSP); a
-  larger body from any client is refused before parsing.
-- **Cache.** One bounded in-process cache per client (1 024 entries); every
+  larger body from any client is refused before parsing. Concurrent OCSP
+  checks of one certificate share a request.
+- **Cache.** One bounded in-process cache per client (1 024 entries), which
+  starts empty when you build a new client; every
   entry is verified again on read and its unsigned fetch time clamped into
   `[thisUpdate, now]`. Concurrent checks of one CA make one fetch.
 

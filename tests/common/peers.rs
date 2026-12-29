@@ -34,7 +34,7 @@ impl Preset {
         match self {
             Preset::Bdew => Profile::bdew(),
             Preset::Peppol => Profile::peppol(),
-            Preset::Edelivery => Profile::edelivery_1_15(),
+            Preset::Edelivery => Profile::edelivery(),
             Preset::Entsog => Profile::entsog(),
         }
     }
@@ -46,9 +46,11 @@ impl Preset {
                 ca.bdew_party_at("9900000000002", B_URL),
             ),
             Preset::Peppol => (ca.peppol_party("POP000001"), ca.peppol_party("POP000002")),
-            Preset::Edelivery | Preset::Entsog => {
-                (ca.rsa_party("party-a"), ca.rsa_party("party-b"))
-            }
+            Preset::Edelivery => (ca.rsa_party("party-a"), ca.rsa_party("party-b")),
+            Preset::Entsog => (
+                ca.entsog_party("21X-EU-A-X0A0Y-Z"),
+                ca.entsog_party("21X-EU-B-P0Q0R-S"),
+            ),
         }
     }
 
@@ -63,17 +65,47 @@ impl Preset {
     pub fn message(self, to: &Partner, body: &[u8]) -> Message {
         let payload = Payload::new(body.to_vec(), "application/octet-stream");
         match self {
-            Preset::Bdew => Message::to(to).service(MP).payload(bdew_metadata(payload.named("UTILMD.txt"))),
-            Preset::Peppol => Message::to(to)
-                .service("urn:fdc:peppol.eu:2017:poacc:billing:01:1.0")
-                .action("busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017::2.1")
-                .payload(Payload::new(body.to_vec(), "application/xml")),
+            Preset::Bdew => Message::to(to)
+                .service(MP)
+                .payload(bdew_metadata(payload.named("UTILMD.txt"))),
+            Preset::Peppol => sbd(body).message_to(to),
             Preset::Edelivery | Preset::Entsog => Message::to(to)
                 .service("urn:example:service")
                 .action("urn:example:action")
                 .payload(payload.named("doc.bin")),
         }
     }
+}
+
+impl Preset {
+    /// The payload bytes [`Preset::message`] sends for `body`.
+    pub fn wire_body(self, body: &[u8]) -> Vec<u8> {
+        match self {
+            Preset::Peppol => sbd_bytes(body),
+            _ => body.to_vec(),
+        }
+    }
+}
+
+/// `body` in a Peppol Business Message Envelope 2.0.
+pub fn sbd(body: &[u8]) -> asx::peppol::Envelope {
+    asx::peppol::Envelope::parse(sbd_bytes(body)).expect("envelope")
+}
+
+pub fn sbd_bytes(body: &[u8]) -> Vec<u8> {
+    let body = std::str::from_utf8(body).expect("utf-8");
+    // Not every test body is XML; the envelope carries text as text.
+    let body = if body.starts_with('<') {
+        body.to_string()
+    } else {
+        format!(
+            r#"<TextContent xmlns="http://peppol.eu/xsd/ticc/envelope/1.0">{body}</TextContent>"#
+        )
+    };
+    format!(
+        r#"<StandardBusinessDocument xmlns="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader"><StandardBusinessDocumentHeader><HeaderVersion>1.0</HeaderVersion><Sender><Identifier Authority="iso6523-actorid-upis">0088:1111111111116</Identifier></Sender><Receiver><Identifier Authority="iso6523-actorid-upis">0088:2222222222222</Identifier></Receiver><DocumentIdentification><Standard>urn:oasis:names:specification:ubl:schema:xsd:Invoice-2</Standard><TypeVersion>2.1</TypeVersion><InstanceIdentifier>4f7ed3a0-6d5e-4a3e-9b1c-0d1f2a3b4c5d</InstanceIdentifier><Type>Invoice</Type><CreationDateAndTime>2026-12-29T12:00:00Z</CreationDateAndTime></DocumentIdentification><BusinessScope><Scope><Type>DOCUMENTID</Type><InstanceIdentifier>urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1</InstanceIdentifier><Identifier>busdox-docid-qns</Identifier></Scope><Scope><Type>PROCESSID</Type><InstanceIdentifier>urn:fdc:peppol.eu:2017:poacc:billing:01:1.0</InstanceIdentifier><Identifier>cenbii-procid-ubl</Identifier></Scope><Scope><Type>COUNTRY_C1</Type><InstanceIdentifier>DE</InstanceIdentifier></Scope></BusinessScope></StandardBusinessDocumentHeader>{body}</StandardBusinessDocument>"#
+    )
+    .into_bytes()
 }
 
 /// The RzÜ AS4 2.6 Kap. 6 part properties of a market-process message.
@@ -122,7 +154,16 @@ pub fn pair_with(
     sender_partner: impl FnOnce(&TestParty) -> Partner,
     receiver_partner: impl FnOnce(&TestParty) -> Partner,
 ) -> Pair {
-    let ca = preset.ca();
+    pair_of(preset.ca(), preset, sender_partner, receiver_partner)
+}
+
+/// [`pair_with`] under `ca`.
+pub fn pair_of(
+    ca: TestCa,
+    preset: Preset,
+    sender_partner: impl FnOnce(&TestParty) -> Partner,
+    receiver_partner: impl FnOnce(&TestParty) -> Partner,
+) -> Pair {
     let (a, b) = preset.parties(&ca);
     let loopback = Loopback::new();
     let to_b = sender_partner(&b);

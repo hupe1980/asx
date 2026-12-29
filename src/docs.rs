@@ -25,4 +25,3 @@ page!(Observability, "observability.md");
 page!(Security, "security.md");
 page!(Testing, "testing.md");
 page!(Conformance, "conformance.md");
-page!(Migration, "migration.md");

@@ -19,7 +19,7 @@ pub struct CountingKeys {
 
 impl CountingKeys {
     /// Wrap `pair` (its PEM stays inside).
-    pub fn new(pair: &super::pki::KeyPair) -> CountingKeys {
+    pub fn new(pair: &super::pki::TestKey) -> CountingKeys {
         CountingKeys {
             inner: pair.key_pair(),
             chain: vec![pair.certificate()],
@@ -42,6 +42,11 @@ impl CountingKeys {
     /// From now on every operation fails, as a backend outage would.
     pub fn fail(&self) {
         self.failing.store(true, Ordering::SeqCst);
+    }
+
+    /// The outage is over.
+    pub fn recover(&self) {
+        self.failing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -75,13 +80,12 @@ impl asx::Decrypter for CountingKeys {
     fn decrypt<'a>(
         &'a self,
         operation: asx::KeyOp<'a>,
-    ) -> asx::BoxFuture<
-        'a,
-        Result<zeroize::Zeroizing<Vec<u8>>, Box<dyn std::error::Error + Send + Sync>>,
-    > {
+    ) -> asx::BoxFuture<'a, Result<zeroize::Zeroizing<Vec<u8>>, asx::DecryptError>> {
         Box::pin(async move {
             if self.failing.load(Ordering::SeqCst) {
-                return Err("the decryption service is unavailable".into());
+                return Err(asx::DecryptError::Unavailable(
+                    "the decryption service is unavailable".into(),
+                ));
             }
             self.decrypts.fetch_add(1, Ordering::SeqCst);
             tokio::task::yield_now().await;

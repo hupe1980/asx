@@ -36,7 +36,7 @@
 //! # Wire values
 //!
 //! The client takes its collaboration values from
-//! `Profile::edelivery_1_15()`: typed `unregistered` PartyIds, the ebMS
+//! `Profile::edelivery()`: typed `unregistered` PartyIds, the ebMS
 //! default initiator/responder roles, no `AgreementRef`, an untyped service,
 //! gzip compression and encryption (AES-128-GCM, RSA-OAEP). The P-Mode below
 //! mirrors them.
@@ -371,7 +371,7 @@ fn signed_push_with_nrr_roundtrips_against_holodeck_b2b() {
     }
 
     // ── 3. An eDelivery client pinned to party B as the receipt signer ──────
-    let client = As4::builder(Profile::edelivery_1_15())
+    let client = As4::builder(Profile::edelivery())
         .local(party_a.local())
         .trust_anchor(ca.anchor())
         .partner(party_b.partner(PLACEHOLDER_ENDPOINT))

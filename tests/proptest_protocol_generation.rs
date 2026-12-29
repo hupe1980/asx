@@ -7,8 +7,8 @@
 mod peers;
 
 use asx::__fuzz::SessionContext;
-use asx::__fuzz::generate_mdn;
-use asx::__fuzz::generate_receipt;
+use asx::__fuzz::generate_receipt_with_nri;
+use asx::__fuzz::mdn_report;
 use proptest::prelude::*;
 use std::sync::OnceLock;
 use tower::ServiceExt;
@@ -45,14 +45,12 @@ proptest! {
     fn prop_as2_mdn_generation_succeeds(
         disposition in as2_disposition_strategy(),
     ) {
-        let session = SessionContext::new("p-test", "partner", "strict")
-            .expect("valid session");
-
-        let result = generate_mdn(
-            &session,
+        let result = mdn_report(
+            "partner",
             "<msg@example.com>",
             &disposition,
             Some("hash123, sha-256"),
+            "Received.",
         );
 
         // MDN generation should always succeed with valid disposition
@@ -68,7 +66,7 @@ proptest! {
             .expect("valid session");
 
         let result: asx::__fuzz::Result<Vec<u8>> =
-            generate_receipt(&session, "receipt-id", &message_id);
+            generate_receipt_with_nri(&session, "receipt-id", &message_id, &[]);
 
         prop_assert!(
             result.is_ok(),

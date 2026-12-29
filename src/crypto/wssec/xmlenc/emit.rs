@@ -1,5 +1,5 @@
 //! Outbound XML Encryption in the WSS SwA 1.1 §5.5 shape of the eDelivery
-//! AS4 1.15 §5 example, written with `XmlOut`: one `xenc:EncryptedKey` whose
+//! AS4 1.16 §5 example, written with `XmlOut`: one `xenc:EncryptedKey` whose
 //! `ReferenceList` names one `xenc:EncryptedData` per attachment; each `EncryptedData` points at its
 //! MIME part through `CipherReference URI="cid:…"` with the
 //! `Attachment-Ciphertext-Transform`; each part body is `IV ‖ ct ‖ tag`.

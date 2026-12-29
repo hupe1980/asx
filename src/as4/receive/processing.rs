@@ -1,5 +1,6 @@
-use super::super::types::As4PushPolicy;
+use super::super::types::{As4PushPolicy, Ebms};
 use super::{metadata, payload};
+use crate::as4::{FINAL_RECIPIENT, ORIGINAL_SENDER};
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result, SessionContext};
 
 fn enforce_non_fragment_timestamp_freshness(
@@ -7,8 +8,7 @@ fn enforce_non_fragment_timestamp_freshness(
     policy: &As4PushPolicy,
     parsed: &super::super::ParsedAs4UserMessage,
 ) -> Result<()> {
-    // eb:Timestamp: at most the clock skew ahead (eDelivery AS4 1.15
-    // §5.1.3), at most the dedup retention behind — a secondary replay
+    // eb:Timestamp: at most the clock skew ahead, at most the dedup retention behind — a secondary replay
     // defence for message ids the dedup store has evicted; a retry within
     // the retention is a duplicate, not a replay.
     if let Some(window) = policy.timestamp_window {
@@ -31,7 +31,7 @@ fn enforce_non_fragment_timestamp_freshness(
 
 /// One verified payload part: Content-ID, bytes, `MimeType` and the other
 /// part properties in document order.
-pub(crate) type VerifiedPart = (String, Vec<u8>, String, Vec<(String, String)>);
+pub(crate) type VerifiedPart = (String, bytes::Bytes, String, Vec<(String, String)>);
 
 /// What `Inbound` needs of one verified, decrypted message. No dedup claim
 /// has been taken: the caller claims after this returns.
@@ -48,12 +48,6 @@ pub(crate) struct VerifiedInbound {
     /// The references a receipt echoes as NonRepudiationInformation.
     pub(crate) nri: Vec<super::super::types::As4NriReference>,
 }
-
-/// The stage name of an `eb:To` refusal (mapped to EBMS:0004).
-pub(crate) const TO_PARTY_STAGE: &str = "as4_inbound_to_party";
-
-/// The stage of a message with more payload parts than the profile allows.
-pub(crate) const PAYLOAD_COUNT_STAGE: &str = "as4_inbound_payload_count";
 
 /// An inbound push whose signature, signer authorization, same-document
 /// digests and `eb:To` verified: what the revocation check (async and
@@ -105,10 +99,7 @@ pub(crate) fn authenticate_inbound(
         )
     };
     let Some(signature) = signature else {
-        return Err(refused(
-            ErrorCode::SecurityVerificationFailed,
-            "AS4 push message signature is required but not present".to_string(),
-        ));
+        return Err(super::verifier::unsigned(session, policy, &message_id));
     };
     // Peppol AS4 2.0.3 §4.7: "the type "Binary Security Token" (BST) MUST
     // be used as the key identifier type", ValueType `#X509v3`. Checked on
@@ -119,6 +110,22 @@ pub(crate) fn authenticate_inbound(
             format!(
                 "the signer is not named by a reference to an #X509v3 BinarySecurityToken ({})",
                 crate::Profile::peppol().cite("4.7")
+            ),
+        ));
+    }
+    // Peppol AS4 2.0.3 §4.9: the receiving access point reads the final
+    // recipient from the header. A test message has no corners 1 and 4.
+    if policy.require_four_corner
+        && !crate::audit::is_test_message(parsed.service.as_deref(), &parsed.action)
+        && [ORIGINAL_SENDER, FINAL_RECIPIENT]
+            .iter()
+            .any(|name| parsed.property(name).is_none())
+    {
+        return Err(refused(
+            ErrorCode::PolicyViolation,
+            format!(
+                "the message has no originalSender or no finalRecipient property ({})",
+                crate::Profile::peppol().cite("4.9")
             ),
         ));
     }
@@ -134,8 +141,13 @@ pub(crate) fn authenticate_inbound(
                 "eb:To/eb:PartyId {:?} is not this party ({local_id:?})",
                 parsed.to_party_id()
             ),
-            ErrorContext::for_session_with_message(TO_PARTY_STAGE, session, &parsed.message_id),
-        ));
+            ErrorContext::for_session_with_message(
+                "as4_inbound_to_party",
+                session,
+                &parsed.message_id,
+            ),
+        )
+        .answered(Ebms::ValueInconsistent));
     }
     let deferred = signature.deferred.clone().ok_or_else(|| {
         refused(
@@ -215,13 +227,13 @@ pub(crate) fn open_inbound(
     let xml = crate::core::bytes_to_utf8_str(soap_bytes, "as4_receive_push", session)?;
     let doc = super::super::parser::parse_as4_user_message_document(xml, session)?;
 
-    // A test (ebMS3 or Fahrplan) is answered here; its parts are never
-    // opened. A payload-less one passes the path switch's envelope check:
-    // no encryption structure without a part to encrypt.
-    if crate::audit::is_test_message(parsed.service.as_deref(), &parsed.action) {
-        if declared.is_empty() {
-            payload::check_payload_less(session, &message_id, &doc, multipart.as_ref())?;
-        }
+    // A payload-less test (ebMS3 or Fahrplan) passes the path switch's
+    // envelope check. One with parts goes on: its receipt vouches for them,
+    // and it exists to show that the security configuration works.
+    if declared.is_empty()
+        && crate::audit::is_test_message(parsed.service.as_deref(), &parsed.action)
+    {
+        payload::check_payload_less(session, &message_id, &doc, multipart.as_ref())?;
         return Ok(VerifiedInbound {
             parsed,
             payloads: Vec::new(),
@@ -265,8 +277,13 @@ pub(crate) fn open_inbound(
                 "the message declares {} payload parts; the profile allows {max}",
                 declared.len()
             ),
-            ErrorContext::for_session_with_message(PAYLOAD_COUNT_STAGE, session, &message_id),
-        ));
+            ErrorContext::for_session_with_message(
+                "as4_inbound_payload_count",
+                session,
+                &message_id,
+            ),
+        )
+        .answered(Ebms::ProcessingModeMismatch));
     }
 
     // The MIME parts are exactly the declared parts.
@@ -294,7 +311,38 @@ pub(crate) fn open_inbound(
         Some(suite),
         super::super::stream::MAX_INBOUND_PAYLOADS,
     )
-    .map_err(|err| err.with_message_id(message_id.clone()))?;
+    .map_err(|err| {
+        // Methods, parameters or scope of the encryption (ebMS3 §6.7.2).
+        err.with_message_id(message_id.clone())
+            .malformed(Ebms::PolicyNoncompliance)
+    })?;
+    // A test may carry a payload in the clear (phase4's ping does). It goes
+    // nowhere, but the receipt vouches for it: its digest is checked.
+    if envelope.is_none()
+        && crate::audit::is_test_message(parsed.service.as_deref(), &parsed.action)
+    {
+        let inputs = parts
+            .iter()
+            .map(|p| crate::crypto::wssec::swa_attachment_digest_input(p.content_type, p.bytes))
+            .collect::<Result<Vec<_>>>()?;
+        let digest_parts: Vec<(&str, &[u8])> = parts
+            .iter()
+            .zip(&inputs)
+            .map(|(p, input)| (p.content_id, input.as_ref()))
+            .collect();
+        crate::crypto::wssec::verify::verify_cid_references(
+            &deferred.cid_references,
+            &digest_parts,
+        )
+        .map_err(|err| err.with_message_id(message_id.clone()))?;
+        return Ok(VerifiedInbound {
+            parsed,
+            payloads: Vec::new(),
+            signer_der,
+            references,
+            nri,
+        });
+    }
     // Every declared part is encrypted (every AS4 preset).
     let Some(envelope) = envelope.filter(|_| policy.require_encrypted_inbound) else {
         return Err(refused(
@@ -393,7 +441,7 @@ pub(crate) fn open_inbound(
             .cloned()
             .unwrap_or_else(|| "application/octet-stream".to_string());
         let properties = part_properties.other.get(&cid).cloned().unwrap_or_default();
-        payloads.push((cid, bytes, mime_type, properties));
+        payloads.push((cid, bytes.into(), mime_type, properties));
     }
 
     Ok(VerifiedInbound {

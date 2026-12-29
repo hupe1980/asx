@@ -1,20 +1,21 @@
 //! Peppol network rules that sit above a single protocol: the G3 trust
-//! anchors ([`ap_anchor`](crate::peppol::ap_anchor)), participant discovery
-//! ([`Smp`](crate::peppol::Smp), BDXL on the OpenPeppol SML), the Message
+//! anchors ([`ap_anchor`]), participant discovery
+//! (`Smp`, BDXL on the OpenPeppol SML; feature `peppol`), the business
+//! message envelope ([`Envelope`]), the Message
 //! Level Status answer ([`mls`](crate::peppol::mls())) and the "not serviced
-//! here" handler answer ([`not_serviced`](crate::peppol::not_serviced)).
+//! here" handler answer ([`not_serviced`]).
 //! The wire is [`crate::as4`] under [`crate::Profile::peppol`]. MLS phase-in
 //! (Peppol MLS Phase-In 1.0.0): receiving from 2027-02-28, sending from
 //! 2027-03-31; MLR is retired on 2027-05-01.
 //!
 //! ```no_run
-//! # async fn f(http: impl asx::HttpClient, local: asx::LocalParty) -> asx::Result<()> {
+//! # fn f(local: asx::LocalParty) -> asx::Result<()> {
 //! use asx::peppol::{Network, Smp, ap_anchor};
 //! let as4 = asx::as4::As4::builder(asx::Profile::peppol())
 //!     .local(local)
 //!     .trust_anchor(ap_anchor(Network::Production))
 //!     .build()?;
-//! let smp = Smp::new(http, Network::Production);
+//! let smp = Smp::new(Network::Production)?;
 //! # Ok(()) }
 //! ```
 
@@ -24,19 +25,25 @@
 /// participant or `0242:987654` for a Service Provider.
 pub(crate) const PEPPOL_PARTICIPANT_SCHEME: &str = "iso6523-actorid-upis";
 
+/// The scheme of a document type identifier that names none.
+pub(crate) const DOCUMENT_TYPE_SCHEME: &str = "busdox-docid-qns";
+/// The scheme of a process identifier that names none.
+pub(crate) const PROCESS_SCHEME: &str = "cenbii-procid-ubl";
+
+mod envelope;
 mod mls;
+mod sbdh;
+pub use envelope::Envelope;
 pub use mls::{MLS_DOCUMENT_TYPE, MLS_PROCESS, Mls, mls};
 
-#[cfg(feature = "peppol")]
-use crate::error::{Error, Result, Stage};
-#[cfg(feature = "peppol")]
-use crate::http_client::HttpClient;
-#[cfg(feature = "peppol")]
 use crate::keys::Certificate;
 #[cfg(feature = "peppol")]
-use crate::party::Partner;
-#[cfg(feature = "peppol")]
-use std::sync::Arc;
+use {
+    crate::error::{Error, ErrorKind, Result, Stage},
+    crate::http_client::HttpClient,
+    crate::party::Partner,
+    std::sync::Arc,
+};
 
 /// A Peppol network: its SML and its G3 certificate authorities
 /// (Peppol PKI 2025).
@@ -49,6 +56,7 @@ pub enum Network {
 }
 
 /// `PEPPOL SERVICE METADATA PUBLISHER CA - G3`, production and test.
+#[cfg(any(feature = "peppol", test))]
 const SMP_CAS: [&[u8]; 2] = [
     include_bytes!("peppol/g3/smp-ca.pem"),
     include_bytes!("peppol/g3/smp-test-ca.pem"),
@@ -63,56 +71,76 @@ pub fn ap_anchor(network: Network) -> Certificate {
         .expect("the shipped G3 certificate parses")
 }
 
+/// Finds the access point that receives for a participant: BDXL on the
+/// network's SML, then the SMP it names (Peppol SMP 1.4.0). The SMP's
+/// signature must chain to the shipped G3 SMP CA of that network.
+///
+/// Keep one per network: it reuses its DNS resolver, its connections and the
+/// revocation answers. Clones share them.
 #[cfg(feature = "peppol")]
-/// SMP lookup through BDXL on the network's SML, over the given
-/// [`HttpClient`]. The SMP's signature must chain to the shipped G3 SMP CA
-/// of that network.
 #[derive(Debug, Clone)]
 pub struct Smp {
     zone: &'static str,
     http: Arc<dyn HttpClient>,
-    anchors: Vec<Certificate>,
+    anchor: Certificate,
     static_smp: Option<String>,
-    resolver: Option<Arc<dyn crate::smp::bdxl::BdxlResolver>>,
+    resolver: Arc<dyn crate::smp::BdxlResolver>,
+    clock: crate::clock::SharedClock,
     /// The SMP signer's revocation, over `http`.
     revocation: Arc<crate::revocation::Revocation>,
 }
 
 #[cfg(feature = "peppol")]
 impl Smp {
-    /// Lookups on the SML of `network`, over `http`. The SMP's signature
-    /// must chain to that network's `PEPPOL SERVICE METADATA PUBLISHER CA -
-    /// G3`, shipped with the crate.
-    pub fn new(http: impl HttpClient, network: Network) -> Smp {
-        let zone = match network {
-            Network::Production => crate::smp::PEPPOL_PRODUCTION_SML_ZONE,
-            Network::Test => crate::smp::PEPPOL_TEST_SML_ZONE,
-        };
+    /// Lookups on `network`, over the built-in HTTPS client and the system's
+    /// DNS configuration. Fails with [`ErrorKind::Config`] when either cannot
+    /// be set up.
+    pub fn new(network: Network) -> Result<Smp> {
+        let http = crate::http_client::BuiltinClient::new(
+            crate::transport::tls::TlsPolicy::Platform,
+            None,
+            Arc::default(),
+        )
+        .map_err(|detail| Error::config(format!("the SMP client: {detail}")))?;
+        let resolver = crate::smp::HickoryBdxlResolver::from_system_config()
+            .map_err(|e| Error::from_internal(Stage::SmpLookup, e))?;
+        let http: Arc<dyn HttpClient> = Arc::new(http);
         let anchor = Certificate::from_pem(SMP_CAS[network as usize])
             .expect("the shipped G3 certificate parses");
-        let http: Arc<dyn HttpClient> = Arc::new(http);
-        let anchors = vec![anchor];
-        Smp {
-            zone,
-            revocation: Self::revocation(&http, &anchors),
+        let clock = crate::clock::system();
+        Ok(Smp {
+            zone: match network {
+                Network::Production => crate::smp::PEPPOL_PRODUCTION_SML_ZONE,
+                Network::Test => crate::smp::PEPPOL_TEST_SML_ZONE,
+            },
+            revocation: Self::revocation(&http, &anchor, &clock),
             http,
-            anchors,
+            anchor,
             static_smp: None,
-            resolver: None,
-        }
+            resolver: Arc::new(resolver),
+            clock,
+        })
+    }
+
+    /// Use this client instead of the built-in one, e.g. behind a proxy.
+    pub fn http_client(mut self, http: impl HttpClient) -> Smp {
+        self.http = Arc::new(http);
+        self.revocation = Self::revocation(&self.http, &self.anchor, &self.clock);
+        self
     }
 
     /// The SMP signer rule: CRL-DP then OCSP; revoked refuses, a status
     /// that cannot be obtained is accepted with a WARN.
     fn revocation(
         http: &Arc<dyn HttpClient>,
-        anchors: &[Certificate],
+        anchor: &Certificate,
+        clock: &crate::clock::SharedClock,
     ) -> Arc<crate::revocation::Revocation> {
         Arc::new(crate::revocation::Revocation::new(
             crate::revocation::RevocationRule::smp(),
             http.clone(),
-            crate::clock::system(),
-            anchors.iter().map(|a| a.x509().clone()).collect(),
+            clock.clone(),
+            vec![anchor.x509().clone()],
             Vec::new(),
             None,
         ))
@@ -128,91 +156,137 @@ impl Smp {
     /// Test hook: trust this anchor instead of the shipped G3 SMP CA.
     #[doc(hidden)]
     pub fn __with_anchor(mut self, certificate: Certificate) -> Smp {
-        self.anchors = vec![certificate];
-        self.revocation = Self::revocation(&self.http, &self.anchors);
+        self.anchor = certificate;
+        self.revocation = Self::revocation(&self.http, &self.anchor, &self.clock);
         self
     }
 
-    /// `participant` / `document_type` / `process` are `scheme::value`
-    /// identifiers (Peppol Policy for use of identifiers 4.4.0). Returns a
-    /// `Partner` carrying endpoint, AP certificate (signing and encryption)
-    /// and party id = certificate CN, type
-    /// `urn:fdc:peppol.eu:2017:identifiers:ap` (Peppol AS4 §4.5).
+    /// The access point that receives `document_type` in `process` for
+    /// `participant`, or `None` when the participant is not registered or has
+    /// no active AS4 endpoint for them.
+    ///
+    /// Identifiers are `scheme::value`, as [`Envelope`] returns them. The
+    /// partner carries the endpoint, the access point's certificate (signing
+    /// and encryption) and its CN as party id (Peppol AS4 2.0.3 §4.5).
+    ///
+    /// An SMP or DNS outage is [`ErrorKind::Transport`] and worth a retry. An
+    /// answer that is not signed by the network's SMP CA, or that is about
+    /// another participant or document type, is [`ErrorKind::Rejected`].
     pub async fn lookup(
         &self,
         participant: &str,
         document_type: &str,
         process: &str,
-    ) -> Result<Partner> {
-        let value = |id: &str| id.split_once("::").map_or(id, |(_, v)| v).to_string();
-        let mut config = match &self.static_smp {
-            Some(url) => crate::smp::SmpConfig::with_static_smp(url.clone()),
-            None => crate::smp::SmpConfig {
-                sml_zone: self.zone.to_string(),
-                ..crate::smp::SmpConfig::peppol_production()
-            },
+    ) -> Result<Option<Partner>> {
+        use tracing::Instrument as _;
+        let lookup = |e| Error::from_internal(Stage::SmpLookup, e);
+        let question = crate::smp::Question {
+            participant: crate::smp::Id::parse("participant", participant).map_err(lookup)?,
+            document_type: crate::smp::Id::parse("document type", document_type).map_err(lookup)?,
+            process: crate::smp::Id::parse("process", process).map_err(lookup)?,
         };
-        let anchors = crate::crypto::wssec::OwnedChainPolicy::production(
-            self.anchors.iter().map(Certificate::pem).collect(),
+        // Schemes only: a participant identifier is a party, not telemetry.
+        let span = tracing::debug_span!(
+            target: "asx",
+            "asx.smp_lookup",
+            participant_scheme = question.participant.scheme,
+            document_type = question.document_type.scheme,
+            transport_profile = crate::smp::PEPPOL_AS4_TRANSPORT_PROFILE,
+            outcome = tracing::field::Empty,
         );
-        config.signature_policy = crate::smp::SmpSignaturePolicy::Verify(Box::new(anchors));
-        let mut client = crate::smp::SmpClient::with_config(config);
-        if let Some(resolver) = &self.resolver {
-            client = client.with_resolver(resolver.clone());
-        } else if self.static_smp.is_none() {
-            let resolver = crate::smp::bdxl::HickoryBdxlResolver::from_system_config()
-                .map_err(|e| Error::from_internal(Stage::SmpLookup, e))?;
-            client = client.with_resolver(Arc::new(resolver));
-        }
-        let request = crate::smp::SmpLookupRequest::new(
-            value(participant),
-            value(document_type),
-            value(process),
-        );
-        let endpoint = client
-            .lookup_endpoint_with(request, self.http.as_ref())
+        let result = self.find(&question).instrument(span.clone()).await;
+        crate::telemetry::child_outcome(&span, &result);
+        result
+    }
+
+    async fn find(&self, question: &crate::smp::Question<'_>) -> Result<Option<Partner>> {
+        let lookup = |e| Error::from_internal(Stage::SmpLookup, e);
+        let base = match &self.static_smp {
+            Some(base) => base.clone(),
+            None => {
+                let name = crate::smp::bdxl_dns_name(
+                    question.participant.scheme,
+                    question.participant.value,
+                    self.zone,
+                );
+                let records = self.resolver.lookup_naptr(&name).await.map_err(lookup)?;
+                match crate::smp::select_smp_base_url(&records) {
+                    Err(e) if e.code == crate::core::ErrorCode::NotFound => return Ok(None),
+                    base => base.map_err(lookup)?,
+                }
+            }
+        };
+        let url = crate::smp::service_url(&base, question);
+        let endpoint = match self.ask(&url, question).await? {
+            // "the client MUST follow the first redirect reference", and
+            // SHOULD NOT follow a second (SMP 1.4.0 §4.3). The answer there
+            // is verified like any other.
+            Some(crate::smp::Answer::Redirect(to)) => match self.ask(&to, question).await? {
+                Some(crate::smp::Answer::Redirect(_)) => {
+                    return Err(Error::new(
+                        ErrorKind::Rejected,
+                        "the SMP redirect leads to another redirect",
+                    ));
+                }
+                Some(crate::smp::Answer::Endpoint(endpoint)) => endpoint,
+                None => None,
+            },
+            Some(crate::smp::Answer::Endpoint(endpoint)) => endpoint,
+            None => None,
+        };
+        endpoint.map(partner).transpose()
+    }
+
+    /// One SMP resource: fetched, verified, its signer not revoked.
+    async fn ask(
+        &self,
+        url: &str,
+        question: &crate::smp::Question<'_>,
+    ) -> Result<Option<crate::smp::Answer>> {
+        let lookup = |e| Error::from_internal(Stage::SmpLookup, e);
+        let Some(body) = crate::smp::fetch(self.http.as_ref(), url)
             .await
-            .map_err(|e| Error::from_internal(Stage::SmpLookup, e))?;
-        let outcome = self.revocation.check(&endpoint.signer_path).await;
+            .map_err(lookup)?
+        else {
+            return Ok(None);
+        };
+        let anchors = crate::crypto::wssec::OwnedChainPolicy::production(vec![self.anchor.pem()]);
+        let (answer, signer_path) =
+            crate::smp::read_metadata(&body, question, &anchors, self.clock.now())
+                .map_err(lookup)?;
+        let outcome = self.revocation.check(&signer_path).await;
         if outcome.refused() {
             return Err(Error::new(
-                crate::ErrorKind::Rejected,
+                ErrorKind::Rejected,
                 format!("the SMP signer: {}", outcome.describe()),
             ));
         }
-        let der = endpoint
-            .certificate_der_b64
-            .as_deref()
-            .and_then(|b64| {
-                use base64::Engine;
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64.split_whitespace().collect::<String>())
-                    .ok()
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    crate::ErrorKind::Rejected,
-                    "the SMP endpoint carries no access point certificate",
-                )
-            })?;
-        let certificate = Certificate::from_der(&der)?;
-        let cn = certificate.subject_cn().ok_or_else(|| {
-            Error::new(
-                crate::ErrorKind::Rejected,
-                format!(
-                    "the access point certificate has no single CN ({})",
-                    crate::Profile::peppol().cite("4.5")
-                ),
-            )
-        })?;
-        Ok(Partner::new(cn)
-            .endpoint(endpoint.url)
-            .signing_cert(certificate.clone())
-            .encryption_cert(certificate))
+        Ok(Some(answer))
     }
 }
 
+/// The access point an endpoint names.
 #[cfg(feature = "peppol")]
+fn partner(endpoint: crate::smp::Endpoint) -> Result<Partner> {
+    use base64::Engine as _;
+    let rejected = |detail: String| Error::new(ErrorKind::Rejected, detail);
+    let certificate = base64::engine::general_purpose::STANDARD
+        .decode(&endpoint.certificate_b64)
+        .ok()
+        .and_then(|der| Certificate::from_der(&der).ok())
+        .ok_or_else(|| rejected("the SMP endpoint's certificate is not readable".into()))?;
+    let cn = certificate.subject_cn().ok_or_else(|| {
+        rejected(format!(
+            "the access point certificate has no single CN ({})",
+            crate::Profile::peppol().cite("4.5")
+        ))
+    })?;
+    Ok(Partner::new(cn)
+        .endpoint(endpoint.url)
+        .signing_cert(certificate.clone())
+        .encryption_cert(certificate))
+}
+
 /// The handler answer "receiver not serviced here": EBMS:0004 with
 /// `PEPPOL:NOT_SERVICED` (Peppol AS4 §4.4).
 pub fn not_serviced() -> crate::Reject {

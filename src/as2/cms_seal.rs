@@ -1,11 +1,17 @@
-//! Outbound `AuthEnvelopedData` (RFC 5083) with AES-GCM (RFC 5084) and an
-//! RSAES-OAEP recipient (RFC 8017, parameters per RFC 4055 §4.1): the
-//! encryption RzÜ 1.11 Kap. 5.3 fixes for German energy-market AS2.
+//! Outbound encryption: `EnvelopedData` with AES-CBC, or `AuthEnvelopedData`
+//! (RFC 5083) with AES-GCM (RFC 5084) and an RSAES-OAEP recipient (RFC 8017,
+//! parameters per RFC 4055 §4.1), which RzÜ 1.11 Kap. 5.3 fixes for German
+//! energy-market AS2.
+//!
+//! The result is the DER `ContentInfo`: AS2 sends it as the HTTP body as it
+//! is, without a transfer encoding (RFC 4130 §5.2.1).
 //!
 //! The `openssl` crate cannot set OAEP on a CMS recipient without FFI, and
 //! `cms` 0.2 has no `AuthEnvelopedData` type: the structure is assembled
 //! here from the `cms` building blocks, the primitives are OpenSSL's.
 
+use super::mime::Outgoing;
+use crate::core::{AsxError, ErrorCode, ErrorContext};
 use crate::crypto::cms_alg::{
     AES128_GCM, GcmParams, Hash, ID_AUTH_ENVELOPED_DATA, ID_DATA, KeyTransport,
 };
@@ -20,6 +26,62 @@ use cms::enveloped_data::{
 use der::asn1::{OctetString, SetOfVec};
 use der::{Any, Decode, Encode};
 use zeroize::Zeroizing;
+
+/// How an outbound message is encrypted; the profile decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SmimeCipher {
+    /// AES-256-CBC `EnvelopedData` under RSAES-PKCS1-v1_5 (`Profile::as2()`).
+    Aes256Cbc,
+    /// AES-128-GCM `AuthEnvelopedData` under RSAES-OAEP SHA-256
+    /// (`Profile::bdew_as2()`, RzÜ 1.11 Kap. 5.3).
+    Aes128Gcm,
+}
+
+/// Encrypt `entity` (the signed MIME entity) to `recipient`.
+pub(crate) fn encrypt(
+    entity: &[u8],
+    recipient: &openssl::x509::X509Ref,
+    cipher: SmimeCipher,
+) -> crate::core::Result<Outgoing> {
+    let (algorithm, key_transport, smime_type) = match cipher {
+        SmimeCipher::Aes256Cbc => ("aes256-cbc", "rsa", "enveloped-data"),
+        SmimeCipher::Aes128Gcm => ("aes128-gcm", "rsa-oaep", "authEnveloped-data"),
+    };
+    let span = tracing::debug_span!(target: "asx", "asx.encrypt", algorithm, key_transport);
+    let der = span
+        .in_scope(|| match cipher {
+            SmimeCipher::Aes256Cbc => seal_cbc(entity, recipient).map_err(|e| e.to_string()),
+            SmimeCipher::Aes128Gcm => seal(entity, recipient),
+        })
+        .map_err(|detail| {
+            AsxError::new(
+                ErrorCode::SecurityVerificationFailed,
+                format!("the message could not be encrypted: {detail}"),
+                ErrorContext::new("as2_smime_encrypt"),
+            )
+        })?;
+    Ok(Outgoing {
+        content_type: format!(
+            "application/pkcs7-mime; smime-type={smime_type}; name=\"smime.p7m\""
+        ),
+        body: der,
+    })
+}
+
+fn seal_cbc(
+    entity: &[u8],
+    recipient: &openssl::x509::X509Ref,
+) -> Result<Vec<u8>, openssl::error::ErrorStack> {
+    let mut recipients = openssl::stack::Stack::new()?;
+    recipients.push(recipient.to_owned())?;
+    openssl::pkcs7::Pkcs7::encrypt(
+        &recipients,
+        entity,
+        openssl::symm::Cipher::aes_256_cbc(),
+        openssl::pkcs7::Pkcs7Flags::BINARY,
+    )?
+    .to_der()
+}
 
 /// `AuthEnvelopedData` (RFC 5083 §2.1).
 #[derive(der::Sequence)]
@@ -42,8 +104,8 @@ pub(crate) const TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 
 /// Seal `entity` (the signed MIME entity) for `recipient`: a fresh
-/// AES-128 key and nonce, the key under RSAES-OAEP SHA-256. Returns the
-/// S/MIME entity, laid out as `openssl cms -encrypt` writes it.
+/// AES-128 key and nonce, the key under RSAES-OAEP SHA-256. Returns the DER
+/// `ContentInfo`.
 pub(crate) fn seal(entity: &[u8], recipient: &openssl::x509::X509Ref) -> Result<Vec<u8>, String> {
     seal_oaep(entity, recipient, Hash::Sha256)
 }
@@ -92,9 +154,8 @@ pub(crate) fn seal_oaep(
         .map_err(|e| fail("RSAES-OAEP", &e))?;
     wrapped.truncate(len);
 
-    let der = assemble(recipient, oaep, wrapped, &nonce, ciphertext, &tag)
-        .map_err(|e| fail("AuthEnvelopedData", &e))?;
-    Ok(smime_entity(&der))
+    assemble(recipient, oaep, wrapped, &nonce, ciphertext, &tag)
+        .map_err(|e| fail("AuthEnvelopedData", &e))
 }
 
 fn assemble(
@@ -145,28 +206,6 @@ fn assemble(
     .to_der()
 }
 
-/// The S/MIME entity `openssl cms -encrypt` writes for `AuthEnvelopedData`
-/// (RFC 8551 §3.2.2 `smime-type=authEnveloped-data`).
-fn smime_entity(der: &[u8]) -> Vec<u8> {
-    use base64::Engine as _;
-    let mut out = format!(
-        "MIME-Version: 1.0\nContent-Disposition: attachment; filename=\"smime.p7m\"\n\
-         Content-Type: {CONTENT_TYPE}\nContent-Transfer-Encoding: base64\n\n"
-    )
-    .into_bytes();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
-    for line in encoded.as_bytes().chunks(64) {
-        out.extend_from_slice(line);
-        out.push(b'\n');
-    }
-    out.push(b'\n');
-    out
-}
-
-/// The HTTP and MIME `Content-Type` of an `AuthEnvelopedData` entity.
-pub(crate) const CONTENT_TYPE: &str =
-    "application/pkcs7-mime; smime-type=authEnveloped-data; name=\"smime.p7m\"";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,22 +237,24 @@ mod tests {
         (b.build(), key)
     }
 
-    /// OpenSSL's CMS code opens what we seal: AuthEnvelopedData, OAEP-256,
-    /// AES-128-GCM, a 16-octet tag.
+    /// OpenSSL's CMS code opens what we seal, with either cipher, from the
+    /// DER body the HTTP message carries (RFC 4130 §5.2.1).
     #[test]
     fn openssl_opens_the_sealed_entity() {
         let (cert, key) = rsa_pair(3072);
         let entity = b"Content-Type: application/edifact\r\n\r\nUNA:+.? '";
-        let sealed = seal(entity, &cert).unwrap();
-        let text = String::from_utf8(sealed.clone()).unwrap();
-        assert!(text.contains("smime-type=authEnveloped-data"));
-        let cms = openssl::cms::CmsContentInfo::smime_read_cms(&sealed).unwrap();
-        let plain = cms.decrypt_without_cert_check(&key).unwrap();
-        let _ = cert;
-        assert_eq!(plain, entity);
+        for (cipher, smime_type) in [
+            (SmimeCipher::Aes256Cbc, "smime-type=enveloped-data"),
+            (SmimeCipher::Aes128Gcm, "smime-type=authEnveloped-data"),
+        ] {
+            let sealed = encrypt(entity, &cert, cipher).unwrap();
+            assert!(sealed.content_type.contains(smime_type));
+            let cms = openssl::cms::CmsContentInfo::from_der(&sealed.body).unwrap();
+            assert_eq!(cms.decrypt_without_cert_check(&key).unwrap(), entity);
+        }
     }
 
-    /// SR-004: a fresh key and nonce per message.
+    /// A fresh key and nonce per message.
     #[test]
     fn every_seal_has_a_fresh_key_and_nonce() {
         let (cert, _) = rsa_pair(2048);

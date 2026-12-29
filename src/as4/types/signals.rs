@@ -13,6 +13,8 @@ use super::*;
 pub struct As4NriReference {
     /// The `URI` attribute of the `<ds:Reference>` element (e.g., `"#body"`).
     pub uri: String,
+    /// The reference's `ds:Transform`s; empty on a received receipt.
+    pub transforms: Vec<crate::crypto::wssec::DeclaredTransform>,
     /// The `Algorithm` attribute of `<ds:DigestMethod>`.
     pub digest_method_uri: String,
     /// The base64-encoded digest value from `<ds:DigestValue>`.
@@ -26,6 +28,7 @@ impl From<&WsSecSignatureReference> for As4NriReference {
     fn from(r: &WsSecSignatureReference) -> Self {
         Self {
             uri: r.uri.clone(),
+            transforms: r.transforms.clone(),
             digest_method_uri: r.digest_method.algorithm_uri().to_string(),
             digest_value_b64: r.digest_value_base64.clone(),
         }
@@ -38,6 +41,7 @@ impl From<WsSecSignatureReference> for As4NriReference {
     fn from(r: WsSecSignatureReference) -> Self {
         Self {
             uri: r.uri,
+            transforms: r.transforms,
             digest_method_uri: r.digest_method.algorithm_uri().to_string(),
             digest_value_b64: r.digest_value_base64,
         }
@@ -50,12 +54,6 @@ impl From<WsSecSignatureReference> for As4NriReference {
 /// optional `eb:Description` / `eb:ErrorDetail` child elements.  All fields
 /// except [`error_code`](Self::error_code) are optional in the schema and are
 /// reported exactly as received — no normalization, no defaulting.
-///
-/// Use [`As4ErrorCode::from_ebms_code`] to map [`error_code`](Self::error_code)
-/// onto the subset of codes this crate models, and
-/// [`As4ErrorSeverity::from_ebms_severity`] for
-/// [`severity`](Self::severity).  Codes outside that subset are still fully
-/// available as the raw string — an unrecognised code is never dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub(crate) struct As4ReceivedError {

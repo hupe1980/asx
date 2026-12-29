@@ -128,10 +128,10 @@ pub enum WsSecCanonicalizationKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 #[non_exhaustive]
 pub enum XmlEncPayloadAlgorithm {
-    /// eDelivery AS4 v1.15 Common Profile default.
+    /// eDelivery AS4 v1.16 Common Profile default.
     #[default]
     Aes128Gcm,
-    /// Stronger key size, but not eDelivery v1.15 Common Profile default.
+    /// Stronger key size, but not eDelivery v1.16 Common Profile default.
     Aes256Gcm,
 }
 

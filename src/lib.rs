@@ -1,8 +1,7 @@
-//! AS2 and AS4 messaging. Start at [`as4::As4::builder`] or
-//! [`as2::As2::builder`].
-//!
-//! `asx` is an async, memory-safe library for the AS2 (RFC 4130) and AS4
-//! (OASIS ebMS3 + eDelivery) EDI transport protocols.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+//! AS2 (RFC 4130) and AS4 (OASIS ebMS3) B2B messaging. Start at
+//! [`as4::As4::builder`] or [`as2::As2::builder`]; guides are on the
+//! [documentation site](https://hupe1980.github.io/asx/docs/).
 //!
 //! A client is built once from a [`Profile`] (every security and wire setting
 //! of a network, cited), the [`LocalParty`], the [`Partner`]s and the trust
@@ -17,7 +16,7 @@
 //! | `as2` (default) | [`as2`] |
 //! | `as4` (default) | [`as4`] |
 //! | `http-client` (default) | the built-in HTTPS [`HttpClient`] |
-//! | `peppol` | [`peppol`]: G3 trust anchors, SMP lookup through BDXL with the bundled DNS resolver, Message Level Status; implies `as4` |
+//! | `peppol` | `peppol`: envelopes, G3 trust anchors, SMP lookup, Message Level Status; implies `as4` and `http-client` |
 //! | `metrics` | counters and histograms through the [`metrics`](https://docs.rs/metrics) facade |
 //! | `test-util` | [`testkit`]: test PKI, loopback partner, store suites; for `[dev-dependencies]` only |
 //!
@@ -31,9 +30,7 @@
 //! protocol outcome. Evidence of each exchange leg goes to an [`AuditSink`].
 //! Span, field and metric names are a documented contract.
 
-// The crate parses MIME, SOAP, XML and CMS straight off the network. Memory
-// safety there is the entire point, so `unsafe` is not merely absent — it
-// cannot be added.
+// The crate parses MIME, SOAP, XML and CMS straight off the network.
 #![forbid(unsafe_code)]
 // A build with one protocol (or none), or without the built-in HTTP client,
 // compiles shared building blocks only the missing feature calls. Dead code is
@@ -53,11 +50,10 @@ pub(crate) mod crypto;
 #[cfg_attr(not(feature = "as4"), allow(dead_code))]
 pub(crate) mod time_utils;
 
+#[cfg(all(feature = "as2", feature = "peppol"))]
+mod fuzz;
 #[cfg(any(feature = "as2", feature = "as4"))]
 pub(crate) mod runtime;
-#[cfg(feature = "as4")]
-#[allow(unreachable_pub)]
-pub(crate) mod sbdh;
 #[cfg(any(feature = "as2", feature = "as4"))]
 pub(crate) mod send_pipeline;
 mod telemetry;
@@ -96,7 +92,7 @@ pub mod as4;
 pub(crate) mod smp;
 
 /// Peppol network rules that sit above a single protocol.
-#[cfg(feature = "peppol")]
+#[cfg(feature = "as4")]
 pub mod peppol;
 
 pub mod threat_model;
@@ -121,6 +117,8 @@ mod http_client;
 mod inbound;
 #[cfg(any(feature = "as2", feature = "as4"))]
 mod keys;
+#[cfg(any(feature = "as2", feature = "as4"))]
+mod message_id;
 #[cfg(any(feature = "as2", feature = "as4"))]
 mod party;
 #[cfg(any(feature = "as2", feature = "as4"))]
@@ -147,7 +145,7 @@ pub use http_client::HttpClient;
 #[cfg(any(feature = "as2", feature = "as4"))]
 pub use inbound::{Handler, Inbound, Reject};
 #[cfg(any(feature = "as2", feature = "as4"))]
-pub use keys::{Certificate, Decrypter, KeyOp, KeyPair, SignatureAlgorithm, Signer};
+pub use keys::{Certificate, DecryptError, Decrypter, KeyOp, KeyPair, SignatureAlgorithm, Signer};
 #[cfg(any(feature = "as2", feature = "as4"))]
 pub use party::{LocalParty, Partner};
 #[cfg(any(feature = "as2", feature = "as4"))]
@@ -172,6 +170,11 @@ pub mod __fuzz {
     pub use crate::crypto::CertFingerprint;
     #[cfg(feature = "as4")]
     pub use crate::crypto::{soap_builder, wssec};
+    /// The parsers the fuzz targets drive.
+    #[cfg(all(feature = "as2", feature = "peppol"))]
+    pub mod parsers {
+        pub use crate::fuzz::*;
+    }
     /// The revocation module's decision on static material.
     #[cfg(any(feature = "as2", feature = "as4"))]
     pub use crate::revocation::vectors as revocation;
@@ -182,26 +185,15 @@ pub mod __fuzz {
     // Crate-private generators the vector and property suites drive to craft
     // inputs the clients never produce (a receipt without NRI, odd MDNs).
     #[cfg(feature = "as2")]
-    pub use crate::as2::mdn::{generate_mdn, generate_signed_mdn};
+    pub use crate::as2::mdn::mdn_report;
     #[cfg(feature = "as2")]
     pub use crate::as2::send_path::raw_message as as2_raw_message;
-    #[cfg(feature = "as2")]
-    pub use crate::as2::types::As2MdnSigningCredentials;
     #[cfg(feature = "as4")]
     pub use crate::as4::signals::{
-        generate_error_signal, generate_receipt, generate_receipt_with_nri,
-        generate_signed_receipt_with_nri,
+        generate_error_signal, generate_receipt_with_nri, generate_signed_receipt_with_nri,
     };
     #[cfg(feature = "as4")]
-    pub use crate::as4::types::{
-        As4ErrorCode, As4ErrorSeverity, As4NriReference, As4ReceiptCredentials,
-    };
-    #[cfg(feature = "as2")]
-    pub use crate::crypto::as2_smime::sign_smime_message;
+    pub use crate::as4::types::{As4NriReference, As4ReceiptCredentials, Ebms};
     #[cfg(feature = "as2")]
     pub use crate::crypto::compression::{AS2_COMPRESSED_CONTENT_TYPE, compress_cms_zlib};
-    #[cfg(feature = "as4")]
-    pub mod sbdh {
-        pub use crate::sbdh::*;
-    }
 }

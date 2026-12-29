@@ -3,10 +3,13 @@
 //! it shares with the SMP CA. A certificate the message carries is never an
 //! anchor; the access point presents its leaf alone (`#X509v3`, P §4.7).
 
-use asx::as4::{As4, Message, UserMessage};
+#[path = "common/peers.rs"]
+mod peers;
+
+use asx::as4::{As4, UserMessage};
 use asx::testkit::loopback::Loopback;
 use asx::testkit::pki::{KeyAlg, TestCa, TestParty};
-use asx::{MemoryDedup, Payload, Profile, Reject, Verified};
+use asx::{MemoryDedup, Profile, Reject, Verified};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -49,24 +52,21 @@ fn receiver(n: &Network, b: &TestParty, loopback: &Loopback) -> Arc<AtomicUsize>
 
 async fn send(
     from: &TestParty,
-    anchor: &TestCa,
+    anchors: &[&TestCa],
     to: &TestParty,
     loopback: &Loopback,
 ) -> asx::Result<()> {
     let partner = to.partner(B_URL);
-    let sender = As4::builder(Profile::peppol())
+    let mut sender = As4::builder(Profile::peppol())
         .local(from.local())
-        .trust_anchor(anchor.certificate())
         .partner(partner.clone())
-        .http_client(loopback.clone())
-        .build()?;
+        .http_client(loopback.clone());
+    for anchor in anchors {
+        sender = sender.trust_anchor(anchor.certificate());
+    }
     sender
-        .send(
-            Message::to(&partner)
-                .service("urn:fdc:peppol.eu:2017:poacc:billing:01:1.0")
-                .action("busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017::2.1")
-                .payload(Payload::new(b"<Invoice/>".to_vec(), "application/xml")),
-        )
+        .build()?
+        .send(peers::sbd(b"<Invoice/>").message_to(&partner))
         .await
         .map(|_| ())
 }
@@ -78,7 +78,9 @@ async fn an_access_point_chaining_to_the_ap_ca_is_delivered() {
     let b = n.ap_ca.peppol_party("POP000002");
     let calls = receiver(&n, &b, &loopback);
     let a = n.ap_ca.peppol_party("POP000001");
-    send(&a, &n.ap_ca, &b, &loopback).await.expect("delivered");
+    send(&a, &[&n.ap_ca], &b, &loopback)
+        .await
+        .expect("delivered");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -90,7 +92,7 @@ async fn a_certificate_from_the_sibling_smp_ca_is_refused() {
     let calls = receiver(&n, &b, &loopback);
     // Valid under the shared root, its CN its party id: still no access point.
     let smp = n.smp_ca.peppol_party("POP000003");
-    let err = send(&smp, &n.smp_ca, &b, &loopback)
+    let err = send(&smp, &[&n.smp_ca, &n.ap_ca], &b, &loopback)
         .await
         .expect_err("an SMP certificate is no AP certificate");
     assert_eq!(err.ebms_code(), Some("EBMS:0101"), "{err}");

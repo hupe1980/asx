@@ -9,11 +9,10 @@
 
 use super::As2MicAlgorithm;
 use super::client::{As2, Received, header_id, parse_header_id, receive_view};
-use super::ingress::parse_signed_receipt_micalg;
 use super::mic::compute_mic;
+use super::mime::{Entity, HttpHead, Layer, Outgoing};
 use crate::audit::{AuditOutcome, Direction, Protocol, RecordBuilder, Signal};
 use crate::core::{AsxError, ErrorCode, ErrorContext, SessionContext};
-use crate::crypto::as2_smime::{SmimeFormat, detect_smime_format};
 use crate::dedup::{Claim, ClaimToken, DedupProtocol, DedupStore, dedup_key};
 use crate::error::BoxFuture;
 use crate::inbound::{Handler, Inbound, InboundCore, empty, run_handler, with_body};
@@ -65,7 +64,9 @@ impl Refusal {
     fn text(self) -> &'static str {
         match self {
             Refusal::AuthenticationFailed => "The message could not be authenticated.",
-            Refusal::DecryptionFailed => "The message could not be decrypted.",
+            Refusal::DecryptionFailed => {
+                "The message could not be decrypted, or it is not correctly signed."
+            }
             Refusal::InsufficientSecurity => "The message must be signed and encrypted.",
             Refusal::DecompressionFailed => "The message could not be decompressed.",
             Refusal::Unexpected => "The message could not be processed.",
@@ -133,7 +134,7 @@ struct Request {
     message_id: String,
     from: Option<String>,
     to: Option<String>,
-    content_type: Option<String>,
+    head: HttpHead,
     mic_algorithm: As2MicAlgorithm,
 }
 
@@ -141,7 +142,7 @@ struct Request {
 struct Opened {
     content: Vec<u8>,
     media_type: String,
-    signer_der: Vec<u8>,
+    signer: Certificate,
     /// The signer's validated path (signer first, anchor last).
     signer_path: Vec<openssl::x509::X509>,
     mic_base64: String,
@@ -156,14 +157,14 @@ impl Opened {
 
 /// The AS2 headers a receiver acts on. A second occurrence of any of them is
 /// ambiguous — which `AS2-From` or `Message-ID` is the message's? — and the
-/// message is refused before anything else is read (constitution III: an
-/// ambiguity is rejected, never resolved by order).
-const SINGLE_HEADERS: [&str; 8] = [
+/// message is refused before anything else is read.
+const SINGLE_HEADERS: [&str; 9] = [
     "message-id",
     "as2-from",
     "as2-to",
     "as2-version",
     "content-type",
+    "content-transfer-encoding",
     "disposition-notification-to",
     "disposition-notification-options",
     "receipt-delivery-option",
@@ -214,34 +215,29 @@ impl As2Inbound {
             tracing::debug!(
                 target: "asx",
                 message_id = %message_id,
-                "AS2 asynchronous MDN requested; answered synchronously (named gap, research R14)"
+                "AS2 asynchronous MDN requested; answered synchronously"
             );
         }
         let as2_version = header(headers, "as2-version");
         let req = Request {
             from: header(headers, "as2-from").map(|v| parse_header_id(&v)),
             to: header(headers, "as2-to").map(|v| parse_header_id(&v)),
-            content_type: header(headers, http::header::CONTENT_TYPE.as_str()),
+            head: HttpHead::of(headers),
             mic_algorithm: header(headers, "disposition-notification-options")
-                .and_then(|o| parse_signed_receipt_micalg(&o))
+                .and_then(|o| As2MicAlgorithm::requested(&o))
                 .unwrap_or(As2MicAlgorithm::Sha256),
             message_id,
         };
         let body = request.into_body();
         let message_id = req.message_id.clone();
 
-        // RFC 4130 §6.1: a missing or unknown AS2-Version is refused before
-        // anything else is looked at.
-        if !as2_version.as_deref().is_some_and(supported_version) {
+        if let Some(version) = as2_version.filter(|v| !supported_version(v)) {
             return self
                 .refuse(
                     &req,
                     StatusCode::BAD_REQUEST,
                     Refusal::Unexpected,
-                    format!(
-                        "AS2-Version {:?} is not 1.0, 1.1 or 1.2",
-                        as2_version.as_deref().unwrap_or("<absent>")
-                    ),
+                    format!("AS2-Version {version:?} is not 1.0 to 1.9"),
                 )
                 .await;
         }
@@ -365,7 +361,10 @@ impl As2Inbound {
                 return self.backend_failure(&message_id, format!("dedup claim failed: {err}"));
             }
         };
-        self.deliver(req, from, opened, key, token).await
+        let this = self.clone();
+        crate::inbound::to_the_end(async move { this.deliver(req, from, opened, key, token).await })
+            .await
+            .unwrap_or_else(|| self.backend_failure(&message_id, "the delivery panicked"))
     }
 
     /// The record builder of one authenticated inbound leg. Its `record_id`
@@ -382,7 +381,7 @@ impl As2Inbound {
             from,
         )
         .profile(Some(config.profile.name()))
-        .signer_der(Some(opened.signer_der.clone()));
+        .signer_der(Some(opened.signer.der().to_vec()));
         match base64::engine::general_purpose::STANDARD.decode(&opened.mic_base64) {
             Ok(digest) => builder.mic(opened.mic_alg, digest),
             Err(_) => builder,
@@ -407,7 +406,7 @@ impl As2Inbound {
         let record = builder
             .disposition(Some(disposition))
             .signal(Signal {
-                bytes: &mdn.bytes,
+                bytes: &mdn.entity.body,
                 message_id: Some(&mdn.message_id),
                 ref_to_message_id: Some(&req.message_id),
                 timestamp: Some(&signed_at),
@@ -442,28 +441,23 @@ impl As2Inbound {
         let builder = self
             .leg_builder(&message_id, &from, &opened)
             .handed_off(handed_off);
-        let (record, signer) = match (
-            builder
-                .clone()
-                .finish_at(AuditOutcome::Accepted, None, handed_off),
-            Certificate::from_der(&opened.signer_der),
-        ) {
-            (Ok(record), Ok(signer)) => (record, signer),
-            _ => {
-                self.abandon(&key, &token).await;
-                return self
-                    .backend_failure(&message_id, "the inbound evidence could not be built");
-            }
+        let Ok(record) = builder
+            .clone()
+            .finish_at(AuditOutcome::Accepted, None, handed_off)
+        else {
+            self.abandon(&key, &token).await;
+            return self.backend_failure(&message_id, "the inbound evidence could not be built");
         };
         let mic = opened.mic();
         let received = Received {
+            dedup_key: key.clone(),
             message_id: message_id.clone(),
             from,
             payload: Payload::new(Bytes::from(opened.content), opened.media_type),
         };
         let answer = run_handler(
             self.handler.clone(),
-            Verified::new(received, signer, record),
+            Verified::new(received, opened.signer, record),
         )
         .await;
         match answer {
@@ -497,14 +491,23 @@ impl As2Inbound {
                     None,
                 )
             }
-            Err(_) => {
+            Err(reject) => {
                 self.abandon(&key, &token).await;
                 let refusal = Refusal::Unexpected;
                 match self
                     .mdn(&req, refusal.disposition(), refusal.text(), None)
                     .await
                 {
-                    Ok(response) => (response, ReceiveOutcome::Rejected, Some(message_id), None),
+                    Ok(response) => (
+                        response,
+                        ReceiveOutcome::Rejected,
+                        Some(message_id),
+                        Some(AsxError::new(
+                            ErrorCode::PolicyViolation,
+                            reject.describe(),
+                            ErrorContext::new("as2_inbound_handler"),
+                        )),
+                    ),
                     Err(err) => self.backend_failure(&message_id, err),
                 }
             }
@@ -592,23 +595,17 @@ impl As2Inbound {
     ) -> Result<IssuedMdn, String> {
         let config = self.client.config();
         let original = format!("<{}>", req.message_id);
-        if [original.as_str(), config.local.id.as_str()]
-            .iter()
-            .any(|v| v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)))
-        {
-            return Err("an MDN field contains CR, LF or NUL".to_string());
-        }
-        let report = super::mdn_report(&config.local.id, &original, disposition, mic, text);
+        let report = super::mdn::mdn_report(&config.local.id, &original, disposition, mic, text)
+            .map_err(|err| err.message)?;
         let signer = config.local.signer_ref().signer.clone();
-        let message_id = super::client::fresh_message_id()
-            .map_err(|err| format!("no Message-ID for the MDN: {err}"))?;
+        let message_id = crate::message_id::fresh();
         let signed_at = config.clock.now();
         let algorithm = super::send_client::signing_algorithm(&config.profile, signer.as_ref());
-        let bytes = super::cms_keys::sign_detached(signer.as_ref(), algorithm, &report, signed_at)
+        let entity = super::cms_keys::sign_detached(signer.as_ref(), algorithm, &report, signed_at)
             .await
             .map_err(|err| format!("the MDN could not be signed: {err}"))?;
         Ok(IssuedMdn {
-            bytes,
+            entity,
             message_id,
             signed_at,
         })
@@ -621,9 +618,7 @@ impl As2Inbound {
         mdn: IssuedMdn,
     ) -> http::Response<Full<Bytes>> {
         let config = self.client.config();
-        let content_type = super::extract_content_type_header(&mdn.bytes)
-            .unwrap_or_else(|| "multipart/signed".to_string());
-        let mut response = with_body(status, &content_type, mdn.bytes);
+        let mut response = with_body(status, &mdn.entity.content_type, mdn.entity.body);
         let headers = response.headers_mut();
         let mut set = |name: &'static str, value: String| {
             if let Ok(value) = http::HeaderValue::from_str(&value) {
@@ -641,35 +636,31 @@ impl As2Inbound {
     }
 }
 
-/// An MDN the library signed: the bytes, the `Message-ID` its response
+/// An MDN the library signed: the entity, the `Message-ID` its response
 /// carries and the CMS `signingTime`.
 struct IssuedMdn {
-    bytes: Vec<u8>,
+    entity: Outgoing,
     message_id: String,
     signed_at: std::time::SystemTime,
 }
 
-/// Whether `value` is an `AS2-Version` this side speaks (RFC 4130 §6.1).
+/// Whether `value` is an `AS2-Version` this side reads. RFC 4130 §6.1: a
+/// receiver must not fail on an absent header, and reads every version from
+/// 1.0 to 1.9 as an extension of 1.0.
 fn supported_version(value: &str) -> bool {
-    matches!(value.trim(), "1.0" | "1.1" | "1.2")
+    matches!(value.as_bytes(), [b'1', b'.', minor] if minor.is_ascii_digit())
 }
 
 const DECRYPTION_FAILED: &str = "decryption failed";
 
-/// What the first step of [`As2Inbound::open`] found.
-enum Unsealed {
-    /// An `EnvelopedData` with its recipient selected; the key operation
-    /// comes next.
-    Enveloped(Box<super::cms_keys::Envelope>),
-    /// Not encrypted (and allowed to be): the entity as received.
-    Plain(Vec<u8>),
-}
+/// The outcome of opening a message; the outer error is an internal failure.
+type OpenResult<T> = crate::core::Result<Result<T, (Refusal, String)>>;
 
 impl As2Inbound {
     /// The encryption requirement, decryption and authentication, in RFC
     /// 4130 order: parse and select the recipient, one `Decrypter::decrypt`,
     /// then the content and the signature. Every decryption failure is the
-    /// same refusal.
+    /// same refusal; see [`authenticate`] for an envelope without a tag.
     async fn open(
         &self,
         session: &SessionContext,
@@ -677,7 +668,7 @@ impl As2Inbound {
         req: &Request,
         body: Bytes,
         view: super::client::ReceiveView,
-    ) -> crate::core::Result<Result<Opened, (Refusal, String)>> {
+    ) -> OpenResult<Opened> {
         let decrypters: Vec<Arc<dyn Decrypter>> = self
             .client
             .config()
@@ -688,202 +679,162 @@ impl As2Inbound {
             .collect();
         let certificates: Vec<Certificate> =
             decrypters.iter().map(|d| d.certificate().clone()).collect();
-        let unsealed = {
-            let session = session.clone();
-            let content_type = req.content_type.clone();
-            let require_encrypted = view.require_encrypted;
-            let algorithms = policy.profile.as2_algorithms();
-            crate::runtime::spawn_crypto("as2_inbound_verify", &session.clone(), move || {
-                let original: Arc<[u8]> = Arc::from(body.as_ref());
-                let entity =
-                    super::body_with_mime_headers(&session, &original, content_type.as_deref());
-                Ok(match detect_smime_format(&entity) {
-                    SmimeFormat::Enveloped => {
-                        super::cms_keys::parse_envelope(&entity, &certificates, algorithms)
-                            .map(|envelope| Unsealed::Enveloped(Box::new(envelope)))
-                            .map_err(|unopened| match unopened {
-                                super::cms_keys::Unopened::Refused(what) => (
-                                    Refusal::InsufficientSecurity,
-                                    format!("the {what} algorithm is not accepted"),
-                                ),
-                                super::cms_keys::Unopened::Failed(_) => {
-                                    (Refusal::DecryptionFailed, DECRYPTION_FAILED.to_string())
-                                }
-                            })
-                    }
-                    // Unencrypted is insufficient.
-                    _ if require_encrypted => Err((
-                        Refusal::InsufficientSecurity,
-                        "the message is not encrypted".to_string(),
-                    )),
-                    _ => Ok(Unsealed::Plain(entity.to_vec())),
-                })
+        let head = req.head.clone();
+        let algorithms = policy.profile.as2_algorithms();
+        let envelope = crate::runtime::spawn_crypto("as2_inbound_verify", session, move || {
+            Ok(match head.entity(&body).layer() {
+                Ok(Layer::Enveloped(cms)) => {
+                    super::cms_keys::parse_envelope(&cms, &certificates, algorithms).map_err(
+                        |unopened| match unopened {
+                            super::cms_keys::Unopened::Refused(what) => (
+                                Refusal::InsufficientSecurity,
+                                format!("the {what} algorithm is not accepted"),
+                            ),
+                            super::cms_keys::Unopened::Failed(_) => {
+                                (Refusal::DecryptionFailed, DECRYPTION_FAILED.to_string())
+                            }
+                        },
+                    )
+                }
+                Ok(_) => Err((
+                    Refusal::InsufficientSecurity,
+                    "the message is not encrypted".to_string(),
+                )),
+                Err(err) => Err((Refusal::Unexpected, err.message)),
             })
-            .await?
+        })
+        .await?;
+        let envelope = match envelope {
+            Ok(envelope) => envelope,
+            Err(refusal) => return Ok(Err(refusal)),
         };
-        match unsealed {
-            Ok(Unsealed::Enveloped(envelope)) => {
-                // The one private-key operation; a failed unwrap continues
-                // with a random CEK.
-                let span = tracing::debug_span!(
-                    target: "asx",
-                    "asx.decrypt",
-                    algorithm = "cms-enveloped-data",
-                    outcome = tracing::field::Empty,
-                );
-                let cek = tracing::Instrument::instrument(
-                    super::cms_keys::unwrap_cek(&envelope, &decrypters),
-                    span.clone(),
-                )
-                .await;
-                self.verify(session, policy, req, view, Sealed(envelope, cek, span))
-                    .await
-            }
-            Ok(Unsealed::Plain(entity)) => {
-                self.verify(session, policy, req, view, Plain(entity)).await
-            }
-            Err(refusal) => Ok(Err(refusal)),
-        }
-    }
-
-    async fn verify(
-        &self,
-        session: &SessionContext,
-        policy: &PartnerPolicy,
-        req: &Request,
-        view: super::client::ReceiveView,
-        content: Content,
-    ) -> crate::core::Result<Result<Opened, (Refusal, String)>> {
-        let session = session.clone();
+        // The one private-key operation; a failed unwrap continues with a
+        // random CEK.
+        let span = tracing::debug_span!(
+            target: "asx",
+            "asx.decrypt",
+            algorithm = "cms-enveloped-data",
+            outcome = tracing::field::Empty,
+        );
+        let cek = tracing::Instrument::instrument(
+            super::cms_keys::unwrap_cek(&envelope, &decrypters),
+            span.clone(),
+        )
+        .await?;
         let policy = policy.clone();
         let mic_algorithm = req.mic_algorithm;
+        let limit = usize::try_from(view.max_decompressed_bytes).unwrap_or(usize::MAX);
+        let session = session.clone();
         crate::runtime::spawn_crypto("as2_inbound_verify", &session.clone(), move || {
-            let decrypted = match content {
-                Plain(entity) => entity,
-                Sealed(envelope, cek, span) => {
-                    let decrypted =
-                        span.in_scope(|| super::cms_keys::decrypt_content(&envelope, &cek));
-                    crate::telemetry::child_outcome(&span, &decrypted);
-                    match decrypted {
-                        Ok(decrypted) => decrypted,
-                        Err(_) => {
-                            return Ok(Err((
-                                Refusal::DecryptionFailed,
-                                DECRYPTION_FAILED.to_string(),
-                            )));
-                        }
-                    }
+            let tagged = envelope.is_authenticated();
+            let decrypted = span.in_scope(|| super::cms_keys::decrypt_content(&envelope, &cek));
+            crate::telemetry::child_outcome(&span, &decrypted);
+            Ok(match decrypted {
+                Ok(entity) => {
+                    authenticate(&session, &policy, &entity, tagged, mic_algorithm, limit)
                 }
-            };
-            Ok(authenticate(
-                &session,
-                &policy,
-                decrypted,
-                mic_algorithm,
-                view.require_signed,
-                usize::try_from(view.max_decompressed_bytes).unwrap_or(usize::MAX),
-            ))
+                Err(_) => Err((Refusal::DecryptionFailed, DECRYPTION_FAILED.to_string())),
+            })
         })
         .await
     }
 }
 
-/// The content after the first step: as received, or still sealed with the
-/// unwrapped CEK.
-enum Content {
-    Plain(Vec<u8>),
-    Sealed(
-        Box<super::cms_keys::Envelope>,
-        zeroize::Zeroizing<Vec<u8>>,
-        tracing::Span,
-    ),
-}
-use Content::{Plain, Sealed};
-
-/// The MIME entity inside an RFC 5402 `CompressedData` (RFC 3274 §1.1: the
-/// compressed content is a MIME entity): its body, transfer-decoded, and its
-/// Content-Type. Content without a MIME header naming the type is refused
-/// rather than guessed at.
-fn compressed_entity(plain: &[u8]) -> Result<(Vec<u8>, String), String> {
-    let refuse = || "the decompressed content is not a MIME entity with a Content-Type".to_string();
-    let entity = mailparse::parse_mail(plain).map_err(|_| refuse())?;
-    let media_type =
-        mailparse::MailHeaderMap::get_first_value(entity.headers.as_slice(), "Content-Type")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(refuse)?;
-    let body = entity.get_body_raw().map_err(|_| refuse())?;
-    Ok((body, media_type))
-}
-
-/// The signing requirement and the signature by a pin of the partner, over the decrypted entity.
+/// The signature by a pin of the partner over the decrypted entity, then the
+/// document inside it.
+///
+/// RFC 5402 §3 lets a sender compress before or after signing, never both.
+/// The MIC covers the signed entity either way (§4.1).
+///
+/// `tagged` says the envelope carried an authentication tag (AES-GCM). Under
+/// AES-CBC anyone can alter or append ciphertext, and an answer that tells
+/// "bad padding" from "bad signature" decrypts the message for them block by
+/// block. There every failure before the signature verifies is the one
+/// `decryption-failed`, and octets after the signed structure are a failure.
 fn authenticate(
     session: &SessionContext,
     policy: &PartnerPolicy,
-    decrypted: Vec<u8>,
+    decrypted: &[u8],
+    tagged: bool,
     mic_algorithm: As2MicAlgorithm,
-    require_signed: bool,
     decompress_limit: usize,
 ) -> Result<Opened, (Refusal, String)> {
-    // Unsigned is insufficient.
-    if !matches!(
-        detect_smime_format(&decrypted),
-        SmimeFormat::MultipartSigned | SmimeFormat::OpaqueSignedData
-    ) {
-        let _ = require_signed;
-        return Err((
+    let unexpected = |err: AsxError| (Refusal::Unexpected, err.message);
+    let decompress = |cms: &[u8]| {
+        super::decompress(cms, decompress_limit)
+            .map_err(|err| (Refusal::DecompressionFailed, err.message))
+    };
+    let unverified = |(refusal, detail): (Refusal, String)| {
+        let refusal = if tagged {
+            refusal
+        } else {
+            Refusal::DecryptionFailed
+        };
+        (refusal, detail)
+    };
+    let mut entity = Entity::parse(decrypted);
+    let mut layer = entity.layer().map_err(unexpected).map_err(unverified)?;
+    let expanded;
+    let compressed_signature = matches!(layer, Layer::Compressed(_));
+    if let Layer::Compressed(cms) = &layer {
+        expanded = decompress(cms).map_err(unverified)?;
+        entity = Entity::parse(&expanded);
+        layer = entity.layer().map_err(unexpected).map_err(unverified)?;
+    }
+    let Layer::Signed(signed) = layer else {
+        return Err(unverified((
             Refusal::InsufficientSecurity,
             "the message is not signed".to_string(),
-        ));
-    }
-    let auth = |detail: String| (Refusal::AuthenticationFailed, detail);
-    let verified = super::verify_signed(session, policy, &decrypted).map_err(|e| {
-        // An algorithm outside the profile's set is insufficient security
-        // (RFC 4130 §7.5.3), decided before any signature operation.
-        if e.code == ErrorCode::PolicyViolation {
-            (Refusal::InsufficientSecurity, e.message)
-        } else {
-            auth(e.message)
-        }
-    })?;
-    let signer_der = verified
-        .signer_der()
-        .map(<[u8]>::to_vec)
-        .ok_or_else(|| auth("no signer certificate".to_string()))?;
-    let pinned = Certificate::from_der(&signer_der)
-        .ok()
-        .is_some_and(|cert| policy.pins.contains(cert.fingerprint()));
-    if !pinned {
-        return Err(auth(
-            "the signer is not a pinned certificate of the partner".to_string(),
-        ));
-    }
-    let entity_type = verified
-        .content_type()
-        .map_err(|err| (Refusal::Unexpected, err.message))?
-        .unwrap_or_default();
-    let compressed = crate::crypto::compression::is_as2_compressed_content_type(&entity_type);
-    let content =
-        super::decode_entity_content(session, &verified, decompress_limit).map_err(|err| {
-            if err.context.stage.contains("decompress") {
-                (Refusal::DecompressionFailed, err.message)
-            } else {
-                (Refusal::Unexpected, err.message)
-            }
-        })?;
-    let (content, media_type) = if compressed {
-        compressed_entity(&content).map_err(|detail| (Refusal::DecompressionFailed, detail))?
-    } else if entity_type.trim().is_empty() {
-        (content.to_vec(), "application/octet-stream".to_string())
-    } else {
-        (content.to_vec(), entity_type.trim().to_string())
+        )));
     };
-    let (mic_base64, mic_alg) = compute_mic(verified.entity(), mic_algorithm);
+    if !tagged && entity.has_trailer(&signed).unwrap_or(true) {
+        return Err(unverified((
+            Refusal::AuthenticationFailed,
+            "octets follow the signed structure".to_string(),
+        )));
+    }
+    let verified = super::verify_signed(session, policy, &entity, &signed)
+        .map_err(|e| {
+            // An algorithm outside the profile's set is insufficient security
+            // (RFC 4130 §7.5.3), decided before any signature operation.
+            if e.code == ErrorCode::PolicyViolation {
+                (Refusal::InsufficientSecurity, e.message)
+            } else {
+                (Refusal::AuthenticationFailed, e.message)
+            }
+        })
+        .map_err(unverified)?;
+    let (mic_base64, mic_alg) = compute_mic(&verified.entity, mic_algorithm);
+
+    let mut document = Entity::parse(&verified.entity);
+    let inner;
+    if let Layer::Compressed(cms) = document.layer().map_err(unexpected)? {
+        if compressed_signature {
+            return Err((
+                Refusal::DecompressionFailed,
+                "the message is compressed both before and after signing".to_string(),
+            ));
+        }
+        inner = decompress(&cms)?;
+        document = Entity::parse(&inner);
+        // RFC 3274 §1.1: the compressed content is a MIME entity. Without a
+        // header naming its type it is refused rather than guessed at.
+        if !matches!(document.content_type(), Ok(Some(_))) {
+            return Err((
+                Refusal::DecompressionFailed,
+                "the decompressed content is not a MIME entity with a Content-Type".to_string(),
+            ));
+        }
+    }
     Ok(Opened {
-        content,
-        media_type,
-        signer_der,
-        signer_path: verified.signer_path().to_vec(),
+        content: document.decoded().map_err(unexpected)?.into_owned(),
+        media_type: document
+            .content_type()
+            .map_err(unexpected)?
+            .unwrap_or("application/octet-stream")
+            .to_string(),
+        signer: verified.signer.clone(),
+        signer_path: verified.signer_path.clone(),
         mic_base64,
         mic_alg,
     })

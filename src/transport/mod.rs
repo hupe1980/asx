@@ -6,4 +6,6 @@ pub(crate) mod connector;
 #[cfg(feature = "http-client")]
 pub(crate) mod egress;
 #[cfg(feature = "http-client")]
+pub(crate) mod ldap;
+#[cfg(feature = "http-client")]
 pub(crate) mod tls;

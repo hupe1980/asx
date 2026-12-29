@@ -1,5 +1,5 @@
 //! The crate's receiver for phase4's pushes: `As4::inbound` mounted on a
-//! local axum listener exactly as `examples/as4_receive_axum.rs` does, plus a
+//! local axum listener as `examples/as4_receive_axum.rs` does, plus a
 //! `/capture` route that stores a request (for the tampered replays).
 
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use bytes::Bytes;
 use http_body_util::BodyExt as _;
 use tower::ServiceExt as _;
 
+use super::http::{Tamper, apply_tamper};
 use super::{HarnessError, sha256_hex};
 
 /// One handler call.
@@ -20,10 +21,27 @@ pub struct Delivered {
     pub from: String,
     pub service: String,
     pub action: String,
+    pub service_type: Option<String>,
+    pub roles: (String, String),
+    pub conversation_id: String,
+    pub in_reply_to: Option<String>,
+    pub original_sender: Option<String>,
+    pub final_recipient: Option<String>,
+    /// (name, type, value)
+    pub properties: Vec<(String, Option<String>, String)>,
     /// SHA-256 of the signer certificate's DER (`Verified::signer`).
     pub signer_sha256: String,
     /// SHA-256 of each delivered (decrypted, decompressed) payload.
     pub payload_sha256: Vec<String>,
+}
+
+/// What happens to the messages phase4 pushes to `/as4`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Damaged on the way.
+    Tampered(Tamper),
+    /// Refused by the application, which may take it later.
+    Rejected,
 }
 
 /// A request phase4 sent to `/capture`.
@@ -71,6 +89,7 @@ pub struct CrateInbound {
     port: u16,
     delivered: Arc<Mutex<Vec<Delivered>>>,
     captured: Arc<Mutex<Vec<Captured>>>,
+    fault: Arc<Mutex<Option<Fault>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -87,15 +106,31 @@ impl CrateInbound {
     pub async fn start(as4: &As4) -> Result<CrateInbound, HarnessError> {
         let delivered: Arc<Mutex<Vec<Delivered>>> = Arc::default();
         let captured: Arc<Mutex<Vec<Captured>>> = Arc::default();
+        let fault: Arc<Mutex<Option<Fault>>> = Arc::default();
         let record = delivered.clone();
+        let rejecting = fault.clone();
         let handler = move |msg: Verified<UserMessage>| {
             let record = record.clone();
+            let reject = *rejecting.lock().unwrap() == Some(Fault::Rejected);
             async move {
+                if reject {
+                    return Err(Reject::new(std::io::Error::other("not now")));
+                }
                 let entry = Delivered {
                     message_id: msg.message_id().to_string(),
                     from: msg.from().to_string(),
                     service: msg.service().to_string(),
                     action: msg.action().to_string(),
+                    service_type: msg.service_type().map(str::to_owned),
+                    roles: (msg.from_role().into(), msg.to_role().into()),
+                    conversation_id: msg.conversation_id().to_owned(),
+                    in_reply_to: msg.in_reply_to().map(str::to_owned),
+                    original_sender: msg.original_sender().map(str::to_owned),
+                    final_recipient: msg.final_recipient().map(str::to_owned),
+                    properties: msg
+                        .properties()
+                        .map(|(n, t, v)| (n.into(), t.map(str::to_owned), v.into()))
+                        .collect(),
                     signer_sha256: sha256_hex(msg.signer().der()),
                     payload_sha256: msg
                         .payloads()
@@ -109,8 +144,28 @@ impl CrateInbound {
         };
         let inbound = as4.inbound(MemoryDedup::default(), handler);
         let store = captured.clone();
+        let (receiver, in_transit) = (inbound.clone(), fault.clone());
         let app = axum::Router::new()
-            .route_service("/as4", inbound.clone())
+            .route(
+                "/as4",
+                axum::routing::post(move |headers: http::HeaderMap, body: Bytes| {
+                    let (receiver, fault) = (receiver.clone(), *in_transit.lock().unwrap());
+                    async move {
+                        let mut body = body.to_vec();
+                        if let Some(Fault::Tampered(tamper)) = fault {
+                            apply_tamper(&mut body, tamper).expect("a place to tamper");
+                        }
+                        let mut request = http::Request::post("/as4")
+                            .body(http_body_util::Full::new(Bytes::from(body)))
+                            .expect("request");
+                        *request.headers_mut() = headers;
+                        receiver
+                            .oneshot(request)
+                            .await
+                            .unwrap_or_else(|never| match never {})
+                    }
+                }),
+            )
             .route(
                 "/capture",
                 axum::routing::post(move |headers: http::HeaderMap, body: Bytes| {
@@ -136,8 +191,14 @@ impl CrateInbound {
             port,
             delivered,
             captured,
+            fault,
             task,
         })
+    }
+
+    /// From now on `fault` happens to every message; `None` ends it.
+    pub fn fault(&self, fault: Option<Fault>) {
+        *self.fault.lock().unwrap() = fault;
     }
 
     /// The URL phase4 pushes to from inside the container.

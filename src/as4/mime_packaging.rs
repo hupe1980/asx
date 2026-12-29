@@ -1,17 +1,6 @@
-//! MIME multipart/related attachment support for AS4 messages.
-//!
-//! This module provides utilities for packaging AS4 payloads as MIME multipart/related
-//! attachments with Content-ID references, conforming to the **OpenPeppol AS4 Profile v2.0**
-//! and **CEF eDelivery AS4 profile**.
-//!
-//! ## Background
-//!
-//! AS4 payloads are transmitted as MIME multipart/related parts (SwA
-//! packaging): the root part carries the SOAP envelope with an **empty**
-//! `<soap:Body>`, and each payload part is referenced from the signed
-//! `eb:PartInfo href="cid:…"` entries in the `eb:Messaging` header.
-//!
-//! ### Example MIME Structure
+//! SwA packaging of AS4 messages: the root part carries the SOAP envelope with
+//! an **empty** `<soap:Body>`, and each payload part is referenced by a signed
+//! `eb:PartInfo href="cid:…"`.
 //!
 //! ```text
 //! Content-Type: multipart/related; boundary="----boundary123"; type="application/soap+xml"
@@ -39,13 +28,6 @@
 //! [binary payload data]
 //! ------boundary123--
 //! ```
-//!
-//! ## Architecture
-//!
-//! The module provides:
-//! - `MimePackage`: A builder for constructing MIME multipart/related messages
-//! - `MimeAttachment`: Represents a single attachment within the package
-//! - Helpers for generating stable Content-ID values from payloads
 
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result};
 use std::fmt;
@@ -198,7 +180,7 @@ pub(crate) struct MimeAttachment {
     pub transfer_encoding: String,
 
     /// Attachment body (binary or XML).
-    pub body: Vec<u8>,
+    pub body: bytes::Bytes,
 
     /// Optional Content-Disposition header value.
     pub disposition: Option<String>,
@@ -215,7 +197,7 @@ impl MimeAttachment {
     pub(crate) fn new(
         content_id: impl Into<String>,
         content_type: impl Into<String>,
-        body: impl Into<Vec<u8>>,
+        body: impl Into<bytes::Bytes>,
         transfer_encoding: impl Into<String>,
     ) -> Self {
         Self {

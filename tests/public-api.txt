@@ -9,6 +9,7 @@ pub async fn asx::as2::As2::send_async_mdn(&self, asx::as2::Message, &str) -> as
 pub async fn asx::as2::As2::verify_async_mdn(&self, http::request::Request<bytes::bytes::Bytes>, &asx::as2::PendingMdn) -> asx::Result<asx::Verified<asx::Receipt>>
 pub struct asx::as2::Message
 impl asx::as2::Message
+pub fn asx::as2::Message::id(&self) -> &str
 pub fn asx::as2::Message::message_id(self, impl core::convert::Into<alloc::string::String>) -> asx::as2::Message
 pub fn asx::as2::Message::to(&asx::Partner, asx::Payload) -> asx::as2::Message
 pub struct asx::as2::PendingMdn
@@ -17,6 +18,7 @@ pub fn asx::as2::PendingMdn::lookup_key(&http::request::Request<bytes::bytes::By
 pub fn asx::as2::PendingMdn::message_id(&self) -> &str
 pub struct asx::as2::Received
 impl asx::as2::Received
+pub fn asx::as2::Received::dedup_key(&self) -> &str
 pub fn asx::as2::Received::from(&self) -> &str
 pub fn asx::as2::Received::message_id(&self) -> &str
 pub fn asx::as2::Received::payload(&self) -> &asx::Payload
@@ -33,26 +35,49 @@ pub struct asx::as4::Message
 impl asx::as4::Message
 pub fn asx::as4::Message::action(self, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
 pub fn asx::as4::Message::conversation_id(self, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
+pub fn asx::as4::Message::four_corner(self, impl core::convert::AsRef<str>, impl core::convert::AsRef<str>) -> asx::as4::Message
+pub fn asx::as4::Message::id(&self) -> &str
+pub fn asx::as4::Message::in_reply_to(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
 pub fn asx::as4::Message::message_id(self, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
 pub fn asx::as4::Message::path_switch(&asx::Partner, asx::as4::PathSwitch) -> asx::as4::Message
 pub fn asx::as4::Message::payload(self, asx::Payload) -> asx::as4::Message
 pub fn asx::as4::Message::ping(&asx::Partner) -> asx::as4::Message
+pub fn asx::as4::Message::property(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
+pub fn asx::as4::Message::roles(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
 pub fn asx::as4::Message::service(self, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
+pub fn asx::as4::Message::service_type(self, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
 pub fn asx::as4::Message::timestamp(self, std::time::SystemTime) -> asx::as4::Message
 pub fn asx::as4::Message::to(&asx::Partner) -> asx::as4::Message
+pub fn asx::as4::Message::typed_property(self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> asx::as4::Message
 pub struct asx::as4::UserMessage
 impl asx::as4::UserMessage
 pub fn asx::as4::UserMessage::action(&self) -> &str
 pub fn asx::as4::UserMessage::conversation_id(&self) -> &str
+pub fn asx::as4::UserMessage::dedup_key(&self) -> &str
+pub fn asx::as4::UserMessage::final_recipient(&self) -> core::option::Option<&str>
 pub fn asx::as4::UserMessage::from(&self) -> &str
+pub fn asx::as4::UserMessage::from_role(&self) -> &str
+pub fn asx::as4::UserMessage::in_reply_to(&self) -> core::option::Option<&str>
 pub fn asx::as4::UserMessage::message_id(&self) -> &str
+pub fn asx::as4::UserMessage::original_sender(&self) -> core::option::Option<&str>
 pub fn asx::as4::UserMessage::path_switch(&self) -> core::option::Option<asx::as4::PathSwitch>
 pub fn asx::as4::UserMessage::payloads(&self) -> &[asx::Payload]
+pub fn asx::as4::UserMessage::properties(&self) -> impl core::iter::traits::iterator::Iterator<Item = (&str, core::option::Option<&str>, &str)>
 pub fn asx::as4::UserMessage::service(&self) -> &str
+pub fn asx::as4::UserMessage::service_type(&self) -> core::option::Option<&str>
+pub fn asx::as4::UserMessage::to_role(&self) -> &str
 pub mod asx::peppol
 pub enum asx::peppol::Network
 pub asx::peppol::Network::Production
 pub asx::peppol::Network::Test
+pub struct asx::peppol::Envelope
+impl asx::peppol::Envelope
+pub fn asx::peppol::Envelope::document_type(&self) -> &str
+pub fn asx::peppol::Envelope::message_to(&self, &asx::Partner) -> asx::as4::Message
+pub fn asx::peppol::Envelope::parse(impl core::convert::Into<bytes::bytes::Bytes>) -> asx::Result<asx::peppol::Envelope>
+pub fn asx::peppol::Envelope::process(&self) -> &str
+pub fn asx::peppol::Envelope::receiver(&self) -> &str
+pub fn asx::peppol::Envelope::sender(&self) -> &str
 pub struct asx::peppol::Mls
 impl asx::peppol::Mls
 pub fn asx::peppol::Mls::always_send(&self) -> bool
@@ -61,8 +86,9 @@ pub fn asx::peppol::Mls::fallback_receiver(&self) -> &str
 pub fn asx::peppol::Mls::receiver(&self) -> &str
 pub struct asx::peppol::Smp
 impl asx::peppol::Smp
-pub async fn asx::peppol::Smp::lookup(&self, &str, &str, &str) -> asx::Result<asx::Partner>
-pub fn asx::peppol::Smp::new(impl asx::HttpClient, asx::peppol::Network) -> asx::peppol::Smp
+pub fn asx::peppol::Smp::http_client(self, impl asx::HttpClient) -> asx::peppol::Smp
+pub async fn asx::peppol::Smp::lookup(&self, &str, &str, &str) -> asx::Result<core::option::Option<asx::Partner>>
+pub fn asx::peppol::Smp::new(asx::peppol::Network) -> asx::Result<asx::peppol::Smp>
 pub const asx::peppol::MLS_DOCUMENT_TYPE: &str
 pub const asx::peppol::MLS_PROCESS: &str
 pub fn asx::peppol::ap_anchor(asx::peppol::Network) -> asx::Certificate
@@ -82,6 +108,13 @@ pub enum asx::Claim
 pub asx::Claim::Claimed(asx::ClaimToken)
 pub asx::Claim::Duplicate
 pub asx::Claim::InFlight
+#[non_exhaustive] pub enum asx::DecryptError
+pub asx::DecryptError::Failed(alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>)
+pub asx::DecryptError::Unavailable(alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>)
+impl core::error::Error for asx::DecryptError
+pub fn asx::DecryptError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Display for asx::DecryptError
+pub fn asx::DecryptError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum asx::Direction
 pub asx::Direction::Inbound
 pub asx::Direction::Outbound
@@ -140,8 +173,11 @@ pub fn asx::Builder<C>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::
 pub struct asx::Certificate(_)
 impl asx::Certificate
 pub fn asx::Certificate::der(&self) -> &[u8]
+pub fn asx::Certificate::from_der(&[u8]) -> asx::Result<asx::Certificate>
 pub fn asx::Certificate::from_pem(&[u8]) -> asx::Result<asx::Certificate>
+pub fn asx::Certificate::not_after(&self) -> std::time::SystemTime
 pub fn asx::Certificate::same_key(&self, &asx::Certificate) -> bool
+pub fn asx::Certificate::sha256(&self) -> &str
 impl core::cmp::Eq for asx::Certificate
 impl core::cmp::PartialEq for asx::Certificate
 pub fn asx::Certificate::eq(&self, &Self) -> bool
@@ -178,7 +214,7 @@ impl asx::KeyPair
 pub fn asx::KeyPair::from_pem(&[u8], &[u8]) -> asx::Result<asx::KeyPair>
 impl asx::Decrypter for asx::KeyPair
 pub fn asx::KeyPair::certificate(&self) -> &asx::Certificate
-pub fn asx::KeyPair::decrypt<'a>(&'a self, asx::KeyOp<'a>) -> asx::BoxFuture<'a, core::result::Result<zeroize::Zeroizing<alloc::vec::Vec<u8>>, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>
+pub fn asx::KeyPair::decrypt<'a>(&'a self, asx::KeyOp<'a>) -> asx::BoxFuture<'a, core::result::Result<zeroize::Zeroizing<alloc::vec::Vec<u8>>, asx::DecryptError>>
 impl asx::Signer for asx::KeyPair
 pub fn asx::KeyPair::certificate_chain(&self) -> &[asx::Certificate]
 pub fn asx::KeyPair::sign<'a>(&'a self, asx::SignatureAlgorithm, &'a [u8]) -> asx::BoxFuture<'a, core::result::Result<alloc::vec::Vec<u8>, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>
@@ -198,6 +234,7 @@ pub fn asx::MemoryDedup::accept<'a>(&'a self, &'a str, &'a asx::ClaimToken) -> a
 pub fn asx::MemoryDedup::claim<'a>(&'a self, &'a str) -> asx::BoxFuture<'a, core::result::Result<asx::Claim, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>
 pub struct asx::Partner(_)
 impl asx::Partner
+pub fn asx::Partner::agreement(self, impl core::convert::Into<alloc::string::String>) -> asx::Partner
 pub fn asx::Partner::encryption_cert(self, asx::Certificate) -> asx::Partner
 pub fn asx::Partner::endpoint(self, impl core::convert::AsRef<str>) -> asx::Partner
 pub fn asx::Partner::new(impl core::convert::Into<alloc::string::String>) -> asx::Partner
@@ -218,7 +255,7 @@ impl asx::Profile
 pub fn asx::Profile::as2() -> asx::Profile
 pub fn asx::Profile::bdew() -> asx::Profile
 pub fn asx::Profile::bdew_as2() -> asx::Profile
-pub fn asx::Profile::edelivery_1_15() -> asx::Profile
+pub fn asx::Profile::edelivery() -> asx::Profile
 pub fn asx::Profile::entsog() -> asx::Profile
 pub fn asx::Profile::max_message_bytes(self, u64) -> asx::Profile
 pub fn asx::Profile::peppol() -> asx::Profile
@@ -258,10 +295,10 @@ pub fn alloc::rcs::arc::Arc<T>::durability(&self) -> asx::AuditDurability
 pub fn alloc::rcs::arc::Arc<T>::record<'a>(&'a self, &'a asx::AuditRecord) -> asx::BoxFuture<'a, core::result::Result<(), alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>
 pub trait asx::Decrypter: core::marker::Send + core::marker::Sync + core::fmt::Debug + 'static
 pub fn asx::Decrypter::certificate(&self) -> &asx::Certificate
-pub fn asx::Decrypter::decrypt<'a>(&'a self, asx::KeyOp<'a>) -> asx::BoxFuture<'a, core::result::Result<zeroize::Zeroizing<alloc::vec::Vec<u8>>, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>
+pub fn asx::Decrypter::decrypt<'a>(&'a self, asx::KeyOp<'a>) -> asx::BoxFuture<'a, core::result::Result<zeroize::Zeroizing<alloc::vec::Vec<u8>>, asx::DecryptError>>
 impl asx::Decrypter for asx::KeyPair
 pub fn asx::KeyPair::certificate(&self) -> &asx::Certificate
-pub fn asx::KeyPair::decrypt<'a>(&'a self, asx::KeyOp<'a>) -> asx::BoxFuture<'a, core::result::Result<zeroize::Zeroizing<alloc::vec::Vec<u8>>, alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>
+pub fn asx::KeyPair::decrypt<'a>(&'a self, asx::KeyOp<'a>) -> asx::BoxFuture<'a, core::result::Result<zeroize::Zeroizing<alloc::vec::Vec<u8>>, asx::DecryptError>>
 pub trait asx::DedupStore: core::marker::Send + core::marker::Sync + core::fmt::Debug + 'static
 pub fn asx::DedupStore::abandon<'a>(&'a self, &'a str, &'a asx::ClaimToken) -> asx::BoxFuture<'a, core::result::Result<(), alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>
 pub fn asx::DedupStore::accept<'a>(&'a self, &'a str, &'a asx::ClaimToken) -> asx::BoxFuture<'a, core::result::Result<(), alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync)>>>

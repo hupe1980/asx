@@ -6,8 +6,8 @@
 //!    reference digest, writes `ds:SignedInfo` with [`XmlOut`] and
 //!    canonicalizes it (the bytes that are signed are the canonical form of
 //!    the bytes that are emitted, so the two cannot diverge);
-//! 2. [`SigningKeyProvider::sign`] — the only private-key operation: RSA
-//!    PKCS #1 v1.5 octets, ECDSA as ASN.1 DER;
+//! 2. the key: the caller's [`Signer`](crate::Signer), RSA PKCS #1 v1.5
+//!    octets or ECDSA as ASN.1 DER;
 //! 3. [`finish_signature`] — pure: converts the raw value to its wire form
 //!    (ECDSA `r ‖ s`, XMLDSig 1.1 §6.4.3) and writes `ds:Signature` /
 //!    `ds:KeyInfo`.
@@ -17,6 +17,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use openssl::pkey::{PKey, Private};
 use std::collections::{BTreeMap, HashMap};
 
 use super::canonicalize::{
@@ -28,35 +29,65 @@ use super::{
     WsSecOutboundKeyInfoProfile,
 };
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result};
+use crate::crypto::alg::SignatureAlgorithm;
 use crate::crypto::alg::{KeyFamily, TransformAlg};
-use crate::crypto::signing::{PemSigningKeyProvider, SignatureAlgorithm, SigningKeyProvider};
 use crate::xml::{self, XmlFragment, XmlLimits, XmlOut, ns};
 
 const STAGE: &str = "wssec_generate_signature";
 
 /// The digest of every `ds:Reference` — same-document and `cid:` alike —
-/// whatever the signature method's hash (eDelivery AS4 1.15 §3.2.6,
+/// whatever the signature method's hash (eDelivery AS4 1.16 §3.2.6,
 /// BDEW AS4-Profil 1.2 Kap. 2.2.6.2.1). One value feeds the computation and the
 /// declaration, so they cannot disagree.
 pub(crate) const REFERENCE_DIGEST: WsSecDigestMethod = WsSecDigestMethod::Sha256;
 
-/// Generate an XML Signature `<ds:Signature>` element for the given
-/// same-document `reference_uris` within `envelope_xml`, using the key's
-/// default algorithm (`rsa-sha256` or `ecdsa-sha256`) with Exclusive C14N.
-///
-/// Every `ds:Reference` is digested with, and declares, SHA-256. An ECDSA
-/// `ds:SignatureValue` is emitted as XMLDSig 1.1 `r ‖ s` (64 octets on
-/// P-256 and brainpoolP256r1, 96 on P-384, 132 on P-521).
-///
-/// # Cancel Safety
-///
-/// This function is **synchronous** and not cancel-safe.  When invoked from a
-/// `tokio::task::spawn_blocking` closure, cancelling the outer Tokio task does
-/// **not** interrupt the blocking thread — OpenSSL signing and C14N serialization
-/// run to completion regardless of task cancellation.
-///
-/// Do not call this function directly from an async context; always dispatch via
-/// `tokio::task::spawn_blocking` or an equivalent executor thread.
+/// An in-memory signer from PEM: the key, its certificate (DER) and the
+/// algorithm its type implies.
+pub(crate) fn pem_signer(
+    key_pem: &[u8],
+    cert_pem: &[u8],
+) -> Result<(PKey<Private>, Vec<u8>, SignatureAlgorithm)> {
+    let refuse = |what: &str| {
+        AsxError::new(
+            ErrorCode::SecurityVerificationFailed,
+            what,
+            ErrorContext::new(STAGE),
+        )
+    };
+    let key = PKey::private_key_from_pem(key_pem)
+        .map_err(|_| refuse("signing key PEM is not a valid private key (RSA or EC)"))?;
+    let cert = openssl::x509::X509::from_pem(cert_pem)
+        .and_then(|cert| cert.to_der())
+        .map_err(|_| refuse("signing certificate PEM is not a valid X.509 certificate"))?;
+    let algorithm = match key.id() {
+        openssl::pkey::Id::RSA => SignatureAlgorithm::RsaSha256,
+        openssl::pkey::Id::EC => SignatureAlgorithm::EcdsaSha256,
+        _ => return Err(refuse("signing key type is not supported (use RSA or EC)")),
+    };
+    Ok((key, cert, algorithm))
+}
+
+/// What a key store returns for `data`: RSA PKCS #1 v1.5 octets, ECDSA as
+/// ASN.1 DER.
+pub(crate) fn sign_with(
+    key: &PKey<Private>,
+    algorithm: SignatureAlgorithm,
+    data: &[u8],
+) -> Result<Vec<u8>> {
+    openssl::sign::Signer::new(algorithm.message_digest(), key)
+        .and_then(|mut signer| signer.sign_oneshot_to_vec(data))
+        .map_err(|_| {
+            AsxError::new(
+                ErrorCode::SecurityVerificationFailed,
+                "the XMLDSig signing operation failed",
+                ErrorContext::new(STAGE),
+            )
+        })
+}
+
+/// Sign same-document references of `envelope_xml` with a PEM key. For the
+/// vector and property suites, like
+/// [`generate_xmlsig_signature_with_external_references`].
 pub fn generate_xmlsig_signature(
     envelope_xml: &str,
     reference_uris: &[&str],
@@ -64,20 +95,19 @@ pub fn generate_xmlsig_signature(
     signing_cert_pem: &[u8],
     key_info_profile: WsSecOutboundKeyInfoProfile,
 ) -> Result<String> {
-    require_references(reference_uris)?;
-    let provider = PemSigningKeyProvider::from_pem(signing_key_pem, signing_cert_pem)?;
-    generate_xmlsig_signature_with_provider(
+    generate_xmlsig_signature_with_external_references(
         envelope_xml,
         reference_uris,
         &[],
-        &provider,
+        signing_key_pem,
+        signing_cert_pem,
         key_info_profile,
     )
 }
 
-/// Generate XMLDSig with external reference bodies, e.g. MIME `cid:`
-/// attachments (`(uri, digest input)` pairs). Encoding and digests as for
-/// [`generate_xmlsig_signature`].
+/// `ds:Signature` over `reference_uris`, where the digest input of a `cid:`
+/// reference is in `external_references`: *prepare*, sign and *finish* as
+/// the send path does, with a PEM key in the middle.
 pub fn generate_xmlsig_signature_with_external_references(
     envelope_xml: &str,
     reference_uris: &[&str],
@@ -86,61 +116,12 @@ pub fn generate_xmlsig_signature_with_external_references(
     signing_cert_pem: &[u8],
     key_info_profile: WsSecOutboundKeyInfoProfile,
 ) -> Result<String> {
-    let provider = PemSigningKeyProvider::from_pem(signing_key_pem, signing_cert_pem)?;
-    generate_xmlsig_signature_with_provider(
-        envelope_xml,
-        reference_uris,
-        external_references,
-        &provider,
-        key_info_profile,
-    )
-}
-
-/// [`generate_xmlsig_signature_with_external_references`] for a key and
-/// certificate that are already parsed (no PEM parsing on hot paths).
-pub fn generate_xmlsig_signature_with_external_references_preparsed(
-    envelope_xml: &str,
-    reference_uris: &[&str],
-    external_references: &[(&str, &[u8])],
-    signing_key: &openssl::pkey::PKeyRef<openssl::pkey::Private>,
-    signing_cert: &openssl::x509::X509Ref,
-    key_info_profile: WsSecOutboundKeyInfoProfile,
-) -> Result<String> {
-    let provider =
-        PemSigningKeyProvider::from_parts(signing_key.to_owned(), signing_cert.to_owned())?;
-    generate_xmlsig_signature_with_provider(
-        envelope_xml,
-        reference_uris,
-        external_references,
-        &provider,
-        key_info_profile,
-    )
-}
-
-/// Generate XMLDSig through a [`SigningKeyProvider`] (HSM / cloud KMS).
-pub(crate) fn generate_xmlsig_signature_with_provider(
-    envelope_xml: &str,
-    reference_uris: &[&str],
-    external_references: &[(&str, &[u8])],
-    provider: &dyn SigningKeyProvider,
-    key_info_profile: WsSecOutboundKeyInfoProfile,
-) -> Result<String> {
-    let algorithm = provider.preferred_algorithm();
-    let span = tracing::debug_span!(
-        target: "asx",
-        "asx.sign",
-        algorithm = algorithm.algorithm_uri(),
-        reference_count = reference_uris.len() + external_references.len(),
-    );
-    span.in_scope(|| {
-        require_references(reference_uris)?;
-        let doc = xml::parse(envelope_xml, XmlLimits::ENVELOPE, STAGE)?;
-        let prepared = prepare_signed_info(&doc, reference_uris, external_references, algorithm)?;
-        let raw_signature = provider.sign(&prepared.canonical_signed_info, algorithm)?;
-        let cert_der = provider.certificate_der()?;
-        finish_signature(prepared, raw_signature, &cert_der, key_info_profile)
-            .map(XmlFragment::into_string)
-    })
+    require_references(reference_uris)?;
+    let (key, cert, algorithm) = pem_signer(signing_key_pem, signing_cert_pem)?;
+    let prepared =
+        prepare_envelope_signature(envelope_xml, reference_uris, external_references, algorithm)?;
+    let raw = sign_with(&key, algorithm, &prepared.canonical_signed_info)?;
+    finish_signature(prepared, raw, &cert, key_info_profile).map(XmlFragment::into_string)
 }
 
 /// Parse the envelope as it will be sent and prepare its `SignedInfo` under
@@ -368,7 +349,7 @@ pub(crate) fn finish_signature(
     match key_info {
         // WSS 1.1.1 §7.7: KeyInfo in a WS-Security header carries a
         // SecurityTokenReference to the `wsse:BinarySecurityToken` that
-        // `WsSecurityHeaderBuilder` emits; WSS4J-based receivers reject a bare
+        // the header carries; WSS4J-based receivers reject a bare
         // ds:X509Data with UNSUPPORTED_SECURITY_TOKEN.
         WsSecOutboundKeyInfoProfile::BinarySecurityTokenX509v3 => {
             write_token_reference(&mut out, "#X509Token", ns::WSSE_X509V3_VALUE_TYPE)?;
@@ -447,6 +428,7 @@ fn rsa_key_value(cert_der: &[u8]) -> Option<(String, String)> {
 mod tests {
     use super::super::canonicalize::is_ds_element;
     use super::*;
+    use crate::xml::NodeExt as _;
 
     fn reference(uri: &str) -> PreparedReference {
         PreparedReference {
@@ -507,23 +489,6 @@ mod tests {
         assert!(err.message.contains("at least one ds:Reference"));
     }
 
-    /// A provider whose method hash is SHA-384: the reference digest must not
-    /// follow it.
-    #[derive(Debug)]
-    struct Sha384Provider(PemSigningKeyProvider);
-
-    impl SigningKeyProvider for Sha384Provider {
-        fn sign(&self, data: &[u8], algorithm: SignatureAlgorithm) -> Result<Vec<u8>> {
-            self.0.sign(data, algorithm)
-        }
-        fn certificate_der(&self) -> Result<Vec<u8>> {
-            self.0.certificate_der()
-        }
-        fn preferred_algorithm(&self) -> SignatureAlgorithm {
-            SignatureAlgorithm::RsaSha384
-        }
-    }
-
     pub(super) const SECURED_ENVELOPE: &str = concat!(
         r#"<S:Envelope xmlns:S="http://www.w3.org/2003/05/soap-envelope" "#,
         r#"xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" "#,
@@ -543,18 +508,22 @@ mod tests {
     #[test]
     fn cid_digest_matches_declared_method() {
         use crate::crypto::wssec::{WsSecVerifyOptions, verify_enveloped_signature};
-        let (cert_pem, key_pem) = crate::test_support::self_signed_rsa("asx-sha384-provider");
-        let provider =
-            Sha384Provider(PemSigningKeyProvider::from_pem(&key_pem, &cert_pem).unwrap());
+        let (cert_pem, key_pem) = crate::test_support::self_signed_rsa("asx-sha384-method");
+        let (key, cert, _) = pem_signer(&key_pem, &cert_pem).unwrap();
+        let sha384 = SignatureAlgorithm::RsaSha384;
         let payload: &[u8] = b"attachment octets";
-        let signature = generate_xmlsig_signature_with_provider(
+        let prepared = prepare_envelope_signature(
             SECURED_ENVELOPE,
             &["#body", "cid:part@asx.test"],
             &[("cid:part@asx.test", payload)],
-            &provider,
-            WsSecOutboundKeyInfoProfile::X509DataOnly,
+            sha384,
         )
         .unwrap();
+        let raw = sign_with(&key, sha384, &prepared.canonical_signed_info).unwrap();
+        let key_info = WsSecOutboundKeyInfoProfile::X509DataOnly;
+        let signature = finish_signature(prepared, raw, &cert, key_info)
+            .unwrap()
+            .into_string();
         assert!(signature.contains("xmldsig-more#rsa-sha384"));
 
         let doc = roxmltree::Document::parse(&signature).unwrap();
@@ -563,13 +532,13 @@ mod tests {
             .filter(|n| n.is_element() && is_ds_element(*n, "DigestMethod"))
         {
             assert_eq!(
-                method.attribute("Algorithm"),
+                method.plain("Algorithm"),
                 Some(WsSecDigestMethod::Sha256.algorithm_uri())
             );
         }
         let cid_value = doc
             .descendants()
-            .find(|n| n.is_element() && n.attribute("URI") == Some("cid:part@asx.test"))
+            .find(|n| n.is_element() && n.plain("URI") == Some("cid:part@asx.test"))
             .and_then(|r| {
                 r.children()
                     .find(|c| c.is_element() && is_ds_element(*c, "DigestValue"))
@@ -590,65 +559,27 @@ mod tests {
         .expect("the signature verifies with its attachment");
     }
 
-    /// Counts calls into the key seam and can hand back `r ‖ s` instead of
-    /// the DER the provider contract requires.
-    #[derive(Debug)]
-    struct CountingProvider {
-        inner: PemSigningKeyProvider,
-        calls: std::sync::atomic::AtomicUsize,
-        raw_r_concat_s: bool,
-    }
-
-    impl SigningKeyProvider for CountingProvider {
-        fn sign(&self, data: &[u8], algorithm: SignatureAlgorithm) -> Result<Vec<u8>> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let der = self.inner.sign(data, algorithm)?;
-            if !self.raw_r_concat_s {
-                return Ok(der);
-            }
-            let sig = openssl::ecdsa::EcdsaSig::from_der(&der).unwrap();
-            let mut raw = sig.r().to_vec_padded(32).unwrap();
-            raw.extend(sig.s().to_vec_padded(32).unwrap());
-            Ok(raw)
-        }
-        fn certificate_der(&self) -> Result<Vec<u8>> {
-            self.inner.certificate_der()
-        }
-        fn preferred_algorithm(&self) -> SignatureAlgorithm {
-            SignatureAlgorithm::EcdsaSha256
-        }
-    }
-
-    fn bp256_provider(raw_r_concat_s: bool) -> CountingProvider {
+    fn bp256() -> (Vec<u8>, Vec<u8>) {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/wssec/ecdsa/");
-        let key = std::fs::read(format!("{dir}bp256.key.pem")).unwrap();
-        let cert = std::fs::read(format!("{dir}bp256.cert.pem")).unwrap();
-        CountingProvider {
-            inner: PemSigningKeyProvider::from_pem(&key, &cert).unwrap(),
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            raw_r_concat_s,
-        }
+        (
+            std::fs::read(format!("{dir}bp256.key.pem")).unwrap(),
+            std::fs::read(format!("{dir}bp256.cert.pem")).unwrap(),
+        )
     }
 
-    /// Every signature goes through the provider exactly once, and the DER it
-    /// returns reaches the wire as the 64-octet `r ‖ s` of XMLDSig 1.1
-    /// §6.4.3 (BrainpoolP256r1, the BDEW curve).
+    /// The DER a key returns reaches the wire as the 64-octet `r ‖ s` of
+    /// XMLDSig 1.1 §6.4.3 (BrainpoolP256r1, the BDEW curve).
     #[test]
-    fn signing_seam_called_once_and_der_converted() {
-        let provider = bp256_provider(false);
-        let signature = generate_xmlsig_signature_with_provider(
+    fn an_ecdsa_signature_is_r_and_s_on_the_wire() {
+        let (key, cert) = bp256();
+        let signature = generate_xmlsig_signature(
             SECURED_ENVELOPE,
             &["#body"],
-            &[],
-            &provider,
+            &key,
+            &cert,
             WsSecOutboundKeyInfoProfile::X509DataOnly,
         )
         .unwrap();
-        assert_eq!(
-            provider.calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "one call into the key seam per signature"
-        );
         let doc = roxmltree::Document::parse(&signature).unwrap();
         let value = doc
             .descendants()
@@ -666,20 +597,21 @@ mod tests {
         .expect("the r ‖ s signature verifies");
     }
 
-    /// The provider contract is DER. A provider that already returns `r ‖ s`
-    /// is refused at the seam rather than emitting a value no peer verifies.
+    /// The `Signer` contract is DER. A key that returns `r ‖ s` is refused
+    /// rather than emitting a value no peer verifies.
     #[test]
-    fn provider_returning_raw_r_concat_s_fails_signing() {
-        let provider = bp256_provider(true);
-        let err = generate_xmlsig_signature_with_provider(
-            SECURED_ENVELOPE,
-            &["#body"],
-            &[],
-            &provider,
-            WsSecOutboundKeyInfoProfile::X509DataOnly,
-        )
-        .expect_err("a non-DER provider output must fail signing");
-        assert_eq!(provider.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    fn a_signer_returning_raw_r_and_s_is_refused() {
+        let (key, cert) = bp256();
+        let (key, cert, algorithm) = pem_signer(&key, &cert).unwrap();
+        let prepared =
+            prepare_envelope_signature(SECURED_ENVELOPE, &["#body"], &[], algorithm).unwrap();
+        let der = sign_with(&key, algorithm, &prepared.canonical_signed_info).unwrap();
+        let sig = openssl::ecdsa::EcdsaSig::from_der(&der).unwrap();
+        let mut raw = sig.r().to_vec_padded(32).unwrap();
+        raw.extend(sig.s().to_vec_padded(32).unwrap());
+        let key_info = WsSecOutboundKeyInfoProfile::X509DataOnly;
+        let err = finish_signature(prepared, raw, &cert, key_info)
+            .expect_err("a non-DER signature must fail");
         assert_eq!(err.code, ErrorCode::SecurityVerificationFailed, "{err:?}");
     }
 
@@ -702,6 +634,6 @@ mod tests {
             .descendants()
             .find(|n| n.is_element() && is_ds_element(*n, "Reference"))
             .expect("ds:Reference");
-        assert_eq!(reference.attribute("URI"), Some(uri));
+        assert_eq!(reference.plain("URI"), Some(uri));
     }
 }

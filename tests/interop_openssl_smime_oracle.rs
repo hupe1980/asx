@@ -29,7 +29,7 @@ use std::process::Command;
 /// A self-signed RSA-2048 certificate and key from the test PKI.
 fn self_signed_rsa(subject_cn: &str) -> (Vec<u8>, Vec<u8>) {
     let pair =
-        asx::testkit::pki::KeyPair::self_signed(subject_cn, asx::testkit::pki::KeyAlg::Rsa2048);
+        asx::testkit::pki::TestKey::self_signed(subject_cn, asx::testkit::pki::KeyAlg::Rsa2048);
     (pair.cert_pem, pair.key_pem)
 }
 
@@ -56,37 +56,98 @@ fn identity(test: &str) -> Identity {
     }
 }
 
-/// An AS2 entity as asx emits it: signed by `id`, and encrypted to `id` when
+/// `payload` as an AS2 message as asx emits it: signed by `id`, and encrypted to `id` when
 /// `encrypt` (the client's packaging, through `asx::__fuzz::as2_raw_message`).
 /// Returns `(Content-Type, body)`.
-fn send(id: &Identity, encrypt: bool) -> (String, Vec<u8>) {
+fn send(id: &Identity, payload: &[u8], encrypt: bool) -> (String, Vec<u8>) {
     asx::__fuzz::as2_raw_message(
-        PAYLOAD,
+        payload,
         CONTENT_TYPE,
-        "oracle-sender",
-        Some((id.cert_pem.as_bytes(), &id.key_pem)),
+        Some((id.cert_pem.as_bytes(), id.key_pem.as_slice())),
         encrypt.then_some(id.cert_pem.as_bytes()),
     )
     .expect("as2 send")
 }
 
-/// Write an AS2 wire message as a standalone MIME file the `openssl smime`
-/// CLI can consume. asx wire bodies may already embed the outer MIME headers
-/// (OpenSSL `SMIME_write_*` output does); only synthesize them when absent.
+/// Write an HTTP message as a standalone MIME file for the openssl CLI: the
+/// HTTP headers are the entity's headers (RFC 4130 §5.2.1), the HTTP body is
+/// its body, whatever the body looks like. Headers repeated inside the body
+/// stay in it, and openssl refuses them.
 fn write_eml(dir: &Path, name: &str, content_type: &str, body: &[u8]) -> PathBuf {
     let path = dir.join(name);
-    let has_headers = body.starts_with(b"MIME-Version")
-        || body.starts_with(b"Content-Type")
-        || body.starts_with(b"Content-Disposition");
-    let mut eml = if has_headers {
-        Vec::new()
-    } else {
-        format!("MIME-Version: 1.0\r\nContent-Type: {content_type}\r\n\r\n").into_bytes()
-    };
+    let mut eml = format!("MIME-Version: 1.0\r\nContent-Type: {content_type}\r\n\r\n").into_bytes();
     eml.extend_from_slice(body);
     std::fs::write(&path, eml).expect("write eml");
     path
 }
+
+/// Decrypt an encrypted HTTP message with `openssl <tool> -decrypt`. The body
+/// is CMS DER; the CLI reads that only without the headers (`-inform DER`),
+/// so the Content-Type is checked here.
+fn openssl_decrypts(
+    dir: &Path,
+    tool: &str,
+    (content_type, body): (&str, &[u8]),
+    (cert, key): (&str, &str),
+) -> Vec<u8> {
+    assert!(
+        content_type.starts_with("application/pkcs7-mime; smime-type="),
+        "{content_type}"
+    );
+    std::fs::write(dir.join("sent.der"), body).expect("write");
+    openssl(
+        dir,
+        &[
+            tool, "-decrypt", "-inform", "DER", "-in", "sent.der", "-recip", cert, "-inkey", key,
+        ],
+    )
+}
+
+/// The payload of a verified entity: its body without the transfer encoding.
+fn payload_of(entity: &[u8]) -> Vec<u8> {
+    let (_, body) = split_eml(entity);
+    let headers = String::from_utf8_lossy(&entity[..entity.len() - body.len()]).into_owned();
+    if headers.contains("Content-Transfer-Encoding: base64") {
+        decode_base64(&body)
+    } else {
+        body
+    }
+}
+
+fn decode_base64(text: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    let compact: Vec<u8> = text
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(compact)
+        .expect("base64")
+}
+
+/// The two forms a partner sends a CMS body in: the base64 text openssl
+/// writes, and the DER itself.
+fn both_encodings(
+    content_type: &str,
+    base64_body: Vec<u8>,
+) -> [(&'static str, String, Vec<u8>); 2] {
+    let der = decode_base64(&base64_body);
+    [
+        ("base64", content_type.to_string(), base64_body),
+        ("DER", content_type.to_string(), der),
+    ]
+}
+
+/// Payloads whose octets an S/MIME reader could change: CRLF and LF line
+/// ends, a trailing CR, and binary.
+const PAYLOADS: [&[u8]; 5] = [
+    PAYLOAD,
+    b"UNB+UNOC:3'\r\nUNH+1'\r\n",
+    b"<a>\n <b/>\n</a>\n",
+    b"ends in CR\r",
+    b"\x00\xff\r\n--\n",
+];
 
 fn openssl(dir: &Path, args: &[&str]) -> Vec<u8> {
     let out = Command::new("openssl")
@@ -102,7 +163,7 @@ fn openssl(dir: &Path, args: &[&str]) -> Vec<u8> {
     out.stdout
 }
 
-/// Split a MIME file into (Content-Type header value, body bytes).
+/// Split a MIME file openssl wrote into (Content-Type header value, body bytes).
 fn split_eml(raw: &[u8]) -> (String, Vec<u8>) {
     let text = String::from_utf8_lossy(raw);
     // Line endings are not uniform: openssl writes LF while embedded entities
@@ -141,43 +202,30 @@ fn split_eml(raw: &[u8]) -> (String, Vec<u8>) {
 
 // ── asx → openssl ───────────────────────────────────────────────────────────
 
+/// `openssl smime -verify` of the MIME file `eml`. `-purpose any`: the oracle
+/// question is signature and entity correctness, not certificate policy.
+fn openssl_verifies(dir: &Path, tool: &str, eml: &str, ca: &str) -> Vec<u8> {
+    openssl(
+        dir,
+        &[
+            tool, "-verify", "-in", eml, "-CAfile", ca, "-purpose", "any",
+        ],
+    )
+}
+
 #[test]
 #[ignore = "requires an openssl binary; run with --ignored"]
 fn openssl_verifies_asx_signed_message_and_recovers_the_payload() {
     let id = identity("out-signed");
-    let (content_type, body) = send(&id, false);
-    let eml = write_eml(&id.dir, "asx-signed.eml", &content_type, &body);
-
-    // `-purpose any`: the fixture certificate carries no S/MIME EKU, and the
-    // oracle question is signature/entity correctness, not certificate policy.
-    let verified = openssl(
-        &id.dir,
-        &[
-            "smime",
-            "-verify",
-            "-in",
-            eml.to_str().unwrap(),
-            "-CAfile",
-            "cert.pem",
-            "-purpose",
-            "any",
-        ],
-    );
-
-    // The verified octets are the RFC 4130 signed entity: the payload's own
-    // MIME headers plus the payload, exactly as MIC'd.
-    let text = String::from_utf8_lossy(&verified);
-    assert!(
-        text.contains(CONTENT_TYPE),
-        "signed entity must carry the payload Content-Type: {text}"
-    );
-    assert!(
-        verified
-            .windows(PAYLOAD.len())
-            .any(|window| window == PAYLOAD),
-        "signed entity must contain the payload verbatim"
-    );
-
+    for payload in PAYLOADS {
+        let (content_type, body) = send(&id, payload, false);
+        write_eml(&id.dir, "asx-signed.eml", &content_type, &body);
+        // The verified octets are the RFC 4130 signed entity: the payload's
+        // own MIME headers plus the payload, exactly as MIC'd.
+        let entity = openssl_verifies(&id.dir, "smime", "asx-signed.eml", "cert.pem");
+        assert!(split_eml(&entity).0.contains(CONTENT_TYPE));
+        assert_eq!(payload_of(&entity), payload);
+    }
     let _ = std::fs::remove_dir_all(&id.dir);
 }
 
@@ -185,45 +233,19 @@ fn openssl_verifies_asx_signed_message_and_recovers_the_payload() {
 #[ignore = "requires an openssl binary; run with --ignored"]
 fn openssl_decrypts_and_verifies_asx_encrypted_signed_message() {
     let id = identity("out-enc");
-    let (content_type, body) = send(&id, true);
-    let eml = write_eml(&id.dir, "asx-enc.eml", &content_type, &body);
-
-    let decrypted = openssl(
-        &id.dir,
-        &[
+    for payload in PAYLOADS {
+        let (content_type, body) = send(&id, payload, true);
+        let signed = openssl_decrypts(
+            &id.dir,
             "smime",
-            "-decrypt",
-            "-in",
-            eml.to_str().unwrap(),
-            "-recip",
-            "cert.pem",
-            "-inkey",
-            "key.pem",
-        ],
-    );
-    std::fs::write(id.dir.join("decrypted.eml"), &decrypted).expect("write");
-
-    // The decrypted content is the signed entity; verify it too.
-    let verified = openssl(
-        &id.dir,
-        &[
-            "smime",
-            "-verify",
-            "-in",
-            "decrypted.eml",
-            "-CAfile",
-            "cert.pem",
-            "-purpose",
-            "any",
-        ],
-    );
-    assert!(
-        verified
-            .windows(PAYLOAD.len())
-            .any(|window| window == PAYLOAD),
-        "decrypt→verify must recover the payload"
-    );
-
+            (&content_type, &body),
+            ("cert.pem", "key.pem"),
+        );
+        // The decrypted content is the signed entity; verify it too.
+        std::fs::write(id.dir.join("decrypted.eml"), &signed).expect("write");
+        let entity = openssl_verifies(&id.dir, "smime", "decrypted.eml", "cert.pem");
+        assert_eq!(payload_of(&entity), payload);
+    }
     let _ = std::fs::remove_dir_all(&id.dir);
 }
 
@@ -277,12 +299,10 @@ fn oracle_inbound(test: &str) -> OracleInbound {
 
 impl OracleInbound {
     /// The RFC 4130 entity, signed by openssl as the partner.
-    fn signed(&self) -> (Vec<u8>, String, Vec<u8>) {
-        let entity = format!(
-            "Content-Type: {CONTENT_TYPE}\r\n\r\n{}",
-            String::from_utf8_lossy(PAYLOAD)
-        );
-        std::fs::write(self.dir.join("entity.bin"), entity.as_bytes()).expect("entity");
+    fn signed(&self, payload: &[u8]) -> (Vec<u8>, String, Vec<u8>) {
+        let mut entity = format!("Content-Type: {CONTENT_TYPE}\r\n\r\n").into_bytes();
+        entity.extend_from_slice(payload);
+        std::fs::write(self.dir.join("entity.bin"), &entity).expect("entity");
         let signed = openssl(
             &self.dir,
             &[
@@ -298,12 +318,12 @@ impl OracleInbound {
             ],
         );
         let (content_type, body) = split_eml(&signed);
-        (entity.into_bytes(), content_type, body)
+        (entity, content_type, body)
     }
 
     /// Signed, then encrypted to the receiver (AS2 sign-then-encrypt).
-    fn signed_and_encrypted(&self) -> (Vec<u8>, String, Vec<u8>) {
-        let (entity, signed_ct, signed_body) = self.signed();
+    fn signed_and_encrypted(&self, payload: &[u8]) -> (Vec<u8>, String, Vec<u8>) {
+        let (entity, signed_ct, signed_body) = self.signed(payload);
         write_eml(&self.dir, "signed-full.eml", &signed_ct, &signed_body);
         let encrypted = openssl(
             &self.dir,
@@ -373,25 +393,36 @@ async fn inbound_accepts_openssl_signed_and_encrypted_and_openssl_verifies_the_m
     use base64::Engine as _;
     use sha2::Digest as _;
     let oracle = oracle_inbound("inbound-0-16");
-    let (entity, content_type, body) = oracle.signed_and_encrypted();
-    let resp = oracle.post("oracle-1@test", &content_type, body).await;
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    let report = oracle.openssl_verifies_mdn(&resp);
-    let disposition = report_field(&report, "Disposition").expect("Disposition");
-    assert!(disposition.ends_with("; processed"), "{disposition}");
-    assert_eq!(
-        report_field(&report, "Original-Message-ID").as_deref(),
-        Some("<oracle-1@test>")
-    );
-    // The MIC is over the entity openssl signed, octet for octet.
-    let expected = base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&entity));
-    assert_eq!(
-        report_field(&report, "Received-Content-MIC").as_deref(),
-        Some(format!("{expected}, sha-256").as_str())
-    );
-    let delivered = oracle.delivered.lock().unwrap();
-    assert_eq!(delivered[0].2, PAYLOAD);
-    assert_eq!(delivered[0].1, ORACLE_ID);
+    let mut n = 0;
+    for payload in PAYLOADS {
+        let (entity, content_type, body) = oracle.signed_and_encrypted(payload);
+        for (encoding, content_type, body) in both_encodings(&content_type, body) {
+            let id = format!("oracle-1-{n}@test");
+            let resp = oracle.post(&id, &content_type, body).await;
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let report = oracle.openssl_verifies_mdn(&resp);
+            let disposition = report_field(&report, "Disposition").expect("Disposition");
+            assert!(
+                disposition.ends_with("; processed"),
+                "{encoding} {payload:?}: {disposition}"
+            );
+            assert_eq!(
+                report_field(&report, "Original-Message-ID"),
+                Some(format!("<{id}>"))
+            );
+            // The MIC is over the entity openssl signed, octet for octet.
+            let expected =
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(&entity));
+            assert_eq!(
+                report_field(&report, "Received-Content-MIC"),
+                Some(format!("{expected}, sha-256"))
+            );
+            let delivered = oracle.delivered.lock().unwrap();
+            assert_eq!(delivered[n].2, payload);
+            assert_eq!(delivered[n].1, ORACLE_ID);
+            n += 1;
+        }
+    }
     let _ = std::fs::remove_dir_all(&oracle.dir);
 }
 
@@ -399,7 +430,7 @@ async fn inbound_accepts_openssl_signed_and_encrypted_and_openssl_verifies_the_m
 #[ignore = "requires an openssl binary; run with --ignored"]
 async fn inbound_refuses_an_openssl_signed_but_unencrypted_message() {
     let oracle = oracle_inbound("inbound-0-16-unenc");
-    let (_, content_type, body) = oracle.signed();
+    let (_, content_type, body) = oracle.signed(PAYLOAD);
     let resp = oracle.post("oracle-2@test", &content_type, body).await;
     let report = oracle.openssl_verifies_mdn(&resp);
     let disposition = report_field(&report, "Disposition").expect("Disposition");
@@ -478,40 +509,15 @@ async fn openssl_verifies_a_client_message_signed_by_an_external_ec_signer() {
         .to_str()
         .unwrap()
         .to_string();
-    let eml = write_eml(&dir, "sent.eml", &content_type, request.body());
-    let decrypted = openssl(
+    let signed = openssl_decrypts(
         &dir,
-        &[
-            "smime",
-            "-decrypt",
-            "-in",
-            eml.to_str().unwrap(),
-            "-recip",
-            "b.pem",
-            "-inkey",
-            "b.key",
-        ],
+        "smime",
+        (&content_type, request.body()),
+        ("b.pem", "b.key"),
     );
-    std::fs::write(dir.join("signed.eml"), &decrypted).expect("write");
-    let verified = openssl(
-        &dir,
-        &[
-            "smime",
-            "-verify",
-            "-in",
-            "signed.eml",
-            "-CAfile",
-            "ca.pem",
-            "-purpose",
-            "any",
-        ],
-    );
-    assert!(
-        verified
-            .windows(PAYLOAD.len())
-            .any(|window| window == PAYLOAD),
-        "openssl recovers the payload from the externally signed entity"
-    );
+    std::fs::write(dir.join("signed.eml"), &signed).expect("write");
+    let entity = openssl_verifies(&dir, "smime", "signed.eml", "ca.pem");
+    assert_eq!(payload_of(&entity), PAYLOAD);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -521,7 +527,7 @@ async fn openssl_verifies_a_client_message_signed_by_an_external_ec_signer() {
 #[ignore = "requires an openssl binary; run with --ignored"]
 async fn inbound_opens_an_openssl_cms_aes128_message_addressed_by_ski() {
     let oracle = oracle_inbound("inbound-ski-aes128");
-    let (_, signed_ct, signed_body) = oracle.signed();
+    let (_, signed_ct, signed_body) = oracle.signed(PAYLOAD);
     write_eml(&oracle.dir, "signed-full.eml", &signed_ct, &signed_body);
     let encrypted = openssl(
         &oracle.dir,
@@ -537,11 +543,20 @@ async fn inbound_opens_an_openssl_cms_aes128_message_addressed_by_ski() {
         ],
     );
     let (content_type, body) = split_eml(&encrypted);
-    let resp = oracle.post("oracle-ski@test", &content_type, body).await;
-    let report = oracle.openssl_verifies_mdn(&resp);
-    let disposition = report_field(&report, "Disposition").expect("Disposition");
-    assert!(disposition.ends_with("; processed"), "{disposition}");
-    assert_eq!(oracle.delivered.lock().unwrap()[0].2, PAYLOAD);
+    for (i, (encoding, content_type, body)) in
+        both_encodings(&content_type, body).into_iter().enumerate()
+    {
+        let resp = oracle
+            .post(&format!("oracle-ski-{i}@test"), &content_type, body)
+            .await;
+        let report = oracle.openssl_verifies_mdn(&resp);
+        let disposition = report_field(&report, "Disposition").expect("Disposition");
+        assert!(
+            disposition.ends_with("; processed"),
+            "{encoding}: {disposition}"
+        );
+        assert_eq!(oracle.delivered.lock().unwrap()[i].2, PAYLOAD);
+    }
     let _ = std::fs::remove_dir_all(&oracle.dir);
 }
 
@@ -751,15 +766,20 @@ async fn bdew_as2_accepts_every_rzue_algorithm_openssl_produces() {
             &["-recip", "receiver-ec.pem", "-keyopt", "ecdh_kdf_md:sha256"],
         ),
     ];
-    for (i, (label, sign, encrypt)) in cases.into_iter().enumerate() {
-        let disposition = oracle
-            .post(&format!("bdew-{i}@test"), oracle.sealed(sign, encrypt))
-            .await;
-        assert!(
-            disposition.ends_with("; processed"),
-            "{label}: {disposition}"
-        );
-        assert_eq!(oracle.delivered.lock().unwrap()[i].2, PAYLOAD, "{label}");
+    let mut n = 0;
+    for (label, sign, encrypt) in cases {
+        let (content_type, body) = oracle.sealed(sign, encrypt);
+        for (encoding, content_type, body) in both_encodings(&content_type, body) {
+            let disposition = oracle
+                .post(&format!("bdew-{n}@test"), (content_type, body))
+                .await;
+            assert!(
+                disposition.ends_with("; processed"),
+                "{label} {encoding}: {disposition}"
+            );
+            assert_eq!(oracle.delivered.lock().unwrap()[n].2, PAYLOAD, "{label}");
+            n += 1;
+        }
     }
     let _ = std::fs::remove_dir_all(&oracle.dir);
 }
@@ -813,39 +833,20 @@ async fn openssl_opens_and_verifies_what_bdew_as2_sends() {
         .to_str()
         .unwrap()
         .to_string();
-    write_eml(&oracle.dir, "sent.eml", &content_type, request.body());
-    let signed = openssl(
+    let signed = openssl_decrypts(
         &oracle.dir,
-        &[
-            "cms",
-            "-decrypt",
-            "-in",
-            "sent.eml",
-            "-recip",
-            "receiver.pem",
-            "-inkey",
-            "receiver-key.pem",
-        ],
+        "cms",
+        (&content_type, request.body()),
+        ("receiver.pem", "receiver-key.pem"),
     );
     std::fs::write(oracle.dir.join("signed.eml"), &signed).expect("signed");
-    let entity = openssl(
-        &oracle.dir,
-        &[
-            "cms",
-            "-verify",
-            "-in",
-            "signed.eml",
-            "-CAfile",
-            "ca.pem",
-            "-purpose",
-            "any",
-        ],
-    );
-    let (_, body) = split_eml(&entity);
-    assert_eq!(body, PAYLOAD);
+    let entity = openssl_verifies(&oracle.dir, "cms", "signed.eml", "ca.pem");
+    assert_eq!(payload_of(&entity), PAYLOAD);
     let printed = openssl(
         &oracle.dir,
-        &["cms", "-cmsout", "-print", "-in", "sent.eml"],
+        &[
+            "cms", "-cmsout", "-print", "-inform", "DER", "-in", "sent.der",
+        ],
     );
     let printed = String::from_utf8_lossy(&printed);
     assert!(

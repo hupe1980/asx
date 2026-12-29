@@ -13,8 +13,10 @@ pub(crate) use net::peers;
 #[path = "common/inbound_harness.rs"]
 mod inbound_harness;
 
+use asx::as2::As2;
 use asx::as4::{As4, UserMessage};
-use asx::testkit::pki::{Cdp, IssueOptions, KeyAlg, TestCa};
+use asx::testkit::keys::CountingKeys;
+use asx::testkit::pki::{Cdp, IssueOptions, KeyAlg, TestCa, TestParty};
 use asx::testkit::revocation::RevocationHttp;
 use asx::{ErrorKind, MemoryDedup, Profile, Verified};
 use net::peers::{B_URL, Preset};
@@ -63,6 +65,7 @@ async fn bdew_refuses_a_sub_ca_listed_in_the_indirect_root_crl() {
         },
     );
     let (a, b) = (bdew(&sub, A, A, Cdp::Issuer), bdew(&sub, B, B, Cdp::Issuer));
+    let anchors = [root.anchor(), sub.certificate()];
     let indirect = |revoked: bool| {
         let builder = signer.crl_builder().idp(asx::testkit::pki::Idp {
             uris: vec![url.into()],
@@ -77,7 +80,7 @@ async fn bdew_refuses_a_sub_ca_listed_in_the_indirect_root_crl() {
         .build()
     };
     let signers = [signer.certificate()];
-    let net = as4_net(Preset::Bdew, &a, &b, &[root.anchor()], &signers);
+    let net = as4_net(Preset::Bdew, &a, &b, &anchors, &signers);
     net.b_http.serve(url, indirect(false));
     net.a_http.serve(url, indirect(false));
     net.send(Preset::Bdew)
@@ -85,15 +88,18 @@ async fn bdew_refuses_a_sub_ca_listed_in_the_indirect_root_crl() {
         .expect("control: the indirect root CRL lists nothing");
     assert_eq!(net.calls.load(Ordering::SeqCst), 1);
 
-    let net = as4_net(Preset::Bdew, &a, &b, &[root.anchor()], &signers);
+    let net = as4_net(Preset::Bdew, &a, &b, &anchors, &signers);
+    net.a_http.serve(url, indirect(false));
     net.b_http.serve(url, indirect(true));
     assert_refused_0101(net.send(Preset::Bdew).await);
     assert_eq!(net.calls.load(Ordering::SeqCst), 0);
 
-    // Without the configured CRL signer nothing can verify the root CRL.
-    let net = as4_net(Preset::Bdew, &a, &b, &[root.anchor()], &[]);
-    net.b_http.serve(url, indirect(false));
-    assert_refused_0101(net.send(Preset::Bdew).await);
+    // Without the configured CRL signer nothing can verify the root CRL, not
+    // even the sender for its partner's encryption certificate.
+    let net = as4_net(Preset::Bdew, &a, &b, &anchors, &[]);
+    net.a_http.serve(url, indirect(false));
+    let err = net.send(Preset::Bdew).await.expect_err("no status");
+    assert_eq!(err.kind(), ErrorKind::Transport, "{err}");
 }
 
 #[tokio::test]
@@ -101,7 +107,13 @@ async fn bdew_accepts_with_current_crls_and_asks_no_responder() {
     let root = TestCa::sm_pki();
     let sub = root.sub_ca("SM Sub-CA", KeyAlg::EcBrainpoolP256r1);
     let (a, b) = (bdew(&sub, A, A, Cdp::Issuer), bdew(&sub, B, B, Cdp::Issuer));
-    let net = as4_net(Preset::Bdew, &a, &b, &[root.anchor()], &[]);
+    let net = as4_net(
+        Preset::Bdew,
+        &a,
+        &b,
+        &[root.anchor(), sub.certificate()],
+        &[],
+    );
     net.send(Preset::Bdew)
         .await
         .expect("accepted and receipted");
@@ -245,7 +257,7 @@ async fn a_broken_signature_triggers_no_revocation_request() {
         .local(a.local())
         .trust_anchor(root.anchor())
         .partner(b.partner(B_URL))
-        .http_client(capture.clone())
+        .http_client(RevocationHttp::new().with_fallback(capture.clone()))
         .build()
         .unwrap();
     let _ = sender
@@ -415,10 +427,11 @@ async fn as2_refuses_a_signer_whose_intermediate_is_revoked() {
 #[tokio::test]
 async fn as2_a_revoked_mdn_signer_leaves_the_delivery_indeterminate() {
     let root = TestCa::new("asx as2 root", KeyAlg::Rsa2048);
-    let (a, b) = (
+    let (a, mut b) = (
         as2_party(&root, "PARTY-A-AS2"),
         as2_party(&root, "PARTY-B-AS2"),
     );
+    b.encryption = root.issue("PARTY-B-AS2 enc", KeyAlg::Rsa2048);
     root.revoke(&b.signing);
     let net = as2_net(&a, &b, &[root.anchor()]);
     // The receiver checks `a` (good) and delivers; the sender checks the MDN
@@ -427,4 +440,142 @@ async fn as2_a_revoked_mdn_signer_leaves_the_delivery_indeterminate() {
     assert_eq!(err.kind(), ErrorKind::Indeterminate, "{err}");
     assert!(err.to_string().contains("MDN signer"), "{err}");
     assert_eq!(net.calls.load(Ordering::SeqCst), 1);
+}
+
+// ── The partner's encryption certificate, before a send ─────────────────────
+
+const CLIENTS: [Option<Preset>; 5] = [
+    None, // AS2
+    Some(Preset::Bdew),
+    Some(Preset::Peppol),
+    Some(Preset::Edelivery),
+    Some(Preset::Entsog),
+];
+
+struct Attempt {
+    result: asx::Result<()>,
+    signatures: usize,
+    crl_requests: usize,
+}
+
+/// Send `times` messages to a partner nobody answers for, after `prepare`
+/// arranged the partner, the CA and the network.
+async fn attempt(
+    client: Option<Preset>,
+    times: usize,
+    prepare: impl FnOnce(&TestCa, &TestParty, &RevocationHttp) -> asx::Partner,
+) -> Attempt {
+    let ca = client.map_or_else(|| TestCa::new("asx as2 root", KeyAlg::Rsa2048), Preset::ca);
+    let (a, b) = match client {
+        Some(preset) => preset.parties(&ca),
+        None => (ca.as2_party("PARTY-A-AS2"), ca.as2_party("PARTY-B-AS2")),
+    };
+    let http = RevocationHttp::new();
+    let partner = prepare(&ca, &b, &http);
+    let keys = CountingKeys::new(&a.signing);
+    let mut local = asx::LocalParty::new(&a.id)
+        .signer(keys.clone())
+        .decrypter(a.encryption.key_pair());
+    if let Some(party_type) = &a.party_type {
+        local = local.party_type(party_type);
+    }
+    let result = async {
+        let mut last = Ok(());
+        match client {
+            Some(preset) => {
+                let as4 = As4::builder(preset.profile())
+                    .local(local)
+                    .trust_anchor(ca.anchor())
+                    .partner(partner.clone())
+                    .http_client(http.clone())
+                    .build()?;
+                for _ in 0..times {
+                    last = as4.send(preset.message(&partner, b"x")).await.map(drop);
+                }
+            }
+            None => {
+                let as2 = As2::builder(Profile::as2())
+                    .local(local)
+                    .trust_anchor(ca.anchor())
+                    .partner(partner.clone())
+                    .http_client(http.clone())
+                    .build()?;
+                for _ in 0..times {
+                    let payload = asx::Payload::new(b"x".to_vec(), "application/edi-x12");
+                    let message = asx::as2::Message::to(&partner, payload);
+                    last = as2.send(message).await.map(drop);
+                }
+            }
+        }
+        last
+    }
+    .await;
+    Attempt {
+        result,
+        signatures: keys.signs(),
+        crl_requests: http.requests_to(ca.crl_url()),
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_signed_for_a_revoked_encryption_certificate() {
+    for client in CLIENTS {
+        let revoked = attempt(client, 1, |ca, b, _| {
+            ca.revoke(&b.encryption);
+            b.partner(B_URL)
+        })
+        .await;
+        let err = revoked.result.expect_err("revoked");
+        assert_eq!(err.kind(), ErrorKind::Config, "{client:?}: {err}");
+        let named = err.to_string();
+        assert!(
+            named.contains("encryption_cert") && named.contains("is revoked"),
+            "{client:?}: {named}"
+        );
+        assert_eq!(revoked.signatures, 0, "{client:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unobtainable_status_of_an_encryption_certificate_can_be_retried() {
+    for client in CLIENTS {
+        let unknown = attempt(client, 1, |ca, b, http| {
+            http.fail(ca.crl_url());
+            b.partner(B_URL)
+        })
+        .await;
+        let err = unknown.result.expect_err("no status");
+        assert_eq!(err.kind(), ErrorKind::Transport, "{client:?}: {err}");
+        assert!(err.is_retryable(), "{client:?}: {err}");
+        assert_eq!(unknown.signatures, 0, "{client:?}");
+    }
+}
+
+/// Without its issuer a certificate cannot be checked; `build()` says so.
+#[tokio::test]
+async fn an_encryption_certificate_of_an_unknown_ca_is_refused_at_build() {
+    for client in CLIENTS {
+        let stranger = attempt(client, 0, |_, b, _| {
+            let ca = client.map_or_else(|| TestCa::new("other", KeyAlg::Rsa2048), Preset::ca);
+            let other = match client {
+                Some(preset) => preset.parties(&ca).1,
+                None => ca.as2_party("PARTY-B-AS2"),
+            };
+            b.partner(B_URL)
+                .encryption_cert(other.encryption.certificate())
+        })
+        .await;
+        let err = stranger.result.expect_err("refused");
+        assert_eq!(err.kind(), ErrorKind::Config, "{client:?}: {err}");
+        assert!(err.to_string().contains("add its issuing CA"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn the_second_send_asks_for_no_revocation_status() {
+    for client in CLIENTS {
+        let good = attempt(client, 2, |_, b, _| b.partner(B_URL)).await;
+        assert_eq!(good.signatures, 2, "{client:?}: {:?}", good.result);
+        assert_eq!(good.crl_requests, 1, "{client:?}");
+    }
 }

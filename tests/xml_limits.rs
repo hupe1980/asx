@@ -144,7 +144,7 @@ const PUSH_ENVELOPE: &str = concat!(
 );
 
 /// A probed envelope pushed to a receiving `Inbound` is refused with an
-/// `EBMS:0004` error signal whose description names the limit.
+/// `EBMS:0009` error signal whose description names the limit.
 #[test]
 fn push_envelope_limits() {
     let p = peers::pair(Preset::Bdew);
@@ -182,7 +182,7 @@ fn push_envelope_limits() {
             "push envelope {probe:?}: {body}"
         );
         assert!(
-            body.contains("EBMS:0004"),
+            body.contains("EBMS:0009"),
             "push envelope {probe:?}: {body}"
         );
         assert!(
@@ -266,11 +266,13 @@ fn sync_signal_limits(kind: &str, refuse: bool) {
             .local(p.a.local())
             .trust_anchor(p.ca.anchor())
             .partner(p.to_b.clone())
-            .http_client(Canned {
-                status,
-                headers: headers.clone(),
-                body: bytes::Bytes::from(probe.apply(&base)),
-            })
+            .http_client(
+                asx::testkit::revocation::RevocationHttp::new().with_fallback(Canned {
+                    status,
+                    headers: headers.clone(),
+                    body: bytes::Bytes::from(probe.apply(&base)),
+                }),
+            )
             .build()
             .expect("sender builds");
         let message = Preset::Bdew.message(&p.to_b, b"limits payload");
@@ -310,6 +312,7 @@ fn smp_response_limits() {
                 &xml,
                 &[],
                 &asx::__fuzz::wssec::ChainPolicy::default(),
+                std::time::SystemTime::now(),
             )
             .map(|_| ())
         });
@@ -322,47 +325,16 @@ fn smp_response_limits() {
 /// but still finite, and `DOCTYPE` is refused.
 #[test]
 fn sbdh_document_limits() {
-    use asx::__fuzz::sbdh::{
-        SbdhDocumentIdentification, SbdhHeader, SbdhParty, StandardBusinessDocument,
-    };
-    let base = String::from_utf8(
-        StandardBusinessDocument {
-            header: SbdhHeader {
-                header_version: "1.0".into(),
-                sender: SbdhParty {
-                    identifier: "0088:s".into(),
-                    authority: "iso6523-actorid-upis".into(),
-                },
-                receiver: SbdhParty {
-                    identifier: "0088:r".into(),
-                    authority: "iso6523-actorid-upis".into(),
-                },
-                document_identification: SbdhDocumentIdentification {
-                    standard: "urn:x".into(),
-                    type_version: "2.1".into(),
-                    instance_identifier: "i".into(),
-                    r#type: "Invoice".into(),
-                    multiple_type: false,
-                    creation_date_and_time: "2026-10-16T12:00:00Z".into(),
-                },
-                business_scope: vec![],
-            },
-            payload: b"<Invoice xmlns=\"urn:x\"/>".to_vec(),
-        }
-        .wrap()
-        .expect("wrap"),
-    )
-    .unwrap();
-    StandardBusinessDocument::unwrap(base.as_bytes()).expect("control");
+    use asx::peppol::Envelope;
+    let base = r#"<StandardBusinessDocument xmlns="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader"><StandardBusinessDocumentHeader><Sender><Identifier Authority="iso6523-actorid-upis">0088:s</Identifier></Sender><Receiver><Identifier Authority="iso6523-actorid-upis">0088:r</Identifier></Receiver><DocumentIdentification><InstanceIdentifier>i</InstanceIdentifier></DocumentIdentification><BusinessScope><Scope><Type>DOCUMENTID</Type><InstanceIdentifier>d</InstanceIdentifier></Scope><Scope><Type>PROCESSID</Type><InstanceIdentifier>p</InstanceIdentifier></Scope></BusinessScope></StandardBusinessDocumentHeader><Invoice xmlns="urn:x"/></StandardBusinessDocument>"#;
+    Envelope::parse(base).expect("control");
     for probe in [Probe::Doctype, Probe::Depth, Probe::Attributes] {
-        let xml = match probe {
-            // 1,000 attributes exceed the payload class's 256.
-            Probe::Attributes => probe.apply(&base),
-            _ => probe.apply(&base),
-        };
-        let result =
-            on_small_stack(move || StandardBusinessDocument::unwrap(xml.as_bytes()).map(|_| ()));
-        assert_refused("SBDH document", probe, result);
+        // 1,000 attributes exceed the payload class's 256.
+        let xml = probe.apply(base);
+        let err = on_small_stack(move || Envelope::parse(xml).map(|_| ()))
+            .expect_err("beyond the limit")
+            .to_string();
+        assert!(err.contains(probe.needle()), "{probe:?}: {err}");
     }
 }
 
@@ -370,7 +342,7 @@ fn sbdh_document_limits() {
 /// the hardened parser with the envelope limits.
 #[test]
 fn encrypted_payload_limits() {
-    let pair = asx::testkit::pki::KeyPair::self_signed("limits-xmlenc", KeyAlg::Rsa2048);
+    let pair = asx::testkit::pki::TestKey::self_signed("limits-xmlenc", KeyAlg::Rsa2048);
     let (xml, bodies) = asx::__fuzz::wssec::encrypt_swa(
         &[("limits@asx.test", "application/gzip", b"limits")],
         &pair.cert_pem,

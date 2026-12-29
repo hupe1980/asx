@@ -17,26 +17,17 @@ insert_anchor_links = "heading"
 
 [search]
 index_format = "elasticlunr_json"
-# Full page bodies are indexed, deliberately. Truncating shrinks the file a lot
-# but turns full-text search into title search — a reader looking for "digest"
-# or "replay window" gets nothing, which is worse than a larger file.
-#
-# The size does not reach the critical path: `search.js` fetches the index only
-# on the first search interaction, so it never affects page load or Core Web
-# Vitals, and GitHub Pages serves it compressed.
+# Full bodies are indexed, so a search for "replay window" finds it.
+# `search.js` fetches the index on the first search, not on page load.
 
 [extra]
 repo = "https://github.com/hupe1980/asx"
 crate = "https://crates.io/crates/asx"
 api_docs = "https://docs.rs/asx"
 # Shown in the page footer and the JSON-LD `softwareVersion`.
-version = "0.24.0"
-# Fallback social-card text when a page sets no description.
-default_description = "Async-native AS2 and AS4 (ebMS3) B2B messaging for Rust."
+version = "0.25.0"
 
-# Ordered navigation for the documentation sidebar. Zola cannot infer a
-# teaching order from the filesystem, so it is declared once here rather than
-# scattered across per-page weights.
+# The reading order of the sidebar and of the previous/next links.
 [[extra.nav]]
 title = "Start here"
 [[extra.nav.items]]
@@ -45,9 +36,6 @@ path = "/docs/getting-started/"
 [[extra.nav.items]]
 title = "Profiles"
 path = "/docs/profiles/"
-[[extra.nav.items]]
-title = "Migrating"
-path = "/docs/migration/"
 
 [[extra.nav]]
 title = "Protocols"

@@ -43,10 +43,10 @@ fn key_pair_debug_never_prints_the_private_key() {
 
 #[test]
 fn ec_p521_key_pairs_are_on_secp521r1() {
-    use asx::testkit::pki::KeyPair;
+    use asx::testkit::pki::TestKey;
     use openssl::nid::Nid;
 
-    let pair = KeyPair::self_signed("asx-testkit-p521", KeyAlg::EcP521);
+    let pair = TestKey::self_signed("asx-testkit-p521", KeyAlg::EcP521);
     let cert = X509::from_pem(&pair.cert_pem).expect("cert");
     let ec = cert
         .public_key()

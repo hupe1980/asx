@@ -4,7 +4,7 @@ use super::*;
 
 /// Policy for AS4 message sending.
 ///
-/// ## Two-Way / Push-and-Push MEP (eDelivery AS4 v1.15 §3.2.1)
+/// ## Two-Way / Push-and-Push MEP (eDelivery AS4 v1.16 §3.2.1)
 ///
 /// To send a **response** UserMessage that correlates to a previously received push,
 /// set [`ref_to_message_id`](Self::ref_to_message_id) to the `message_id` of the
@@ -21,7 +21,7 @@ pub(crate) struct As4SendPolicy {
     pub encrypt: bool,
     /// XML Encryption payload algorithm used when `encrypt = true`.
     ///
-    /// Defaults to `Aes128Gcm` for eDelivery AS4 v1.15 Common Profile
+    /// Defaults to `Aes128Gcm` for eDelivery AS4 v1.16 Common Profile
     /// conformance. Set to `Aes256Gcm` only for partner-specific agreements.
     pub outbound_xmlenc_payload_algorithm: XmlEncPayloadAlgorithm,
     /// How the `xenc:EncryptedKey` names the recipient (profile data).
@@ -80,31 +80,8 @@ pub(crate) struct As4SendPolicy {
     /// `<eb:RefToMessageId>id</eb:RefToMessageId>` in `<eb:MessageInfo>`,
     /// correlating this message to the original inbound message with that ID.
     pub ref_to_message_id: Option<String>,
-    /// Four Corner topology `originalSender` MessageProperty override.
-    ///
-    /// When `None`, outbound generation defaults to the primary `From/PartyId`.
-    pub original_sender: Option<String>,
-    /// Four Corner topology `finalRecipient` MessageProperty override.
-    ///
-    /// When `None`, outbound generation defaults to the primary `To/PartyId`.
-    pub final_recipient: Option<String>,
-    /// Four Corner topology `trackingIdentifier` MessageProperty override.
-    ///
-    /// When `None`, outbound generation defaults to the ebMS `MessageId`.
-    pub tracking_identifier: Option<String>,
+    /// The `eb:MessageProperties`, in order.
+    pub properties: Vec<Property>,
     /// Optional ebMS3 `<eb:ConversationId>` override.
     pub conversation_id: Option<String>,
-    /// Optional WS-Addressing headers to include in outbound SOAP messages.
-    ///
-    /// When `Some`, the SOAP Header block will include `wsa:MessageID`,
-    /// `wsa:Action`, `wsa:To`, and (optionally) `wsa:ReplyTo`.
-    ///
-    /// Required for CEF strict conformance testing and SOAP intermediary routing.
-    /// Set `wsa:Action` to match the ebMS3 `<eb:Action>` value.
-    pub ws_addressing: Option<WsAddressingHeaders>,
-    /// Optional SBDH header used to wrap outbound business payloads.
-    ///
-    /// When set, AS4 send paths wrap the supplied business payload bytes in a
-    /// `StandardBusinessDocument` envelope before compression/encryption/signing.
-    pub sbdh_header: Option<SbdhHeader>,
 }

@@ -10,10 +10,9 @@
 #   golden        the README's three golden-path blocks differ from
 #                 examples/{as4_send,as4_receive_axum,as2_send_mdn}.rs (byte for
 #                 byte, after the info string).
-#   deleted-name  a name from scripts/deleted-names.txt (0.15 API) appears
-#                 outside the migration page.
-#   migration     a name from scripts/deleted-names.txt is missing from the
-#                 migration page.
+#   deleted-name  a name from scripts/deleted-names.txt (removed API) appears.
+#   llms          a page of site/content/docs is missing from
+#                 site/static/llms.txt, or llms.txt lists one that is gone.
 #   citation      a BDEW document cited with "§": the BDEW AS4-Profil and the
 #                 Regelungen zum Übertragungsweg number their sections as
 #                 Kapitel ("BDEW AS4-Profil 1.2 Kap. 2.3.4.4", "RzÜ AS4 2.6
@@ -80,21 +79,20 @@ for path in files:
             findings.append(f"{rel}:{i}: hidden-line: Zola renders `# ` lines; write the sample as a complete item")
         if line.strip():
             prev = line
-    if not rel.endswith(os.path.join("docs", "migration.md")):
-        text = "\n".join(lines)
-        for n, p in patterns:
-            for mm in p.finditer(text):
-                ln = text.count("\n", 0, mm.start()) + 1
-                findings.append(f"{rel}:{ln}: deleted-name: {n} (0.15 API; only migration.md may name it)")
+    text = "\n".join(lines)
+    for n, p in patterns:
+        for mm in p.finditer(text):
+            ln = text.count("\n", 0, mm.start()) + 1
+            findings.append(f"{rel}:{ln}: deleted-name: {n} (removed API)")
 if ignores > budget:
     findings.append(f"ignore: {ignores} reasoned ```rust,ignore blocks, budget {budget}")
 
-migration = os.path.join(root, "site", "content", "docs", "migration.md")
-if os.path.exists(migration):
-    text = open(migration, encoding="utf-8").read()
-    missing = [n for n in names if n not in text]
-    for n in missing:
-        findings.append(f"site/content/docs/migration.md: migration: {n} is not mapped")
+docs = os.path.join(root, "site", "content", "docs")
+pages = {f[:-3] for f in os.listdir(docs) if f.endswith(".md") and f != "_index.md"}
+llms = open(os.path.join(root, "site", "static", "llms.txt"), encoding="utf-8").read()
+listed = set(re.findall(r"/asx/docs/([a-z0-9-]+)/", llms))
+for n in sorted(pages ^ listed):
+    findings.append(f"site/static/llms.txt: llms: {n} is {'not listed' if n in pages else 'gone'}")
 
 readme = os.path.join(root, "README.md")
 if os.path.exists(readme):

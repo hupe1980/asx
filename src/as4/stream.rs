@@ -12,7 +12,7 @@ use memchr::{memchr, memmem};
 
 /// One inbound MIME part after the root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct InboundAttachment<'a> {
+pub(crate) struct InboundAttachment<'a> {
     /// Content-ID, normalized: no `cid:` scheme, no angle brackets.
     pub content_id: &'a str,
     /// The MIME part's `Content-Type` header value, when present. Selects the
@@ -22,7 +22,7 @@ pub(super) struct InboundAttachment<'a> {
 }
 
 #[derive(Debug)]
-pub(super) struct MultipartAs4Payload<'a> {
+pub(crate) struct MultipartAs4Payload<'a> {
     pub soap_xml: &'a [u8],
     /// Every MIME part after the root, in wire order (at most
     /// [`MAX_INBOUND_PAYLOADS`]). Matched against the signed `eb:PartInfo`
@@ -309,7 +309,7 @@ impl<'a> StreamingMimeParser<'a> {
 
 /// Split a multipart/related AS4 body into the SOAP root and the other parts,
 /// all borrowed from `raw_body` (no part is copied).
-pub(super) fn extract_multipart_related_payload_if_present<'a>(
+pub(crate) fn extract_multipart_related_payload_if_present<'a>(
     raw_body: &'a [u8],
     http_content_type: &str,
     session: &SessionContext,

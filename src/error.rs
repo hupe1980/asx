@@ -65,6 +65,11 @@ pub enum ErrorKind {
     /// Possibly delivered: timeout after writing, no or unparseable signal, or
     /// a receipt/MDN that failed verification. Resend the same message, with
     /// the same message id and timestamp (AS4 Profile 1.0 §3.2).
+    ///
+    /// The exception is `EBMS:4001`, phase4's answer to a message id it has
+    /// already seen, where [`Error::is_retryable`] is false: an earlier
+    /// attempt arrived and its receipt was lost. Resending within phase4's
+    /// duplicate window changes nothing; ask the partner for the receipt.
     Indeterminate,
     /// An embedder backend failed: `DedupStore`, `AuditSink`, `Signer`,
     /// `Decrypter`.
@@ -112,7 +117,7 @@ impl Error {
 
     /// Whether sending the *same* `Message` again (same message id and
     /// timestamp) is safe and may succeed. True for `Transport`,
-    /// `Indeterminate`, `PartnerError` with EBMS:0202 or
+    /// `Indeterminate` (except `EBMS:4001`), `PartnerError` with EBMS:0202 or
     /// `unexpected-processing-error`, and `Backend` unless the evidence shows
     /// delivery.
     pub fn is_retryable(&self) -> bool {
@@ -120,7 +125,7 @@ impl Error {
     }
 
     /// The ebMS3 error code of a `Rejected`/`PartnerError` AS4 fault, e.g.
-    /// `"EBMS:0202"`.
+    /// `"EBMS:0202"`, and of a phase4 duplicate notice (`"EBMS:4001"`).
     pub fn ebms_code(&self) -> Option<&str> {
         self.ebms.as_deref()
     }
@@ -173,6 +178,17 @@ impl Error {
         let mut err = Self::new(ErrorKind::PartnerError, message);
         err.retryable = code == "EBMS:0202";
         err.ebms = Some(code);
+        err
+    }
+
+    /// The partner says it received this message id before and gives no
+    /// receipt: an earlier attempt arrived, but nothing signed proves it.
+    /// Another attempt gets the same answer.
+    #[cfg_attr(not(feature = "as4"), allow(dead_code))]
+    pub(crate) fn already_received(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let mut err = Self::new(ErrorKind::Indeterminate, message);
+        err.retryable = false;
+        err.ebms = Some(code.into());
         err
     }
 

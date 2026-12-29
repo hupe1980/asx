@@ -1,11 +1,16 @@
 +++
 title = "AS4"
-description = "Send and receive AS4 (ebMS3) messages in Rust: verified receipts, ping and the 4ÜNB Fahrplan test, the BDEW path switch and Peppol SMP lookup."
+description = "Send and receive AS4 (ebMS3) messages in Rust: signed receipts, error codes, the BDEW path switch, Peppol envelopes and SMP lookup."
 aliases = ["/docs/transport/"]
+
+[extra]
+seo_title = "AS4 (ebMS3) in Rust: send, receive, verify receipts"
 +++
 
-What you do with `asx::as4` (OASIS ebMS 3.0 with the AS4 profile). What the
-preset fixes is on the [profiles page](@/docs/profiles.md).
+AS4 is the OASIS profile of ebMS 3.0 for exchanging business documents over
+HTTPS: a SOAP message, signed and encrypted with WS-Security, answered by a
+signed receipt. `asx::as4` sends and receives it. What each network fixes is on
+the [profiles page](@/docs/profiles.md).
 
 ## Sending
 
@@ -73,6 +78,14 @@ async fn send_utilmd(as4: &As4, partner: &Partner, interchange: Vec<u8>) -> asx:
 
 - **Action.** Unless the profile fixes it or you set one, the ebMS3 default
   `http://docs.oasis-open.org/ebxml-msg/as4/200902/action`.
+- **Header values.** `service_type`, `roles(from, to)`, `property(name, value)`
+  and `typed_property(name, type, value)` set the rest of the signed header.
+  What the profile fixes is refused from you, with the section
+  ([profiles](@/docs/profiles.md#as4-presets)). `Partner::agreement` sets
+  `eb:AgreementRef` and is checked inbound too.
+- **Four corners.** Outside Peppol, `four_corner(sender, recipient)` names
+  corners 1 and 4 as `type::value` (eDelivery AS4 §4.1). Under Peppol they
+  come from the [envelope](#sending-a-document).
 - **Message id and timestamp.** Fresh by default; set both from your outbox
   for [retries](@/docs/getting-started.md#retrying).
 - **Ping.** `Message::ping(&partner)` sends a test message: receipted, never
@@ -94,6 +107,30 @@ async fn fahrplan_test(as4: &As4, tso: &Partner) -> asx::Result<bool> {
     Ok(receipt.is_nrr())
 }
 ```
+
+### Answering a request
+
+A reply is a message of its own (Two-Way/Push-and-Push, eDelivery AS4 §3.4.2).
+`in_reply_to` takes the two ids of the request; keep them with your work item
+and answer whenever you are done.
+
+```rust
+use asx::{as4::{As4, Message}, Partner, Payload};
+
+async fn answer(as4: &As4, buyer: &Partner, request_id: &str, conversation: &str, response: Vec<u8>) -> asx::Result<()> {
+    as4.send(Message::to(buyer)
+        .service("urn:example:services:ordering")
+        .action("urn:example:actions:order-response")
+        .in_reply_to(request_id, conversation)
+        .payload(Payload::new(response, "application/xml")))
+        .await?;
+    Ok(())
+}
+```
+
+The roles turn round (responder to initiator) unless you set them. On the
+other side, `msg.in_reply_to()` is the id its `send` returned. BDEW, ENTSOG
+and Peppol know One-Way exchanges only, so `send` refuses a reply there.
 
 ### The BDEW path switch
 
@@ -188,8 +225,10 @@ with its receipt.
 Each payload's `mime_type()` is the `MimeType` part property of its signed
 `eb:PartInfo`, else `application/octet-stream`; `properties()` returns the
 other part properties in document order (for example the BDEW metadata of
-RzÜ AS4 2.6 Kap. 6). A part property named twice in one `eb:PartInfo` is
-refused with `EBMS:0004`.
+RzÜ AS4 2.6 Kap. 6). The message itself has `service_type()`, `from_role()`,
+`to_role()`, `conversation_id()`, `in_reply_to()`, `properties()` and, as
+`type::value`, `original_sender()` and `final_recipient()`. A part property
+named twice in one `eb:PartInfo` is refused with `EBMS:0009`.
 
 ```rust
 use asx::{as4::{As4, UserMessage}, DedupStore, Inbound, Reject, Verified};
@@ -212,16 +251,20 @@ fn endpoint(as4: &As4, store: impl DedupStore) -> Inbound {
 | Situation | Response | Handler | Dedup |
 |---|---|---|---|
 | Body above `max_message_bytes` | HTTP 413 | no | — |
-| Unparseable, ambiguous (a repeated `Content-Type` or MIME part header included), or not SwA | HTTP 400 + `EBMS:0004` | no | — |
+| MIME that contradicts itself: not SwA, a repeated `Content-Type` or part header, a part that `eb:PartInfo` does not declare or that appears twice | HTTP 400 + `EBMS:0007` MimeInconsistency | no | — |
+| A feature asx does not have: a pull request or another signal, several bundled messages, a fragment, an unknown mandatory SOAP header, a payload in the SOAP Body | HTTP 400 + `EBMS:0008` FeatureNotSupported | no | — |
+| Malformed XML or `eb:Messaging`: a missing or repeated element, the wrong SOAP version | HTTP 400 + `EBMS:0009` InvalidHeader | no | — |
+| A declared part is missing, or its `href` is not a `cid:` | HTTP 400 + `EBMS:0011` ExternalPayloadError | no | — |
 | Signature invalid, or signer not authorized for the claimed sender | HTTP 400 + `EBMS:0101` | no | — |
-| `eb:To` is not the local party | HTTP 400 + `EBMS:0003` ValueInconsistent | no | — |
+| `eb:To` is not the local party, or `CompressionType` contradicts the part's type | HTTP 400 + `EBMS:0003` ValueInconsistent | no | — |
+| `eb:AgreementRef` missing or not one agreed: the value BDEW and Peppol fix, else one of `Partner::agreement` (unchecked when the partner has none) | HTTP 400 + `EBMS:0010` | no | — |
 | Unsigned | HTTP 400 + `EBMS:0101` under `bdew()` (RzÜ AS4 2.6 Kap. 5), `EBMS:0103` elsewhere | no | — |
 | Signed but unencrypted | HTTP 400 + `EBMS:0103` | no | — |
 | More than one payload part under `bdew()` (RzÜ AS4 2.6 Kap. 7.2) | HTTP 400 + `EBMS:0010` | no | — |
 | Decryption failed (any cause, one indistinguishable answer) | HTTP 400 + `EBMS:0102` | no | — |
 | Attachment digest mismatch | HTTP 400 + `EBMS:0101` | no | — |
 | Decompression failed, or output above `max_message_bytes` | HTTP 400 + `EBMS:0303` | no | — |
-| Test message (ebMS3 test service, or the Fahrplan service, with the ebMS3 test action; with or without a payload, which is never opened) | HTTP 200 + signed receipt (recorded, `accepted`, `is_test()`) | no | — |
+| Test message (ebMS3 test service, or the Fahrplan service, with the ebMS3 test action; a payload is opened and checked, never delivered) | HTTP 200 + signed receipt (recorded, `accepted`, `is_test()`) | no | — |
 | Duplicate (`Claim::Duplicate`) | HTTP 200 + a fresh signed receipt (recorded, `duplicate`) | no | unchanged |
 | In flight (`Claim::InFlight`) | HTTP 503 | no | unchanged |
 | `claim` failed | HTTP 500 + `EBMS:0004` | no | — |
@@ -230,6 +273,10 @@ fn endpoint(as4: &As4, store: impl DedupStore) -> Inbound {
 | Handler `Err(Reject::permanent(..))` | HTTP 200 + `EBMS:0004` Other (the sender does not retry) | yes | abandoned |
 | Handler returns `peppol::not_serviced()` | HTTP 200 + `EBMS:0004` with `PEPPOL:NOT_SERVICED` | yes | abandoned |
 | Handler `Ok`, then the audit record or `accept` fails | HTTP 500, no receipt | yes | abandoned |
+
+`eb:Description` names the violated rule, never a computed value; phase4 reads
+it from a response with HTTP 400 too. Every code has a crafted message in
+`tests/as4_error_codes.rs`.
 
 An unauthenticated sender never causes a private-key operation, dedup write
 or audit record. The order of checks is on the
@@ -277,12 +324,12 @@ certificate authorities. Trust the access point CA of your network:
 ```rust
 use asx::{as4::As4, peppol::{ap_anchor, Network, Smp}, LocalParty, Profile};
 
-fn peppol(local: LocalParty, http: impl asx::HttpClient) -> asx::Result<(As4, Smp)> {
+fn peppol(local: LocalParty) -> asx::Result<(As4, Smp)> {
     let as4 = As4::builder(Profile::peppol())
         .local(local)
         .trust_anchor(ap_anchor(Network::Production))
         .build()?;
-    Ok((as4, Smp::new(http, Network::Production)))
+    Ok((as4, Smp::new(Network::Production)?))
 }
 ```
 
@@ -294,41 +341,43 @@ is accepted as it is. Inbound, the signer must be named by a reference to an
 `#X509v3` BinarySecurityToken (Peppol AS4 2.0.3 §4.7); inline `X509Data` or a
 PKI path is refused with `EBMS:0103`.
 
-### Finding a partner
+### Sending a document
 
-`Smp::new(http, network)` finds a receiver through BDXL on the network's SML,
-verifies the SMP signature against the shipped G3 SMP CA, and returns a
-`Partner` (endpoint, AP certificate, party id from its CN).
+The unit of a Peppol message is the envelope: the business document inside a
+`StandardBusinessDocument` (Business Message Envelope 2.0). `Envelope::parse`
+reads its header once, and everything the AS4 message says comes from there:
+service, action, `originalSender`, `finalRecipient`.
+
+`Smp::lookup` finds the receiver through BDXL on the network's SML, verifies
+the SMP signature against the shipped G3 SMP CA, and returns a `Partner`
+(endpoint, AP certificate, party id from its CN), or `None` when the receiver
+is not registered for the document type and process.
 
 ```rust
-use asx::{as4::{As4, Message}, peppol::Smp, Payload};
+use asx::{as4::As4, peppol::{Envelope, Smp}};
 
-async fn send_to_participant(smp: &Smp, as4: &As4, ubl: Vec<u8>) -> asx::Result<()> {
-    let doc_type = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1";
-    let process = "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0";
+async fn send(smp: &Smp, as4: &As4, envelope: Vec<u8>) -> asx::Result<bool> {
+    let envelope = Envelope::parse(envelope)?;
     let partner = smp
-        .lookup(
-            "iso6523-actorid-upis::0088:5790002590993",
-            &format!("busdox-docid-qns::{doc_type}"),
-            &format!("cenbii-procid-ubl::{process}"),
-        )
+        .lookup(envelope.receiver(), envelope.document_type(), envelope.process())
         .await?;
-    as4.send(Message::to(&partner)
-        .service(process)
-        .action(doc_type)
-        .payload(Payload::new(ubl, "application/xml")))
-        .await?;
-    Ok(())
+    let Some(partner) = partner else {
+        return Ok(false); // not registered: no retry will change that
+    };
+    as4.send(envelope.message_to(&partner)).await?;
+    Ok(true)
 }
 ```
 
-`Smp::new` takes an
-[`HttpClient`](https://docs.rs/asx/latest/asx/trait.HttpClient.html). A
-looked-up partner is not registered with the client; it is validated against
-the profile at send. A receiver that does not serve a document type returns
-`Err(asx::peppol::not_serviced())` from its handler. The SBDH envelope is not
-built: put the complete envelope (Business Message Envelope 2.0) in the
-`Payload`.
+`Smp::new` uses the built-in HTTP client; `.http_client(..)` replaces it with
+an [`HttpClient`](https://docs.rs/asx/latest/asx/trait.HttpClient.html) of
+yours. A looked-up partner is not registered with the client; it is validated
+against the profile at send. Inbound, `original_sender()` and
+`final_recipient()` name corners 1 and 4; a business message without them is
+refused. asx does not compare them with the envelope: route on
+`Envelope::parse(payload.bytes().clone())?.receiver()`, which is what the
+business document says. A receiver that does not serve a document type returns
+`Err(asx::peppol::not_serviced())` from its handler.
 
 ### Message Level Status
 
@@ -365,4 +414,5 @@ decision, queueing and service-level monitoring stay the access point's.
 
 ## Not supported
 
-One-Way/Pull, split/join of large messages, Two-Way MEPs, ordered delivery.
+One-Way/Pull and the Two-Way bindings that need it, Two-Way/Sync,
+split/join of large messages, ordered delivery.

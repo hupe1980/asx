@@ -23,7 +23,7 @@ pub(crate) fn is_private_ip(addr: std::net::IpAddr) -> bool {
 
 /// IPv4 ranges that must not be reachable from egress.
 fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
+    let [a, b, c, _] = ip.octets();
     ip.is_loopback()            // 127.0.0.0/8
         || ip.is_private()      // 10/8, 172.16/12, 192.168/16
         || ip.is_link_local()   // 169.254.0.0/16 (incl. cloud metadata 169.254.169.254)
@@ -32,7 +32,7 @@ fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || ip.is_multicast()    // 224.0.0.0/4
         || a == 0               // 0.0.0.0/8 ("this host"; 0.0.0.0 routes to localhost)
         || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 carrier-grade NAT
-        || (a == 192 && b == 0) // 192.0.0.0/24 IETF protocol assignments
+        || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 IETF protocol assignments
         || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking (RFC 2544)
         || a >= 240 // 240.0.0.0/4 reserved (incl. 255/8)
 }
@@ -40,10 +40,11 @@ fn is_private_ipv4(ip: std::net::Ipv4Addr) -> bool {
 /// IPv6 ranges that must not be reachable from egress.
 ///
 /// Transition addresses that embed an IPv4 address — NAT64 `64:ff9b::/96`
-/// (RFC 6052) and `64:ff9b:1::/48` (RFC 8215), 6to4 `2002::/16` (RFC 3056)
-/// and IPv4-compatible `::/96` — are judged by the IPv4 they embed. Teredo
-/// `2001::/32` (RFC 4380) is refused wholesale: its embedded server address is
-/// not the destination.
+/// (RFC 6052), 6to4 `2002::/16` (RFC 3056) and IPv4-compatible `::/96` — are
+/// judged by the IPv4 they embed. Refused wholesale are local-use NAT64
+/// `64:ff9b:1::/48` (RFC 8215), where the operator's prefix length decides
+/// which bits are the IPv4 address (RFC 6052 §2.2), and Teredo `2001::/32`
+/// (RFC 4380), whose embedded server address is not the destination.
 fn is_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
     let seg = ip.segments();
     let low32 = std::net::Ipv4Addr::new(
@@ -53,9 +54,8 @@ fn is_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
         seg[7] as u8,
     );
     let nat64_wkp = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0];
-    let nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
     let ipv4_compatible = seg[0..6] == [0, 0, 0, 0, 0, 0];
-    if nat64_wkp || nat64_local || ipv4_compatible {
+    if nat64_wkp || ipv4_compatible {
         // `::` and `::1` fall here and are private as 0.0.0.0/8.
         return is_private_ipv4(low32);
     }
@@ -76,6 +76,8 @@ fn is_private_ipv6(ip: std::net::Ipv6Addr) -> bool {
         || (seg[0] & 0xfe00) == 0xfc00
         // link-local fe80::/10
         || (seg[0] & 0xffc0) == 0xfe80
+        // local-use NAT64 64:ff9b:1::/48
+        || seg[0..3] == [0x0064, 0xff9b, 0x0001]
         // Teredo 2001::/32
         || (seg[0] == 0x2001 && seg[1] == 0x0000)
         // documentation 2001:db8::/32
@@ -200,7 +202,12 @@ mod tests {
     fn transition_benchmark_and_documentation_ranges_are_private() {
         let private = [
             "64:ff9b::10.0.0.1", // NAT64 (RFC 6052) embedding 10.0.0.1
-            "64:ff9b:1::a00:1",  // local-use NAT64 (RFC 8215) embedding 10.0.0.1
+            "64:ff9b:1::a00:1",  // local-use NAT64 (RFC 8215), /96 form
+            // RFC 6052 §2.2 with a /48 prefix: 10.0.0.1 sits in bits 48 to
+            // 87, and the last 32 bits read as the public 8.8.8.8.
+            "64:ff9b:1:a00:0:100:808:808",
+            "192.0.0.1",         // IETF protocol assignments (RFC 6890)
+            "192.0.2.1",         // documentation (RFC 5737)
             "2002:0a00:0001::1", // 6to4 (RFC 3056) embedding 10.0.0.1
             "::10.0.0.1",        // IPv4-compatible
             "2001:0::1",         // Teredo (RFC 4380)
@@ -216,6 +223,8 @@ mod tests {
             "64:ff9b::8.8.8.8",
             "2002:0808:0808::1",
             "8.8.8.8",
+            "192.0.1.1", // only 192.0.0.0/24 and 192.0.2.0/24 are special
+            "192.0.78.9",
             "2606:4700::1111",
         ];
         for addr in public {

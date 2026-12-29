@@ -85,6 +85,8 @@ pub struct PeerSendRequest {
     pub ping: bool,
     pub payloads: Vec<TestPayload>,
     pub encrypt: bool,
+    /// The header of a `cef` message (`ControlHandler.cef` lists the fields).
+    pub header: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +96,9 @@ pub struct PeerSendResult {
     /// The raw HTTP response body phase4 received (the receipt, MIME or XML).
     pub receipt: Option<Vec<u8>>,
     pub receipt_content_type: Option<String>,
+    /// phase4's comparison of the receipt's references with the ones it
+    /// signed: `["ok"]`, `["not applicable"]` or its error messages.
+    pub receipt_check: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -111,6 +116,8 @@ pub struct PeerInboxEntry {
     pub signing_cert_sha256: String,
     pub decrypted: bool,
     pub parts: Vec<PartDigest>,
+    /// Everything the peer recorded, header values included.
+    pub raw: Value,
 }
 
 /// A running peer.
@@ -268,6 +275,7 @@ impl Phase4Peer {
             "messageId": req.message_id,
             "ping": req.ping,
             "encrypt": req.encrypt,
+            "header": req.header,
             "payloads": req.payloads.iter().map(|p| json!({
                 "mimeType": p.mime_type,
                 "base64": b64.encode(&p.bytes),
@@ -292,6 +300,12 @@ impl Phase4Peer {
                 .map(|s| b64.decode(s).map_err(infra))
                 .transpose()?,
             receipt_content_type: value["receiptContentType"].as_str().map(str::to_string),
+            receipt_check: value["receiptCheck"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
             error: value["error"].as_str().map(str::to_string),
         })
     }
@@ -327,6 +341,7 @@ impl Phase4Peer {
                         .collect()
                 })
                 .unwrap_or_default(),
+            raw: v,
         }))
     }
 

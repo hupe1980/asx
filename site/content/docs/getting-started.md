@@ -1,25 +1,31 @@
 +++
 title = "Getting started"
-description = "Install asx, send and receive AS4 and AS2 messages, and handle errors."
-aliases = ["/docs/reliability/"]
+description = "Install the asx crate, send your first AS4 or AS2 message from Rust, receive in axum, and handle errors and retries."
+aliases = ["/docs/reliability/", "/docs/migration/"]
+
+[extra]
+seo_title = "Getting started: send AS4 and AS2 messages from Rust"
 +++
+
+`asx` is a Rust library for AS2 and AS4 messaging. You build a client from a
+network profile, your keys and your partners; it signs, encrypts, sends and
+verifies.
 
 ## Install and features
 
 ```toml
 [dependencies]
-asx = "0.24"
+asx = "0.25"
 ```
 
-The package is `asx`; the library is `asx`. Features are additive and none
-changes what is checked:
+Features are additive and none changes what is checked:
 
 | Feature | Enables | Default |
 |---|---|---|
 | `as2` | AS2 (RFC 4130): `asx::as2` | yes |
 | `as4` | AS4 (ebMS3, eDelivery, BDEW, Peppol, ENTSOG): `asx::as4` | yes |
 | `http-client` | built-in HTTPS client (OpenSSL, pooled; see [outbound HTTP and TLS](@/docs/security.md#outbound-http-and-tls)) | yes |
-| `peppol` | `asx::peppol::Smp`: SMP lookup through BDXL; implies `as4` | no |
+| `peppol` | `asx::peppol`: envelopes, SMP lookup through BDXL, G3 trust anchors, Message Level Status; implies `as4` | no |
 | `metrics` | counters and histograms through the [`metrics`](https://docs.rs/metrics) facade | no |
 | `test-util` | `asx::testkit` (see [Testing](@/docs/testing.md)); `[dev-dependencies]` only | no |
 
@@ -35,13 +41,15 @@ pool. Build one client per local party at startup and share it.
 ## The four values you supply
 
 - a **[`Profile`](@/docs/profiles.md)**: the network preset (`Profile::bdew()`,
-  `peppol()`, `edelivery_1_15()`, `entsog()`, `as2()`), the only source of
+  `peppol()`, `edelivery()`, `entsog()`, `as2()`, `bdew_as2()`), the only source of
   security settings;
 - the **`LocalParty`**: your party id, a `Signer`, one or more `Decrypter`s
   and a TLS identity (required under BDEW with the built-in client);
 - the **`Partner`s**: party id, HTTPS endpoint (BDEW: taken from the
   encryption certificate), pinned signing certificates, encryption certificate;
-- at least one **trust anchor**: every signer, yours included, must chain to one.
+- at least one **trust anchor**: every signer, yours included, and every
+  certificate you encrypt to must chain to one. Add the CA that issued a
+  partner's certificate next to its root.
 
 `build()` validates everything against the profile once and returns
 `ErrorKind::Config` naming the setting and profile section. See
@@ -49,12 +57,12 @@ pool. Build one client per local party at startup and share it.
 
 ## Send an AS4 message
 
-The README's first golden path (`examples/as4_send.rs`) as a function:
+`examples/as4_send.rs` as a function:
 
 ```rust
 use asx::{as4::{As4, Message}, Certificate, KeyPair, LocalParty, Partner, Payload, Profile};
 
-async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: Certificate, edi: Vec<u8>) -> asx::Result<()> {
+async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: Certificate, partner_ca: Certificate, edi: Vec<u8>) -> asx::Result<()> {
     let as4 = As4::builder(Profile::bdew())
         .local(LocalParty::new("9900000000001")
             .party_type("urn:oasis:names:tc:ebcore:partyid-type:unregistered:BDEW")
@@ -62,6 +70,7 @@ async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: 
             .decrypter(enc)
             .tls_identity(tls))
         .trust_anchor(root)
+        .trust_anchor(partner_ca) // the Sub-CA that issued the partner's certificates
         .partner(partner.clone())
         .build()?;
     let receipt = as4
@@ -107,12 +116,13 @@ use asx::{as4::{As4, UserMessage}, MemoryDedup, Reject, Verified};
 
 async fn deliver(msg: Verified<UserMessage>) -> Result<(), Reject> {
     for p in msg.payloads() {
-        store(msg.message_id(), p.bytes()).await?;
+        // `message_id()` is the partner's text; this key is safe anywhere.
+        store(msg.dedup_key(), p.bytes()).await?;
     }
     Ok(())
 }
 
-async fn store(_id: &str, _bytes: &[u8]) -> std::io::Result<()> {
+async fn store(_key: &str, _bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -125,8 +135,9 @@ The endpoint verifies the message, claims it in the `DedupStore`, calls your
 handler and answers: `Ok` gets a signed receipt, `Err(Reject::new(..))` an
 `EBMS:0202` delivery failure the sender may retry, `Err(Reject::permanent(..))`
 an `EBMS:0004` it does not retry (use it after dead-lettering), a duplicate a
-fresh receipt without calling the handler. The full table is on the [AS4 page](@/docs/as4.md#what-the-sender-is-told); the complete
-program is `examples/as4_receive_axum.rs`.
+fresh receipt without calling the handler. The full table is on the
+[AS4 page](@/docs/as4.md#what-the-sender-is-told); the complete program is
+`examples/as4_receive_axum.rs`.
 
 `MemoryDedup` forgets everything on restart; in production implement
 [`DedupStore`](@/docs/persistence.md) over your database.
@@ -158,7 +169,7 @@ There is one [`Error`](https://docs.rs/asx/latest/asx/struct.Error.html):
 
 | Method | Answers |
 |---|---|
-| `kind()` | `Config` (nothing sent), `Rejected` (we refused an inbound message, receipt or MDN), `PartnerError` (the partner refused ours), `Transport` (definitely not delivered), `Indeterminate` (possibly delivered: timeout after writing, no or unverifiable receipt), `Backend` (your `DedupStore`, `AuditSink`, `Signer` or `Decrypter` failed) |
+| `kind()` | `Config` (nothing sent), `Rejected` (we refused an inbound message, receipt or MDN), `PartnerError` (the partner refused ours), `Transport` (definitely not delivered), `Indeterminate` (possibly delivered: timeout after writing, no or unverifiable receipt), `Backend` (your `AuditSink` or `Signer` failed) |
 | `is_retryable()` | whether resending the **same** message is safe and may succeed: `Transport`, `Indeterminate`, partner `EBMS:0202` or AS2 `unexpected-processing-error`, a partner error with HTTP 5xx, and `Backend` unless the evidence shows delivery |
 | `ebms_code()` / `mdn_disposition()` | the AS4 error code or AS2 disposition |
 | `evidence()` | the audit record that exists despite the error (unverifiable receipt bytes, the partner's `eb:Error` or negative MDN) |
@@ -190,7 +201,15 @@ async fn attempt(as4: &As4, partner: &Partner, id: &str, first_attempt: SystemTi
 }
 ```
 
+A `Message` has its id and timestamp from the start (`msg.id()`), so within
+one process sending a clone again is enough.
+
 An asx receiver accepts an `eb:Timestamp` up to 300 s ahead and 7 days
 behind, so a retry within 7 days is answered as a duplicate with a fresh
-receipt. Message ids must be RFC 2822 `id-left@id-right` (`"{outbox_id}@{your-domain}"`);
-`send` refuses anything else with `Config`.
+receipt. Other receivers differ: phase4 forgets a message id after 10 minutes
+by default (a later resend is delivered again) and before that answers
+`EBMS:4001` instead of a receipt. asx reports that code as `Indeterminate` and
+not retryable: the message arrived, but you hold no receipt.
+
+Message ids must be RFC 2822 `id-left@id-right`
+(`"{outbox_id}@{your-domain}"`); `send` refuses anything else with `Config`.

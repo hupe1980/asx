@@ -44,7 +44,7 @@ impl Default for Validity {
 
 impl Validity {
     /// One hour back to ten years ahead: the window of [`TestCa::issue`] and
-    /// [`KeyPair::self_signed`].
+    /// [`TestKey::self_signed`].
     fn ten_years() -> Validity {
         let now = SystemTime::now();
         Validity {
@@ -118,14 +118,14 @@ fn ec_key(curve: Nid) -> PKey<Private> {
 ///
 /// `Debug` prints the certificate subject only: the key is a secret.
 #[derive(Clone)]
-pub struct KeyPair {
+pub struct TestKey {
     /// PEM-encoded X.509 certificate.
     pub cert_pem: Vec<u8>,
     /// PEM-encoded PKCS#8 private key.
     pub key_pem: Vec<u8>,
 }
 
-impl std::fmt::Debug for KeyPair {
+impl std::fmt::Debug for TestKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let subject = X509::from_pem(&self.cert_pem)
             .ok()
@@ -136,17 +136,17 @@ impl std::fmt::Debug for KeyPair {
                     .map(|cn| String::from_utf8_lossy(cn.data().as_slice()).into_owned())
             })
             .unwrap_or_else(|| "<unparseable>".to_string());
-        f.debug_struct("KeyPair")
+        f.debug_struct("TestKey")
             .field("subject_cn", &subject)
             .field("key_pem", &"<redacted>")
             .finish()
     }
 }
 
-impl KeyPair {
+impl TestKey {
     /// A self-signed leaf: `digitalSignature` plus `keyEncipherment` (RSA) or
     /// `keyAgreement` (EC), valid from an hour ago for ten years.
-    pub fn self_signed(subject_cn: &str, alg: KeyAlg) -> KeyPair {
+    pub fn self_signed(subject_cn: &str, alg: KeyAlg) -> TestKey {
         let key = alg.generate();
         let name = cn(subject_cn);
         let cert = build_cert(
@@ -160,7 +160,7 @@ impl KeyPair {
             Validity::ten_years(),
             &[],
         );
-        KeyPair {
+        TestKey {
             cert_pem: cert.to_pem().expect("cert pem"),
             key_pem: key.private_key_to_pem_pkcs8().expect("key pem"),
         }
@@ -299,12 +299,12 @@ pub struct IssueOptions {
     pub eku: Vec<Eku>,
     /// The PKCS#8 PEM private key to certify (a re-certification: a new
     /// certificate and serial over an existing key pair, e.g.
-    /// [`KeyPair::key_pem`]); a fresh key of the given algorithm when `None`.
+    /// [`TestKey::key_pem`]); a fresh key of the given algorithm when `None`.
     /// The key must be of that algorithm (it selects the key usage).
     pub key_pem: Option<Vec<u8>>,
     /// Certify an EC public key as a compressed point (SEC 1 §2.3.3) instead
     /// of an uncompressed one: one key, another `subjectPublicKeyInfo`
-    /// encoding. The returned [`KeyPair::key_pem`] is the private key either
+    /// encoding. The returned [`TestKey::key_pem`] is the private key either
     /// way. Ignored for RSA.
     pub compressed_point: bool,
     /// The subjectKeyIdentifier to write instead of the one derived from
@@ -383,7 +383,7 @@ impl TestCa {
     }
 
     /// List `pair` in this CA's published CRL.
-    pub fn revoke(&self, pair: &KeyPair) {
+    pub fn revoke(&self, pair: &TestKey) {
         self.inner
             .revoked
             .lock()
@@ -466,7 +466,7 @@ impl TestCa {
 
     /// `leaf` (issued by this CA) with the certificates above it, as the
     /// library's key: the signer then presents the whole path.
-    pub fn chain_key_pair(&self, leaf: &KeyPair) -> asx::KeyPair {
+    pub fn chain_key_pair(&self, leaf: &TestKey) -> asx::KeyPair {
         let mut pem = leaf.cert_pem.clone();
         if !self.inner.chain.is_empty() {
             pem.extend_from_slice(&self.inner.cert_pem);
@@ -521,6 +521,7 @@ impl TestCa {
         TestParty {
             id: mp_id.to_string(),
             party_type: Some(BDEW_PARTY_TYPE.to_string()),
+            agreement: None,
             endpoint: Some(url.to_string()),
             signing: issue("sig", false),
             encryption: issue("enc", false),
@@ -537,6 +538,7 @@ impl TestCa {
             endpoint: None,
             id: cn.to_string(),
             party_type: None,
+            agreement: None,
             signing: ap.clone(),
             encryption: ap,
             tls: self.issue(&format!("{cn} tls"), KeyAlg::Rsa2048),
@@ -544,12 +546,23 @@ impl TestCa {
         }
     }
 
-    /// An RSA party (eDelivery 1.15, ENTSOG): separate RSA 2048 pairs.
+    /// An ENTSOG party: [`rsa_party`](Self::rsa_party) with an EIC, the
+    /// profile's party type and [`ENTSOG_AGREEMENT`].
+    pub fn entsog_party(&self, eic: &str) -> TestParty {
+        TestParty {
+            party_type: None,
+            agreement: Some(ENTSOG_AGREEMENT.to_string()),
+            ..self.rsa_party(eic)
+        }
+    }
+
+    /// An RSA party (eDelivery): separate RSA 2048 pairs.
     pub fn rsa_party(&self, name: &str) -> TestParty {
         TestParty {
             endpoint: None,
             id: name.to_string(),
             party_type: Some(UNREGISTERED_PARTY_TYPE.to_string()),
+            agreement: None,
             signing: self.issue(&format!("{name} sig"), KeyAlg::Rsa2048),
             encryption: self.issue(&format!("{name} enc"), KeyAlg::Rsa2048),
             tls: self.issue(&format!("{name} tls"), KeyAlg::Rsa2048),
@@ -567,6 +580,7 @@ impl TestCa {
             endpoint: None,
             id: mp_id.to_string(),
             party_type: None,
+            agreement: None,
             signing: pair.clone(),
             encryption: pair,
             tls: self.issue(&format!("{mp_id} tls"), KeyAlg::Rsa3072),
@@ -581,6 +595,7 @@ impl TestCa {
             endpoint: None,
             id: as2_id.to_string(),
             party_type: None,
+            agreement: None,
             signing: pair.clone(),
             encryption: pair,
             tls: self.issue(&format!("{as2_id} tls"), KeyAlg::Rsa2048),
@@ -597,7 +612,7 @@ impl TestCa {
     }
 
     /// Issue a leaf with the given subject attributes.
-    pub fn issue_named(&self, subject: &[(Nid, &str)], alg: KeyAlg) -> KeyPair {
+    pub fn issue_named(&self, subject: &[(Nid, &str)], alg: KeyAlg) -> TestKey {
         let mut name = X509NameBuilder::new().expect("name builder");
         for (nid, value) in subject {
             name.append_entry_by_nid(*nid, value)
@@ -607,14 +622,14 @@ impl TestCa {
     }
 
     /// Issue a leaf certificate for `subject_cn` (key usages as for
-    /// [`KeyPair::self_signed`]), valid from an hour ago for ten years.
-    pub fn issue(&self, subject_cn: &str, alg: KeyAlg) -> KeyPair {
+    /// [`TestKey::self_signed`]), valid from an hour ago for ten years.
+    pub fn issue(&self, subject_cn: &str, alg: KeyAlg) -> TestKey {
         self.issue_leaf(cn(subject_cn), alg, IssueOptions::default())
     }
 
     /// Issue a leaf certificate for `subject_cn` valid exactly for `validity`:
     /// expired, not yet valid or about to expire, on purpose.
-    pub fn issue_with(&self, subject_cn: &str, alg: KeyAlg, validity: Validity) -> KeyPair {
+    pub fn issue_with(&self, subject_cn: &str, alg: KeyAlg, validity: Validity) -> TestKey {
         self.issue_leaf(
             cn(subject_cn),
             alg,
@@ -632,7 +647,7 @@ impl TestCa {
         subject_cn: &str,
         alg: KeyAlg,
         options: IssueOptions,
-    ) -> KeyPair {
+    ) -> TestKey {
         let subject = if options.subject.is_empty() {
             cn(subject_cn)
         } else {
@@ -646,7 +661,7 @@ impl TestCa {
         self.issue_leaf(subject, alg, options)
     }
 
-    fn issue_leaf(&self, subject: X509Name, alg: KeyAlg, options: IssueOptions) -> KeyPair {
+    fn issue_leaf(&self, subject: X509Name, alg: KeyAlg, options: IssueOptions) -> TestKey {
         let key = match &options.key_pem {
             Some(pem) => {
                 PKey::private_key_from_pem(pem).expect("IssueOptions::key_pem is a PEM private key")
@@ -671,7 +686,7 @@ impl TestCa {
             &extensions,
             options.ski.as_deref(),
         );
-        KeyPair {
+        TestKey {
             cert_pem: cert.to_pem().expect("leaf pem"),
             key_pem: key.private_key_to_pem_pkcs8().expect("leaf key pem"),
         }
@@ -733,7 +748,7 @@ impl TestCa {
     /// `keyCompromise` and revocation date `this_update`.
     pub fn crl(
         &self,
-        revoked: &[&KeyPair],
+        revoked: &[&TestKey],
         this_update: SystemTime,
         next_update: SystemTime,
     ) -> Vec<u8> {
@@ -771,7 +786,7 @@ impl TestCa {
     /// `thisUpdate`/`nextUpdate` (`producedAt` = `this_update`).
     pub fn ocsp(
         &self,
-        leaf: &KeyPair,
+        leaf: &TestKey,
         revoked: bool,
         this_update: SystemTime,
         next_update: SystemTime,
@@ -888,7 +903,7 @@ pub struct CrlBuilder<'a> {
 
 impl CrlBuilder<'_> {
     /// List `pair` (issued by the signing CA).
-    pub fn revoke(mut self, pair: &KeyPair) -> Self {
+    pub fn revoke(mut self, pair: &TestKey) -> Self {
         self.entries.push((serial_of(pair), None));
         self
     }
@@ -901,7 +916,7 @@ impl CrlBuilder<'_> {
 
     /// List `pair`, issued by `issuer`, with a `CertificateIssuer` entry
     /// extension (an indirect CRL, RFC 5280 §5.3.3).
-    pub fn revoke_issued_by(mut self, pair: &KeyPair, issuer: &TestCa) -> Self {
+    pub fn revoke_issued_by(mut self, pair: &TestKey, issuer: &TestCa) -> Self {
         self.entries
             .push((serial_of(pair), Some(issuer.name_der())));
         self
@@ -1041,7 +1056,7 @@ fn serial_of_x509(cert: &X509Ref) -> Vec<u8> {
     cert.serial_number().to_bn().expect("serial").to_vec()
 }
 
-fn serial_of(pair: &KeyPair) -> Vec<u8> {
+fn serial_of(pair: &TestKey) -> Vec<u8> {
     serial_of_x509(&X509::from_pem(&pair.cert_pem).expect("certificate"))
 }
 
@@ -1050,6 +1065,10 @@ pub const BDEW_PARTY_TYPE: &str = "urn:oasis:names:tc:ebcore:partyid-type:unregi
 /// `urn:oasis:names:tc:ebcore:partyid-type:unregistered`.
 pub const UNREGISTERED_PARTY_TYPE: &str = "urn:oasis:names:tc:ebcore:partyid-type:unregistered";
 
+/// The agreement every [`TestCa::entsog_party`] has with every other.
+pub const ENTSOG_AGREEMENT: &str =
+    "http://entsog.eu/communication/agreements/21X-EU-A-X0A0Y-Z/21X-EU-B-P0Q0R-S/1";
+
 /// One party's key material for a profile, issued by a [`TestCa`].
 #[derive(Debug, Clone)]
 pub struct TestParty {
@@ -1057,15 +1076,18 @@ pub struct TestParty {
     pub id: String,
     /// The party-id type the profile expects, if the caller sets one.
     pub party_type: Option<String>,
+    /// The agreement [`partner`](Self::partner) names, if the profile needs
+    /// one of its own.
+    pub agreement: Option<String>,
     /// The AS4 endpoint its certificates name (a BDEW party's URI
     /// subjectAltName); `None` for the other profiles.
     pub endpoint: Option<String>,
     /// Signs messages, receipts and MDNs.
-    pub signing: KeyPair,
+    pub signing: TestKey,
     /// Decrypts inbound messages.
-    pub encryption: KeyPair,
+    pub encryption: TestKey,
     /// The TLS client identity.
-    pub tls: KeyPair,
+    pub tls: TestKey,
     /// The issuing CA certificate (PEM).
     pub anchor_pem: Vec<u8>,
 }
@@ -1096,6 +1118,9 @@ impl TestParty {
             .encryption_cert(self.encryption.certificate());
         if let Some(t) = &self.party_type {
             partner = partner.party_type(t);
+        }
+        if let Some(agreement) = &self.agreement {
+            partner = partner.agreement(agreement);
         }
         partner
     }

@@ -17,6 +17,8 @@ pub const BDEW_AGREEMENT: &str = "https://www.bdew.de/as4/communication/agreemen
 pub const BDEW_ACTION: &str = "http://docs.oasis-open.org/ebxml-msg/as4/200902/action";
 /// BDEW Kap. 2.3.1.1 party-id type for 99-prefixed MP-IDs.
 pub const BDEW_PARTY_TYPE: &str = "urn:oasis:names:tc:ebcore:partyid-type:unregistered:BDEW";
+/// Peppol AS4 2.0.3 §4.5.
+pub const PEPPOL_PARTY_TYPE: &str = "urn:fdc:peppol.eu:2017:identifiers:ap";
 /// The crate's MP-ID in the BDEW variant.
 pub const CRATE_MP_ID: &str = "9900000000001";
 /// phase4's MP-ID in the BDEW variant.
@@ -27,9 +29,10 @@ pub const PHASE4_MP_ID: &str = "9900000000002";
 pub enum ProfileVariant {
     /// phase4 `bdew` ↔ `Profile::bdew()`.
     Bdew,
-    /// phase4 `cef` ↔ `Profile::edelivery_1_15()` (the peer's `/control/send`
-    /// does not implement it).
+    /// phase4 `cef` (four corners) ↔ `Profile::edelivery()`.
     Cef,
+    /// phase4 `peppol` ↔ `Profile::peppol()`.
+    Peppol,
 }
 
 /// The collaboration values of a variant.
@@ -51,15 +54,13 @@ impl ProfileVariant {
         match self {
             ProfileVariant::Bdew => "bdew",
             ProfileVariant::Cef => "cef",
+            ProfileVariant::Peppol => "peppol",
         }
     }
 
     /// The phase4 profile id the variant's endpoint is fixed to.
     pub fn phase4_profile_id(&self) -> &'static str {
-        match self {
-            ProfileVariant::Bdew => "bdew",
-            ProfileVariant::Cef => "cef",
-        }
+        self.id()
     }
 
     /// `/as4/<id>`.
@@ -71,7 +72,8 @@ impl ProfileVariant {
     pub fn profile(&self) -> Profile {
         match self {
             ProfileVariant::Bdew => Profile::bdew(),
-            ProfileVariant::Cef => Profile::edelivery_1_15(),
+            ProfileVariant::Cef => Profile::edelivery(),
+            ProfileVariant::Peppol => Profile::peppol(),
         }
     }
 
@@ -94,6 +96,14 @@ impl ProfileVariant {
                     "urn:oasis:names:tc:ebcore:partyid-type:unregistered".into(),
                 ),
                 service: "urn:asx:test:service".into(),
+                action: Some("urn:asx:test:action".into()),
+                agreement: Some("urn:asx:test:agreement".into()),
+            },
+            // Seat ids: phase4 checks their form, and that they are the CNs.
+            ProfileVariant::Peppol => Collaboration {
+                crate_party: ("POP000001".into(), PEPPOL_PARTY_TYPE.into()),
+                phase4_party: ("POP000002".into(), PEPPOL_PARTY_TYPE.into()),
+                service: "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0".into(),
                 action: None,
                 agreement: None,
             },
