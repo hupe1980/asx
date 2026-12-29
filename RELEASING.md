@@ -1,12 +1,13 @@
 # Releasing asx
 
-Two workflows, mirrored by two `just` recipes:
+Three workflows; two `just` recipes run the CI jobs locally:
 
 | Local | CI |
 |---|---|
 | `just ci` | `.github/workflows/ci.yml` jobs `check`, `features`, `msrv`, `deny` |
 | `just interop` | `.github/workflows/ci.yml` job `interop` |
 | — | `.github/workflows/release.yml` on a `v*` tag |
+| `just site` | `.github/workflows/site.yml` |
 
 ## CI workflows
 
@@ -18,17 +19,23 @@ Two workflows, mirrored by two `just` recipes:
 | `features` | `cargo hack check --each-feature` with `-D warnings`: no default features, each feature alone, all features; once with `--lib --tests`, once `--lib --no-dev-deps` (the dev-dependencies enable `test-util`) |
 | `msrv` | `cargo +1.88 check --workspace --all-features` |
 | `deny` | `cargo deny check advisories licenses bans sources` (`deny.toml`) |
-| `interop` | the `#[ignore]`d oracle suites: openssl CLI (AS2 S/MIME, BDEW mutual TLS), xmlsec1, Redis, and phase4 4.8.1 as the BDEW counterparty. The phase4 peer is built in the job from `tests/fixtures/phase4` (GitHub Actions layer cache) and passed in `ASX_PHASE4_IMAGE` |
+| `interop` | the `#[ignore]`d oracle suites: openssl CLI (AS2 S/MIME, BDEW mutual TLS), xmlsec1, Redis, and phase4 4.9.3 as the BDEW, Peppol and eDelivery counterparty. The phase4 peer is built in the job from `tests/fixtures/phase4` (GitHub Actions layer cache) and passed in `ASX_PHASE4_IMAGE` |
 
 Not in CI: `just public-api` (needs nightly and `cargo-public-api`; run it on
-every API change, the snapshot is `tests/public-api.txt`, budget 205 items) and
+every API change, the snapshot is `tests/public-api.txt`, budget 237 items) and
 Holodeck B2B (`tests/interop_holodeck_counterparty.rs`, arm64-only image).
 
 `site.yml` builds the documentation site on pull requests that touch `site/`
 and deploys it from `main`.
 
+`just fuzz` is not in CI either: it searches every parser of untrusted input
+for a panic, a broken invariant or a difference from libxml2 and `mailparse`,
+60 seconds each. An input that fails goes to `tests/fixtures/fuzz/<target>/`
+with its fix; `tests/fuzz_targets.rs` replays it in every test run.
+
 Tools for the local recipes: `cargo-hack`, `cargo-deny`, the 1.88 toolchain,
-Docker and `openssl` for `just interop`, `zola` for `just site`.
+Docker and `openssl` for `just interop`, a nightly toolchain, `cargo-fuzz` and
+libxml2 for `just fuzz`, `zola` for `just site`.
 
 ## Cutting a release
 
@@ -36,8 +43,8 @@ Docker and `openssl` for `just interop`, `zola` for `just site`.
    [SemVer policy](CHANGELOG.md#semver-policy); rename `## [Unreleased]` in
    `CHANGELOG.md` to `## [X.Y.Z] — YYYY-MM-DD` and open a new empty
    `## [Unreleased]`.
-2. Run `just ci`, `just interop`, `just package` and, if the API changed,
-   `just public-api`.
+2. Run `just ci`, `just interop`, `just package`, `just fuzz` and, if the API
+   changed, `just public-api`. No fuzzing crash may be open.
 3. Merge to `main` and wait for CI.
 4. Tag and push:
 

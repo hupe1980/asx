@@ -39,6 +39,7 @@ pub(crate) fn inbound(
     }))
 }
 
+#[derive(Clone)]
 struct As4Inbound {
     client: As4,
     dedup: Arc<dyn DedupStore>,
@@ -54,11 +55,7 @@ impl InboundCore for As4Inbound {
         &self,
         request: http::Request<Bytes>,
     ) -> BoxFuture<'static, http::Response<Full<Bytes>>> {
-        let this = As4Inbound {
-            client: self.client.clone(),
-            dedup: self.dedup.clone(),
-            handler: self.handler.clone(),
-        };
+        let this = self.clone();
         Box::pin(async move {
             let session = this.client.0.inbound_session.clone();
             let span = receive_span("as4", &session);
@@ -103,7 +100,8 @@ impl As4Inbound {
                 ErrorCode::InteropViolation,
                 "the request carries more than one Content-Type header",
                 crate::core::ErrorContext::new("as4_receive_push"),
-            );
+            )
+            .answered(Ebms::MimeInconsistency);
             let (response, code) = refusal(&err, self.client.config());
             return (response, ReceiveOutcome::Rejected, None, Some(err), code);
         }
@@ -116,6 +114,10 @@ impl As4Inbound {
         let body = request.into_body();
         let verified = match self.verify(body, content_type).await {
             Ok(verified) => verified,
+            Err(err) if err.code == ErrorCode::StorageBackendFailure => {
+                let message_id = err.context.message_id.clone().unwrap_or_default();
+                return self.backend_failure(&message_id, err.message);
+            }
             Err(err) => {
                 let (response, code) = refusal(&err, self.client.config());
                 return (
@@ -190,7 +192,10 @@ impl As4Inbound {
                 return self.backend_failure(&message_id, format!("dedup claim failed: {err}"));
             }
         };
-        self.deliver(verified, key, token).await
+        let this = self.clone();
+        crate::inbound::to_the_end(async move { this.deliver(verified, key, token).await })
+            .await
+            .unwrap_or_else(|| self.backend_failure(&message_id, "the delivery panicked"))
     }
 
     /// The record builder of one authenticated inbound leg. Its `record_id`
@@ -287,17 +292,31 @@ impl As4Inbound {
             }
         };
         let user_message = UserMessage {
+            dedup_key: key.clone(),
             message_id: parsed.message_id.clone(),
             conversation_id: parsed.conversation_id.clone().unwrap_or_default(),
             from: parsed.sender_party_id().to_string(),
             service: parsed.service.clone().unwrap_or_default(),
             action: parsed.action.clone(),
+            service_type: parsed.service_type.clone(),
+            roles: (
+                parsed.from_role.clone().unwrap_or_default(),
+                parsed.to_role.clone().unwrap_or_default(),
+            ),
+            in_reply_to: parsed.ref_to_message_id.clone(),
+            original_sender: parsed
+                .property(super::ORIGINAL_SENDER)
+                .map(super::Property::as_participant),
+            final_recipient: parsed
+                .property(super::FINAL_RECIPIENT)
+                .map(super::Property::as_participant),
+            properties: parsed.properties.clone(),
             payloads: verified
                 .payloads
                 .iter()
                 .map(|(_, bytes, mime_type, properties)| {
                     properties.iter().fold(
-                        Payload::new(Bytes::from(bytes.clone()), mime_type.as_str()),
+                        Payload::new(bytes.clone(), mime_type.as_str()),
                         |payload, (name, value)| payload.property(name, value),
                     )
                 })
@@ -346,7 +365,7 @@ impl As4Inbound {
             }
             Err(reject) => {
                 self.abandon(&key, &token).await;
-                // A refusal is an ebMS signal (eDelivery 1.15 §3.3.2).
+                // A refusal is an ebMS signal (eDelivery 1.16 §3.3.2).
                 let (error, description, detail) = match reject.fault {
                     Fault::DeliveryFailure => (
                         Ebms::DeliveryFailure,
@@ -376,7 +395,11 @@ impl As4Inbound {
                     with_body(StatusCode::OK, SOAP, body),
                     ReceiveOutcome::Rejected,
                     Some(message_id),
-                    None,
+                    Some(AsxError::new(
+                        ErrorCode::PolicyViolation,
+                        reject.describe(),
+                        ErrorContext::new("as4_inbound_handler"),
+                    )),
                     Some(code),
                 )
             }
@@ -443,6 +466,7 @@ impl As4Inbound {
             })
             .await?
         };
+        check_agreement(self.client.config(), &authenticated.parsed)?;
         let outcome = self
             .client
             .config()
@@ -466,6 +490,7 @@ impl As4Inbound {
         }
         let authenticated = Arc::new(authenticated);
         let answers: Answers = Arc::default();
+        let message_id = authenticated.parsed.message_id.clone();
         let config_owner = self.client.clone();
         for pass in 0..2 {
             let keys = Arc::new(Keys::new(&config_owner, answers.clone()));
@@ -496,14 +521,14 @@ impl As4Inbound {
             }
             let decrypters = &self.client.config().local.decrypters;
             for (index, op) in pending {
-                let answer = decrypters[index]
-                    .decrypter
-                    .decrypt(op.as_public())
-                    .await
-                    .inspect_err(|err| {
-                        tracing::warn!(target: "asx", error = %err, "the decrypter failed");
-                    })
-                    .ok();
+                let decrypter = decrypters[index].decrypter.as_ref();
+                let answer =
+                    crate::keys::ask(decrypter, op.as_public())
+                        .await
+                        .map_err(|mut err| {
+                            err.context.message_id = Some(message_id.clone());
+                            err
+                        })?;
                 answers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -519,7 +544,7 @@ impl As4Inbound {
         let config = self.client.config();
         let signer = &config.local.signer_ref().signer;
         let algorithm = config.profile.signature_algorithm();
-        let receipt_id = super::client::fresh_message_id().map_err(|e| e.to_string())?;
+        let receipt_id = crate::message_id::fresh();
         // One clock read for the wire and the record.
         let now = config.clock.now();
         let draft = super::signals::draft_receipt(
@@ -574,62 +599,76 @@ fn error_body(
     description: &str,
     detail: Option<&str>,
 ) -> Vec<u8> {
-    let id = super::client::fresh_message_id().unwrap_or_else(|_| "error@asx".to_string());
+    let id = crate::message_id::fresh();
     super::signals::error_signal(now, &id, ref_to, error, description, detail).unwrap_or_default()
 }
 
 /// The HTTP response for a refused message, and the `eb:Error` code it
-/// carries (none for 413). The one mapping from a refusal to its code.
+/// carries (none for 413): the one the refusal names, else by its kind.
 fn refusal(
     err: &AsxError,
     config: &crate::builder::ClientConfig,
 ) -> (http::Response<Full<Bytes>>, Option<&'static str>) {
-    let error = if err.code == ErrorCode::PayloadTooLarge {
+    if err.code == ErrorCode::PayloadTooLarge {
         return (empty(StatusCode::PAYLOAD_TOO_LARGE), None);
-    } else if err.context.stage == super::receive::TO_PARTY_STAGE {
-        // eb:To names another party (ebMS3 §6.7.1 ValueInconsistent).
-        Ebms::ValueInconsistent
-    } else if err
-        .message
-        .contains("signature is required but not present")
-    {
-        // Unsigned where the profile requires a signature: EBMS:0101 under
-        // BDEW (RzÜ AS4 2.6 Kap. 5, Verstoßvariante 2), EBMS:0103 elsewhere.
-        if config.profile.unsigned_fails_authentication() {
-            Ebms::FailedAuthentication
-        } else {
-            Ebms::PolicyNoncompliance
-        }
-    } else if err.context.stage == super::receive::PAYLOAD_COUNT_STAGE {
-        // More parts than the profile allows (RzÜ AS4 2.6 Kap. 7.2: one).
-        Ebms::ProcessingModeMismatch
-    } else if err.context.stage.contains("decompress") {
-        Ebms::DecompressionFailure
-    } else {
-        match err.code {
-            ErrorCode::DecryptionFailed => Ebms::FailedDecryption,
-            ErrorCode::SecurityVerificationFailed
-            | ErrorCode::CertificateExpired
-            | ErrorCode::CertificateRevoked => Ebms::FailedAuthentication,
-            ErrorCode::PolicyViolation => Ebms::PolicyNoncompliance,
-            _ => Ebms::Other,
-        }
-    };
+    }
+    let error = err.context.ebms.unwrap_or(match err.code {
+        ErrorCode::DecryptionFailed => Ebms::FailedDecryption,
+        ErrorCode::SecurityVerificationFailed
+        | ErrorCode::CertificateExpired
+        | ErrorCode::CertificateRevoked => Ebms::FailedAuthentication,
+        ErrorCode::PolicyViolation => Ebms::PolicyNoncompliance,
+        _ => Ebms::Other,
+    });
     let code = error.code();
-    // The decryption failure text is uniform: never the cause.
-    let description = if code == "EBMS:0102" {
-        "decryption failed".to_string()
-    } else {
-        err.message.clone()
+    // A refusal names the rule, so the partner can act on it. A decryption
+    // failure has one text: its cause would be an oracle.
+    let description = match error {
+        Ebms::FailedDecryption => "decryption failed",
+        _ => &err.message,
     };
     let body = error_body(
         config.clock.now(),
         err.context.message_id.as_deref(),
         error,
-        &description,
+        description,
         None,
     );
     (with_body(StatusCode::BAD_REQUEST, SOAP, body), Some(code))
+}
+
+/// The signed `eb:AgreementRef` is one the profile fixes or the configured
+/// partner names (eDelivery AS4 1.16 §3.2.2: a receiver takes it into
+/// account). Checked before revocation and any key use.
+fn check_agreement(
+    config: &crate::builder::ClientConfig,
+    parsed: &super::ParsedAs4UserMessage,
+) -> Result<(), AsxError> {
+    let from = parsed.sender_party_id();
+    let agreed = match config.policy_for(parsed.from_party_type.as_deref(), from) {
+        Some(policy) => policy.agreements(),
+        None => config
+            .profile
+            .agreement_ref()
+            .map(str::to_owned)
+            .into_iter()
+            .collect(),
+    };
+    let named = parsed.agreement.as_deref();
+    if agreed.is_empty() || agreed.iter().any(|a| Some(a.as_str()) == named) {
+        return Ok(());
+    }
+    let mut context = ErrorContext::new("as4_inbound_agreement");
+    context.message_id = Some(parsed.message_id.clone());
+    Err(AsxError::new(
+        ErrorCode::PolicyViolation,
+        match named {
+            Some(named) => format!("eb:AgreementRef {named:?} is not an agreement with {from:?}"),
+            None => format!("no eb:AgreementRef; messages from {from:?} are sent under one"),
+        },
+        context,
+    )
+    .answered(Ebms::ProcessingModeMismatch))
 }
 
 // ── Sender authorization ─────────────────────────────────────────────────────

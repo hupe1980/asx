@@ -126,7 +126,7 @@ fn timestamp_older_than_the_dedup_retention_is_refused() {
     assert_eq!(err.code, ErrorCode::SecurityVerificationFailed);
 }
 
-/// The future bound stays the clock skew of eDelivery 1.15 §5.1.3 (300 s).
+/// The future bound stays the clock skew (300 s).
 #[test]
 fn timestamp_more_than_300_s_in_the_future_is_refused() {
     let now = crate::clock::system().now();

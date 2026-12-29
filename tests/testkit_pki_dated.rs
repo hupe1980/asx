@@ -3,7 +3,7 @@
 //! `thisUpdate`/`nextUpdate`. The dates are checked with the `openssl` CLI,
 //! a foreign parser; a missing tool fails the test, it never skips it.
 
-use asx::testkit::pki::{KeyAlg, KeyPair, TestCa, Validity};
+use asx::testkit::pki::{KeyAlg, TestCa, TestKey, Validity};
 use openssl::asn1::Asn1Time;
 use openssl::x509::X509;
 use std::path::PathBuf;
@@ -158,12 +158,12 @@ fn an_expired_signer_is_refused_at_build_as_config() {
 async fn an_expired_partner_certificate_is_refused_at_send_as_config() {
     let ca = TestCa::new("asx-dated-ca", KeyAlg::Rsa2048);
     let local = ca.rsa_party("sender");
-    let client = asx::as4::As4::builder(asx::Profile::edelivery_1_15())
+    let client = asx::as4::As4::builder(asx::Profile::edelivery())
         .local(local.local())
         .trust_anchor(ca.anchor())
         .build()
         .unwrap();
-    let stale: KeyPair = ca.issue_with("receiver enc", KeyAlg::Rsa2048, expired());
+    let stale: TestKey = ca.issue_with("receiver enc", KeyAlg::Rsa2048, expired());
     let partner = asx::Partner::new("receiver")
         .party_type(asx::testkit::pki::UNREGISTERED_PARTY_TYPE)
         .endpoint("https://as4.example.org/msh")
@@ -213,7 +213,7 @@ fn a_crl_carries_the_given_dates_and_revoked_serials() {
         "{text}"
     );
     assert!(text.contains("Key Compromise"), "{text}");
-    let serial = |pair: &KeyPair| {
+    let serial = |pair: &TestKey| {
         X509::from_pem(&pair.cert_pem)
             .unwrap()
             .serial_number()

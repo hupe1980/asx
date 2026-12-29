@@ -7,51 +7,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result};
-use crate::xml::{Slot, XmlDoc, XmlFragment, XmlLimits, XmlOut, ns};
-
-// ── WS-Addressing ────────────────────────────────────────────────────────────
-
-/// WS-Addressing headers to include in the outbound SOAP envelope.
-///
-/// Per the WS-Addressing 1.0 — Core specification (W3C), AS4 deployments
-/// using WS-Addressing must include `wsa:MessageID` and `wsa:Action` at
-/// minimum.  `wsa:To` is strongly recommended.
-///
-/// Set on the builder via [`SoapEnvelopeBuilder::with_ws_addressing`].
-///
-/// If no WS-Addressing configuration is supplied, **no** `wsa:*` headers are
-/// emitted (the default).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WsAddressingHeaders {
-    /// Absolute URI uniquely identifying this message instance.
-    /// Conventionally a UUID URN: `urn:uuid:<v4-uuid>`.
-    pub message_id: String,
-    /// WS-Addressing action URI.  Should match the ebMS3 `<eb:Action>` value
-    /// so that SOAP intermediaries can route on it.
-    pub action: String,
-    /// Endpoint reference for the intended recipient.  Typically the partner's
-    /// AS4 endpoint URL.  Pass `http://www.w3.org/2005/08/addressing/anonymous`
-    /// for reply-to scenarios.
-    pub to: String,
-    /// Optional reply-to endpoint.  When `None`, the anonymous EPR is implied.
-    pub reply_to: Option<String>,
-}
-
-impl WsAddressingHeaders {
-    /// Minimal WS-Addressing block: `MessageID`, `Action`, and `To`.
-    pub fn new(
-        message_id: impl Into<String>,
-        action: impl Into<String>,
-        to: impl Into<String>,
-    ) -> Self {
-        Self {
-            message_id: message_id.into(),
-            action: action.into(),
-            to: to.into(),
-            reply_to: None,
-        }
-    }
-}
+use crate::xml::{Slot, XmlDoc, XmlFragment, XmlOut, ns};
 
 #[derive(Debug, Clone)]
 pub struct SoapEnvelopeBuilder {
@@ -79,11 +35,8 @@ pub struct SoapEnvelopeBuilder {
     conversation_id: Option<String>,
     /// Two-Way MEP correlation: emits `<eb:RefToMessageId>` in MessageInfo.
     ref_to_message_id: Option<String>,
-    original_sender: String,
-    /// Emit `eb:MessageProperties` (the four-corner properties).
-    message_properties: bool,
-    final_recipient: String,
-    tracking_identifier: String,
+    /// `eb:MessageProperties`: name, `@type`, value.
+    message_properties: Vec<crate::as4::Property>,
     payload: Vec<u8>,
     /// AS4 SwA packaging: reference the payload as a detached MIME attachment
     /// (`eb:PartInfo href="cid:…"`) and leave the SOAP Body **empty**, as the
@@ -100,8 +53,6 @@ pub struct SoapEnvelopeBuilder {
     payload_properties: Vec<(String, String)>,
     /// Additional `eb:PartInfo` entries for a multi-payload UserMessage.
     extra_part_infos: Vec<ExtraPartInfo>,
-    /// Optional WS-Addressing headers to include in the SOAP Header.
-    ws_addressing: Option<WsAddressingHeaders>,
 }
 
 /// One additional `eb:PartInfo`: Content-ID, `MimeType`, `CompressionType`
@@ -175,10 +126,7 @@ impl SoapEnvelopeBuilder {
             service_type: "example".into(),
             conversation_id: None,
             ref_to_message_id: None,
-            original_sender: String::new(),
-            message_properties: true,
-            final_recipient: String::new(),
-            tracking_identifier: String::new(),
+            message_properties: Vec::new(),
             payload: Vec::new(),
             detached_payload_reference: false,
             payload_mime_type: "application/octet-stream".into(),
@@ -186,23 +134,7 @@ impl SoapEnvelopeBuilder {
             payload_properties: Vec::new(),
             payload_content_id: "payload@example.org".into(),
             extra_part_infos: Vec::new(),
-            ws_addressing: None,
         }
-        .with_default_four_corner_properties()
-    }
-
-    /// Omit `eb:MessageProperties`: a profile without message properties
-    /// (BDEW).
-    pub(crate) fn without_message_properties(mut self) -> Self {
-        self.message_properties = false;
-        self
-    }
-
-    fn with_default_four_corner_properties(mut self) -> Self {
-        self.original_sender = self.from_party_id.clone();
-        self.final_recipient = self.to_party_id.clone();
-        self.tracking_identifier = self.message_id.clone();
-        self
     }
 
     pub fn with_action(mut self, action: impl Into<String>) -> Self {
@@ -235,19 +167,18 @@ impl SoapEnvelopeBuilder {
         self
     }
 
-    /// Set Four Corner topology MessageProperties.
-    ///
-    /// Emits `originalSender`, `finalRecipient`, and `trackingIdentifier`
-    /// under `<ebms:MessageProperties>`, each value as element text.
-    pub fn with_four_corner_properties(
+    /// Add one `eb:MessageProperties/eb:Property`.
+    pub fn with_message_property(
         mut self,
-        original_sender: impl Into<String>,
-        final_recipient: impl Into<String>,
-        tracking_identifier: impl Into<String>,
+        name: impl Into<String>,
+        property_type: Option<&str>,
+        value: impl Into<String>,
     ) -> Self {
-        self.original_sender = original_sender.into();
-        self.final_recipient = final_recipient.into();
-        self.tracking_identifier = tracking_identifier.into();
+        self.message_properties.push(crate::as4::Property {
+            name: name.into(),
+            property_type: property_type.map(str::to_owned),
+            value: value.into(),
+        });
         self
     }
 
@@ -358,20 +289,6 @@ impl SoapEnvelopeBuilder {
         self
     }
 
-    /// Attach WS-Addressing 1.0 headers to the SOAP envelope.
-    ///
-    /// When set, the SOAP Header will include `<wsa:MessageID>`,
-    /// `<wsa:Action>`, `<wsa:To>`, and (if provided) `<wsa:ReplyTo>` using
-    /// the WS-Addressing 1.0 namespace
-    /// `http://www.w3.org/2005/08/addressing`.
-    ///
-    /// Required for deployments that use WS-Addressing for message correlation
-    /// or routing via SOAP intermediaries.
-    pub fn with_ws_addressing(mut self, headers: WsAddressingHeaders) -> Self {
-        self.ws_addressing = Some(headers);
-        self
-    }
-
     /// Build a SOAP envelope with an ebMS3 UserMessage.
     pub fn build(self) -> Result<Vec<u8>> {
         let (doc, _) = self.write(false)?;
@@ -408,25 +325,7 @@ impl SoapEnvelopeBuilder {
             .ns("ebms", ns::EBMS3)?
             .ns("wsse", ns::WSSE)?
             .ns("wsu", ns::WSU)?;
-        if self.ws_addressing.is_some() {
-            out.ns("wsa", ns::WSA)?;
-        }
         out.start("soap:Header")?;
-
-        // WS-Addressing headers (optional) precede ebMS3 Messaging.
-        if let Some(wsa) = &self.ws_addressing {
-            out.leaf("wsa:MessageID", &wsa.message_id, "wsa:MessageID")?;
-            out.start("wsa:Action")?
-                .attr("soap:mustUnderstand", "true", "soap:mustUnderstand")?
-                .text(&wsa.action, "wsa:Action")?
-                .end()?;
-            out.leaf("wsa:To", &wsa.to, "wsa:To")?;
-            if let Some(reply_to) = &wsa.reply_to {
-                out.start("wsa:ReplyTo")?;
-                out.leaf("wsa:Address", reply_to, "wsa:ReplyTo/wsa:Address")?;
-                out.end()?;
-            }
-        }
 
         // The wsu:Id makes the whole block referenceable so the signature
         // covers all UserMessage routing/authorization metadata.
@@ -498,16 +397,15 @@ impl SoapEnvelopeBuilder {
         )?;
         out.end()?;
 
-        // MessageProperties — Four Corner topology routing metadata; ebMS3
-        // Property values are element text.
-        if self.message_properties {
+        if !self.message_properties.is_empty() {
             out.start("ebms:MessageProperties")?;
-            for (name, value) in [
-                ("originalSender", &self.original_sender),
-                ("finalRecipient", &self.final_recipient),
-                ("trackingIdentifier", &self.tracking_identifier),
-            ] {
-                write_property(&mut out, name, value)?;
+            for property in &self.message_properties {
+                out.start("ebms:Property")?
+                    .attr("name", &property.name, "eb:Property/@name")?;
+                if let Some(t) = &property.property_type {
+                    out.attr("type", t, "eb:Property/@type")?;
+                }
+                out.text(&property.value, "eb:Property")?.end()?;
             }
             out.end()?;
         }
@@ -629,7 +527,8 @@ pub(crate) fn build_pkipath_chain_der(root_first: &[&[u8]]) -> Vec<u8> {
 /// The `wsse:Security` header for a prepared signature: `ds:Signature` from
 /// `raw_signature` (DER for ECDSA; converted to `r‖s`) and the signer chain
 /// (leaf first, DER) as the token `key_info` names — a PKIPath (root first)
-/// for `X509PKIPathv1`, the leaf as X509v3 otherwise.
+/// for `X509PKIPathv1`, the leaf as X509v3 otherwise. The `wsu:Timestamp`
+/// spans five minutes from `now`.
 pub(crate) fn security_header(
     prepared: crate::crypto::wssec::sign::PreparedSignature,
     raw_signature: Vec<u8>,
@@ -638,6 +537,7 @@ pub(crate) fn security_header(
     now: std::time::SystemTime,
     encryption: Option<XmlFragment>,
 ) -> Result<XmlFragment> {
+    use crate::crypto::wssec::WsSecOutboundKeyInfoProfile as KeyInfo;
     let leaf_der = chain_der.first().ok_or_else(|| {
         AsxError::new(
             ErrorCode::PolicyViolation,
@@ -645,174 +545,39 @@ pub(crate) fn security_header(
             ErrorContext::new("wssec_sign"),
         )
     })?;
-    let signature_xml =
-        crate::crypto::wssec::sign::finish_signature(prepared, raw_signature, leaf_der, key_info)?
-            .into_string();
-    let mut builder = WsSecurityHeaderBuilder::new()
-        .at(now)
-        .with_signature_xml(signature_xml);
-    builder.encryption = encryption;
-    let builder = if key_info == crate::crypto::wssec::WsSecOutboundKeyInfoProfile::X509PKIPathv1 {
+    let signature =
+        crate::crypto::wssec::sign::finish_signature(prepared, raw_signature, leaf_der, key_info)?;
+
+    let mut out = XmlOut::new();
+    out.start("wsse:Security")?
+        .ns("wsse", ns::WSSE)?
+        .ns("wsu", ns::WSU)?
+        .ns("soap", ns::SOAP12)?
+        .attr("soap:mustUnderstand", "true", "soap:mustUnderstand")?;
+    out.start("wsu:Timestamp")?
+        .attr("wsu:Id", "Timestamp", "wsu:Id")?;
+    let expires = now + std::time::Duration::from_secs(300);
+    for (name, at) in [("wsu:Created", now), ("wsu:Expires", expires)] {
+        out.leaf(name, &crate::time_utils::format_rfc3339_secs(at), name)?;
+    }
+    out.end()?;
+    if let Some(encryption) = &encryption {
+        out.fragment(encryption)?;
+    }
+    if key_info == KeyInfo::X509PKIPathv1 {
         let root_first: Vec<&[u8]> = chain_der.iter().rev().map(Vec::as_slice).collect();
-        builder.with_signing_cert_pkipath_der(build_pkipath_chain_der(&root_first))
+        write_binary_security_token(
+            &mut out,
+            "X509PKIPathToken",
+            ns::WSSE_X509_PKIPATH_VALUE_TYPE,
+            &build_pkipath_chain_der(&root_first),
+        )?;
     } else {
-        let pem = openssl::x509::X509::from_der(leaf_der)
-            .and_then(|cert| cert.to_pem())
-            .map_err(|_err| {
-                AsxError::new(
-                    ErrorCode::ParseFailed,
-                    "failed to serialize the signing certificate to PEM",
-                    ErrorContext::new("wssec_sign"),
-                )
-            })?;
-        builder.with_signing_cert(pem)
-    };
-    builder.build_fragment()
-}
-
-/// WS-Security header builder for X.509 certificate-based signing
-#[derive(Debug, Clone)]
-pub struct WsSecurityHeaderBuilder {
-    signing_cert_pem: Option<Vec<u8>>,
-    /// When `Some`, emits a `wsse:BinarySecurityToken` with
-    /// `ValueType="...#X509PKIPathv1"` instead of `#X509v3`.
-    /// The value is the base64-encoded DER-encoded PKIPath (SEQUENCE OF Certificate).
-    signing_cert_pkipath_der: Option<Vec<u8>>,
-    signature_xml: Option<String>,
-    /// `wsu:Created`; `wsu:Expires` is five minutes later.
-    now: std::time::SystemTime,
-    /// The SwA encryption envelope (recipient BST, `EncryptedKey`,
-    /// `EncryptedData`s), placed before the signer's token.
-    encryption: Option<XmlFragment>,
-}
-
-impl Default for WsSecurityHeaderBuilder {
-    fn default() -> Self {
-        Self::new()
+        write_binary_security_token(&mut out, "X509Token", ns::WSSE_X509V3_VALUE_TYPE, leaf_der)?;
     }
-}
-
-impl WsSecurityHeaderBuilder {
-    pub fn new() -> Self {
-        Self {
-            signing_cert_pem: None,
-            signing_cert_pkipath_der: None,
-            signature_xml: None,
-            now: crate::clock::system().now(),
-            encryption: None,
-        }
-    }
-
-    /// Stamp the `wsu:Timestamp` at `now` (the session clock).
-    pub(crate) fn at(mut self, now: std::time::SystemTime) -> Self {
-        self.now = now;
-        self
-    }
-
-    pub fn with_signing_cert(mut self, cert_pem: Vec<u8>) -> Self {
-        self.signing_cert_pem = Some(cert_pem);
-        self
-    }
-
-    /// Emit a `wsse:BinarySecurityToken` with
-    /// `ValueType="...#X509PKIPathv1"` carrying a DER-encoded PKIPath
-    /// (`SEQUENCE { Certificate }`).
-    ///
-    /// Used together with [`WsSecOutboundKeyInfoProfile::X509PKIPathv1`](crate::crypto::wssec::WsSecOutboundKeyInfoProfile::X509PKIPathv1) so
-    /// that the `ds:KeyInfo` `<wsse:SecurityTokenReference>` in the signature
-    /// references this BST by `wsu:Id="X509PKIPathToken"`.
-    ///
-    /// Build the PKIPath bytes from a single DER certificate:
-    /// ```text
-    /// let cert_der = signing_cert_ref.to_der()?;
-    /// let pkipath = build_pkipath_der(&cert_der);
-    /// builder = builder.with_signing_cert_pkipath_der(pkipath);
-    /// ```
-    pub fn with_signing_cert_pkipath_der(mut self, pkipath_der: Vec<u8>) -> Self {
-        self.signing_cert_pkipath_der = Some(pkipath_der);
-        self
-    }
-
-    /// The `ds:Signature` element to place in the header. It must be one
-    /// well-formed element (it is parsed with the envelope limits and inserted
-    /// as that element).
-    pub fn with_signature_xml(mut self, signature_xml: impl Into<String>) -> Self {
-        self.signature_xml = Some(signature_xml.into());
-        self
-    }
-
-    /// Build WS-Security header XML: a standalone `wsse:Security` element that
-    /// declares the namespaces it uses.
-    /// Includes a `wsu:Timestamp` with a 5-minute window. WS-Security 1.1.1 §10
-    /// makes the element optional; it is emitted so a receiver can bound the
-    /// message lifetime, and inbound timestamps are validated when present.
-    pub fn build(self) -> Result<Vec<u8>> {
-        Ok(self.build_fragment()?.into_string().into_bytes())
-    }
-
-    /// [`Self::build`] as a writer fragment, for a writer slot.
-    pub(crate) fn build_fragment(self) -> Result<XmlFragment> {
-        let now = self.now;
-        let created = crate::time_utils::format_rfc3339_secs(now);
-        let expires =
-            crate::time_utils::format_rfc3339_secs(now + std::time::Duration::from_secs(300));
-
-        let mut out = XmlOut::new();
-        out.start("wsse:Security")?
-            .ns("wsse", ns::WSSE)?
-            .ns("wsu", ns::WSU)?
-            .ns("soap", ns::SOAP12)?
-            .attr("soap:mustUnderstand", "true", "soap:mustUnderstand")?;
-
-        out.start("wsu:Timestamp")?
-            .attr("wsu:Id", "Timestamp", "wsu:Id")?;
-        out.leaf("wsu:Created", &created, "wsu:Created")?;
-        out.leaf("wsu:Expires", &expires, "wsu:Expires")?;
-        out.end()?;
-
-        if let Some(encryption) = &self.encryption {
-            out.fragment(encryption)?;
-        }
-
-        if let Some(cert_pem) = self.signing_cert_pem {
-            // The BST carries base64(DER), never base64(PEM).
-            let cert_der = openssl::x509::X509::from_pem(&cert_pem)
-                .and_then(|cert| cert.to_der())
-                .map_err(|err| {
-                    AsxError::new(
-                        ErrorCode::ParseFailed,
-                        format!("signing certificate PEM could not be converted to DER: {err}"),
-                        ErrorContext::new("wssec_header_builder"),
-                    )
-                })?;
-            write_binary_security_token(
-                &mut out,
-                "X509Token",
-                ns::WSSE_X509V3_VALUE_TYPE,
-                &cert_der,
-            )?;
-        }
-
-        if let Some(pkipath_der) = self.signing_cert_pkipath_der {
-            write_binary_security_token(
-                &mut out,
-                "X509PKIPathToken",
-                ns::WSSE_X509_PKIPATH_VALUE_TYPE,
-                &pkipath_der,
-            )?;
-        }
-
-        if let Some(signature_xml) = &self.signature_xml {
-            out.document_element(
-                signature_xml,
-                XmlLimits::ENVELOPE,
-                "WsSecurityHeaderBuilder signature",
-            )?;
-        }
-
-        out.end()?;
-        out.finish()?.into_fragment()
-    }
+    out.fragment(&signature)?;
+    out.end()?;
+    out.finish()?.into_fragment()
 }
 
 fn write_binary_security_token(
@@ -853,14 +618,6 @@ mod tests {
         assert!(envelope_str.contains("sender@example.org"));
         assert!(envelope_str.contains("receiver@example.com"));
         assert!(envelope_str.contains("conv-456"));
-        assert!(envelope_str.contains("name=\"trackingIdentifier\">msg-123</"));
-        // From and To must differ
-        assert_ne!(
-            envelope_str.find("sender@example.org"),
-            envelope_str
-                .rfind("sender@example.org")
-                .filter(|_| envelope_str.contains("receiver@example.com")),
-        );
     }
 
     /// ebMS3 schema conformance of PartyInfo/CollaborationInfo:
@@ -920,14 +677,14 @@ mod tests {
     fn soap_envelope_builder_allows_overriding_four_corner_properties() {
         let builder = SoapEnvelopeBuilder::new("msg-abc", "ap-sender", "ap-receiver")
             .with_message_timestamp("2026-09-06T12:00:00Z")
-            .with_four_corner_properties("participant-a", "participant-b", "track-789");
+            .with_message_property("originalSender", Some("scheme"), "participant-a")
+            .with_message_property("finalRecipient", Some("scheme"), "participant-b");
 
         let envelope = builder.build().expect("build");
         let envelope_str = String::from_utf8(envelope).expect("utf8");
 
-        assert!(envelope_str.contains("name=\"originalSender\">participant-a</"));
-        assert!(envelope_str.contains("name=\"finalRecipient\">participant-b</"));
-        assert!(envelope_str.contains("name=\"trackingIdentifier\">track-789</"));
+        assert!(envelope_str.contains("name=\"originalSender\" type=\"scheme\">participant-a</"));
+        assert!(envelope_str.contains("name=\"finalRecipient\" type=\"scheme\">participant-b</"));
     }
 
     #[test]
@@ -940,63 +697,6 @@ mod tests {
 
         assert!(envelope_str.contains("msg-&lt;test&gt;"));
         assert!(!envelope_str.contains("msg-<test>"));
-    }
-
-    #[test]
-    fn wssecurity_header_builds_valid_structure() {
-        let builder = WsSecurityHeaderBuilder::new();
-        let header = builder.build().expect("build");
-        let header_str = String::from_utf8(header).expect("utf8");
-
-        assert!(header_str.contains("wsse:Security"));
-        assert!(header_str.contains("</wsse:Security>"));
-        // wsu:Timestamp is required by WS-Security 1.1.1
-        assert!(header_str.contains("wsu:Timestamp"));
-        assert!(header_str.contains("wsu:Created"));
-        assert!(header_str.contains("wsu:Expires"));
-    }
-
-    #[test]
-    fn wssecurity_header_includes_certificate_structure_when_provided() {
-        // A real certificate is required: the BST carries base64(DER), so the
-        // builder converts the PEM — garbage input is a build error
-        // instead of a silently unparseable token.
-        let rsa = openssl::rsa::Rsa::generate(2048).expect("rsa");
-        let pkey = openssl::pkey::PKey::from_rsa(rsa).expect("pkey");
-        let mut name = openssl::x509::X509NameBuilder::new().expect("name");
-        name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, "bst-test")
-            .expect("cn");
-        let name = name.build();
-        let mut cert = openssl::x509::X509::builder().expect("builder");
-        cert.set_subject_name(&name).expect("subject");
-        cert.set_issuer_name(&name).expect("issuer");
-        cert.set_pubkey(&pkey).expect("pubkey");
-        let not_before = openssl::asn1::Asn1Time::days_from_now(0).expect("nb");
-        let not_after = openssl::asn1::Asn1Time::days_from_now(1).expect("na");
-        cert.set_not_before(&not_before).expect("nb");
-        cert.set_not_after(&not_after).expect("na");
-        cert.sign(&pkey, openssl::hash::MessageDigest::sha256())
-            .expect("sign");
-        let cert = cert.build();
-        let cert_pem = cert.to_pem().expect("pem");
-
-        let builder = WsSecurityHeaderBuilder::new()
-            .with_signing_cert(cert_pem)
-            .with_signature_xml(r#"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"/>"#);
-        let header = builder.build().expect("build");
-        let header_str = String::from_utf8(header).expect("utf8");
-
-        assert!(header_str.contains("wsse:BinarySecurityToken"));
-        assert!(header_str.contains("ds:Signature"));
-        // The token content must be base64(DER), not base64(PEM).
-        let der_b64 = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            cert.to_der().expect("der"),
-        );
-        assert!(
-            header_str.contains(&der_b64),
-            "BinarySecurityToken must carry base64(DER)"
-        );
     }
 }
 
@@ -1055,8 +755,14 @@ mod timestamp_pinning_tests {
             .expect("build");
         let before = unsigned.text().to_string();
         assert!(!before.contains("wsse:Security"));
-        let header = WsSecurityHeaderBuilder::new()
-            .build_fragment()
+        let mut out = XmlOut::new();
+        out.start("wsse:Security")
+            .and_then(|o| o.ns("wsse", ns::WSSE))
+            .and_then(|o| o.end())
+            .expect("header");
+        let header = out
+            .finish()
+            .and_then(|d| d.into_fragment())
             .expect("header");
         let sealed = unsigned.seal(header).expect("seal");
 

@@ -323,30 +323,6 @@ impl XmlOut {
         Ok(self)
     }
 
-    /// Insert the root element of a caller-supplied XML document (e.g. an SBDH
-    /// payload): it must parse under `limits`; any XML declaration, prolog
-    /// comment or processing instruction around the root is dropped.
-    pub(crate) fn document_element(
-        &mut self,
-        document: &str,
-        limits: super::XmlLimits,
-        field: &'static str,
-    ) -> Result<&mut Self> {
-        if self.stack.is_empty() {
-            return Err(misuse("document_element() outside an element"));
-        }
-        let doc = super::parse(document, limits, "xml_writer").map_err(|err| {
-            invalid(
-                field,
-                format!("is not a well-formed XML document: {}", err.message),
-            )
-        })?;
-        let range = doc.root_element().range();
-        self.close_start_tag();
-        self.buf.push_str(&document[range]);
-        Ok(self)
-    }
-
     /// Finish writing; every element must be closed.
     pub(crate) fn finish(mut self) -> Result<XmlDoc> {
         if let Some(open) = self.stack.last() {
@@ -584,26 +560,6 @@ mod tests {
             out.finish().unwrap().into_string().unwrap(),
             "<r><e></e></r>"
         );
-    }
-
-    #[test]
-    fn document_element_inserts_a_parsed_root_only() {
-        let xml = written(|o| {
-            o.start("w")?.document_element(
-                "<?xml version=\"1.0\"?>\n<!--c--><d a=\"1\"><e>&amp;</e></d>",
-                XmlLimits::payload(1024),
-                "payload",
-            )?;
-            o.end()?;
-            Ok(())
-        });
-        assert_eq!(xml, "<w><d a=\"1\"><e>&amp;</e></d></w>");
-        let mut out = XmlOut::new();
-        out.start("w").unwrap();
-        let err = out
-            .document_element("<d>", XmlLimits::payload(1024), "payload")
-            .unwrap_err();
-        assert!(err.message.contains("payload"), "{}", err.message);
     }
 
     mod property {

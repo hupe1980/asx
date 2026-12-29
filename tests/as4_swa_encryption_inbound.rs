@@ -47,7 +47,7 @@ impl Counted {
 }
 
 /// `b` with `decrypters` (each wrapping a key pair) instead of its key pair.
-fn counted_with(g: &Genuine, decrypters: &[&asx::testkit::pki::KeyPair]) -> Counted {
+fn counted_with(g: &Genuine, decrypters: &[&asx::testkit::pki::TestKey]) -> Counted {
     let b = &g.pair.b;
     let keys: Vec<CountingKeys> = decrypters.iter().map(|k| CountingKeys::new(k)).collect();
     let mut local = LocalParty::new(&b.id)
@@ -246,7 +246,7 @@ async fn two_encrypted_data_for_one_cid() {
             })
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -257,7 +257,7 @@ async fn dangling_data_reference() {
     let answer = r
         .post(g.mutated(|s| s.replacen(&format!("URI=\"#{id}\""), "URI=\"#nowhere\"", 1)))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -268,7 +268,7 @@ async fn data_reference_to_a_duplicate_id() {
     let answer = r
         .post(g.mutated(|s| s.replacen("wsu:Id=\"Timestamp\"", &format!("wsu:Id=\"{id}\""), 1)))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -280,7 +280,7 @@ async fn orphan_encrypted_data() {
     let answer = r
         .post(g.mutated(|s| s.replacen(&format!("<xenc:DataReference URI=\"#{id}\"/>"), "", 1)))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -292,7 +292,7 @@ async fn encrypted_data_named_twice() {
     let answer = r
         .post(g.mutated(|s| s.replacen(&reference, &format!("{reference}{reference}"), 1)))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -307,7 +307,7 @@ async fn key_info_naming_another_key() {
             })
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -327,7 +327,7 @@ async fn cipher_reference_not_a_declared_cid() {
                 })
             }))
             .await;
-        r.assert_pre_key(&answer, "EBMS:0004");
+        r.assert_pre_key(&answer, "EBMS:0103");
     }
 }
 
@@ -340,7 +340,7 @@ async fn type_other_than_content_only() {
         let answer = r
             .post(g.mutated(|s| in_data(&s, 0, |d| d.replace(content_only, replacement))))
             .await;
-        r.assert_pre_key(&answer, "EBMS:0004");
+        r.assert_pre_key(&answer, "EBMS:0103");
     }
     // Absent.
     let r = counted(&g);
@@ -353,7 +353,7 @@ async fn type_other_than_content_only() {
             })
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -368,7 +368,7 @@ async fn transform_list_not_exactly_the_ciphertext_transform() {
         let answer = r
             .post(g.mutated(|s| in_data(&s, 0, |d| d.replace(transform, &replacement))))
             .await;
-        r.assert_pre_key(&answer, "EBMS:0004");
+        r.assert_pre_key(&answer, "EBMS:0103");
     }
 }
 
@@ -389,7 +389,7 @@ async fn inline_cipher_value_on_an_attachment() {
             })
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -403,7 +403,7 @@ async fn xenc_outside_the_security_header() {
         let answer = r
             .post(g.mutated(|s| inbound_harness::header_last(&s, stray)))
             .await;
-        r.assert_pre_key(&answer, "EBMS:0004");
+        r.assert_pre_key(&answer, "EBMS:0103");
     }
 }
 
@@ -418,7 +418,7 @@ async fn second_encrypted_key() {
             format!("{}{}{}", &s[..k.end], copy, &s[k.end..])
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 #[tokio::test]
@@ -436,7 +436,7 @@ async fn encrypted_key_with_two_different_ids() {
             })
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
     assert!(answer.description().contains("wsu:Id"), "{answer:?}");
 }
 
@@ -453,7 +453,7 @@ async fn undeclared_mime_part_is_refused() {
         body: b"smuggled".to_vec(),
     });
     let answer = r.post(g.with_parts(&parts)).await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0007");
 }
 
 #[tokio::test]
@@ -463,7 +463,7 @@ async fn declared_part_missing_is_refused() {
     let mut parts = g.parts();
     parts.pop();
     let answer = r.post(g.with_parts(&parts)).await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0011");
 }
 
 // ── The partner's suite, before any unwrap ──────────────────────────────────
@@ -481,7 +481,7 @@ async fn suite_outside_partner_set_is_rejected_before_unwrap() {
         }))
         .await;
     r.assert_pre_key(&answer, "EBMS:0103");
-    // rsa-oaep-mgf1p (XML Encryption 1.0) under edelivery_1_15().
+    // rsa-oaep-mgf1p (XML Encryption 1.0) under edelivery().
     let g = genuine2(Preset::Edelivery).await;
     let r = counted(&g);
     let answer = r
@@ -551,7 +551,7 @@ async fn mime_type_contradicting_compression() {
             })
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0003");
 }
 
 // ── After the key: one uniform EBMS:0102 ─────────────────────────────────────
@@ -681,14 +681,14 @@ async fn encrypted_data_named_in_two_reference_lists_is_refused() {
             format!("{}{}{}", &s[..k.end], list, &s[k.end..])
         }))
         .await;
-    r.assert_pre_key(&answer, "EBMS:0004");
+    r.assert_pre_key(&answer, "EBMS:0103");
 }
 
 // ── A renewal: two certificates over one key ─────────────────────────────────
 
 /// A second certificate over `b`'s encryption key (a renewal: new serial,
 /// one key, one SKI).
-fn renewed(g: &Genuine) -> asx::testkit::pki::KeyPair {
+fn renewed(g: &Genuine) -> asx::testkit::pki::TestKey {
     use asx::testkit::pki::{IssueOptions, KeyAlg};
     g.pair.ca.issue_with_options(
         "party-b enc renewed",
@@ -712,11 +712,11 @@ fn with_reference(soap: &str, reference: &str) -> String {
     })
 }
 
-fn x509(pair: &asx::testkit::pki::KeyPair) -> openssl::x509::X509 {
+fn x509(pair: &asx::testkit::pki::TestKey) -> openssl::x509::X509 {
     openssl::x509::X509::from_pem(&pair.cert_pem).unwrap()
 }
 
-fn issuer_serial(pair: &asx::testkit::pki::KeyPair) -> String {
+fn issuer_serial(pair: &asx::testkit::pki::TestKey) -> String {
     let cert = x509(pair);
     let issuer = cert
         .issuer_name()
@@ -739,7 +739,7 @@ fn issuer_serial(pair: &asx::testkit::pki::KeyPair) -> String {
     )
 }
 
-fn ski(pair: &asx::testkit::pki::KeyPair) -> String {
+fn ski(pair: &asx::testkit::pki::TestKey) -> String {
     use base64::Engine;
     let ski = x509(pair).subject_key_id().unwrap().as_slice().to_vec();
     format!(
@@ -788,8 +788,9 @@ async fn a_shared_ski_selects_the_first_configured_handle() {
     }
 }
 
-/// One key operation, never a retry: when the first handle of the key fails,
-/// the message fails uniformly and the second handle is not called.
+/// One key operation, never a retry: when the first handle of the key cannot
+/// be asked, the sender is told to send again and the second handle is not
+/// called.
 #[tokio::test]
 async fn a_failing_first_handle_is_not_retried_with_the_second() {
     let g = genuine2(Preset::Edelivery).await;
@@ -800,7 +801,8 @@ async fn a_failing_first_handle_is_not_retried_with_the_second() {
     let answer = r
         .post(g.mutated(|s| with_reference(&s, &ski(current))))
         .await;
-    answer.assert_refused("EBMS:0102");
+    assert_eq!(answer.status, 500, "{answer:?}");
+    assert!(answer.body.contains("EBMS:0004"), "{answer:?}");
     assert_eq!(r.keys[1].decrypts(), 0, "the second handle is not tried");
     assert_eq!(r.calls.load(Ordering::SeqCst), 0, "not delivered");
 }

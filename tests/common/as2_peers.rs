@@ -50,6 +50,15 @@ pub fn pair_with(
     receiver_partner: impl FnOnce(&TestParty) -> Partner,
 ) -> Pair {
     let ca = TestCa::new("asx-test AS2 root", asx::testkit::pki::KeyAlg::Rsa2048);
+    pair_of(ca, sender_partner, receiver_partner)
+}
+
+/// [`pair_with`] under `ca`.
+pub fn pair_of(
+    ca: TestCa,
+    sender_partner: impl FnOnce(&TestParty) -> Partner,
+    receiver_partner: impl FnOnce(&TestParty) -> Partner,
+) -> Pair {
     let (a, b) = (ca.as2_party(A_ID), ca.as2_party(B_ID));
     let loopback = Loopback::new();
     let to_b = sender_partner(&b);
@@ -131,7 +140,7 @@ impl Pair {
         Message::to(&self.to_b, Payload::new(body.to_vec(), EDI))
     }
 
-    /// The signed MDN `b` would send, made with the doc-hidden generator: `b`'s
+    /// The signed MDN `b` would send, made outside asx: `b`'s
     /// key, the given Original-Message-ID, disposition and MIC.
     pub fn mdn_signed_by_b(
         &self,
@@ -143,36 +152,51 @@ impl Pair {
     }
 }
 
-/// An MDN signed by `pair` with the doc-hidden generator.
+/// An MDN signed by `pair`, as a complete MIME entity.
 pub fn sign_mdn(
-    pair: &asx::testkit::pki::KeyPair,
+    pair: &asx::testkit::pki::TestKey,
     original_id: &str,
     disposition: &str,
     mic: Option<&str>,
 ) -> Vec<u8> {
-    let session = asx::__fuzz::SessionContext::new("mdn-forger", B_ID, "strict").expect("session");
-    asx::__fuzz::generate_signed_mdn(
-        &session,
-        original_id,
-        disposition,
-        mic,
-        &asx::__fuzz::As2MdnSigningCredentials {
-            signing_cert_pem: pair.cert_pem.clone(),
-            signing_key_pem: pair.key_pem.clone(),
-        },
-    )
-    .expect("signed MDN")
+    sign_entity(pair, &unsigned_mdn(original_id, disposition, mic))
 }
 
-/// An unsigned MDN made with the doc-hidden generator.
+/// An unsigned MDN (`asx::__fuzz::mdn_report`), as a complete MIME entity.
 pub fn unsigned_mdn(original_id: &str, disposition: &str, mic: Option<&str>) -> Vec<u8> {
-    let session = asx::__fuzz::SessionContext::new("mdn-forger", B_ID, "strict").expect("session");
-    asx::__fuzz::generate_mdn(&session, original_id, disposition, mic).expect("MDN")
+    asx::__fuzz::mdn_report(B_ID, original_id, disposition, mic, "A test MDN.").expect("MDN")
 }
 
-/// Sign arbitrary MIME `entity` (an MDN shape of the test's choosing) as `pair`.
-pub fn sign_entity(pair: &asx::testkit::pki::KeyPair, entity: &[u8]) -> Vec<u8> {
-    asx::__fuzz::sign_smime_message(entity, &pair.key_pem, &pair.cert_pem).expect("signed")
+/// Sign arbitrary MIME `entity` (an MDN shape of the test's choosing) as
+/// `pair`: the `multipart/signed` entity OpenSSL writes, headers included and
+/// its delimiter lines ending in LF.
+pub fn sign_entity(pair: &asx::testkit::pki::TestKey, entity: &[u8]) -> Vec<u8> {
+    use openssl::pkcs7::{Pkcs7, Pkcs7Flags};
+    let cert = openssl::x509::X509::from_pem(&pair.cert_pem).expect("cert");
+    let key = openssl::pkey::PKey::private_key_from_pem(&pair.key_pem).expect("key");
+    let certs = openssl::stack::Stack::new().expect("stack");
+    let flags = Pkcs7Flags::DETACHED | Pkcs7Flags::BINARY;
+    Pkcs7::sign(&cert, &key, &certs, entity, flags)
+        .and_then(|signed| signed.to_smime(entity, flags))
+        .expect("signed")
+}
+
+/// A complete MIME entity as an HTTP message carries it: its Content-Type,
+/// and its body (RFC 4130 §5.2.1).
+pub fn http_parts(entity: &[u8]) -> (String, Vec<u8>) {
+    let end = |sep: &[u8]| {
+        entity
+            .windows(sep.len())
+            .position(|w| w == sep)
+            .map(|i| i + sep.len())
+    };
+    let at = [end(b"\r\n\r\n"), end(b"\n\n")]
+        .into_iter()
+        .flatten()
+        .min()
+        .expect("a header block");
+    let content_type = field(&entity[..at], "Content-Type").expect("a Content-Type");
+    (content_type, entity[at..].to_vec())
 }
 
 /// The value of the first `name:` line in `body` (an MDN's notification).
@@ -202,15 +226,14 @@ pub fn field(body: &[u8], name: &str) -> Option<String> {
     None
 }
 
-/// Replace a response's body with `mdn`, setting its Content-Type.
+/// Replace a response's MDN with `mdn`, a complete MIME entity.
 pub fn replace_with(resp: &mut http::Response<bytes::Bytes>, mdn: Vec<u8>) {
-    let content_type =
-        field(&mdn, "Content-Type").unwrap_or_else(|| "multipart/signed".to_string());
+    let (content_type, body) = http_parts(&mdn);
     resp.headers_mut().insert(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_str(&content_type).expect("content type"),
     );
-    *resp.body_mut() = bytes::Bytes::from(mdn);
+    *resp.body_mut() = bytes::Bytes::from(body);
 }
 
 /// A `DedupStore` view of a shared `MemoryDedup`, so a test can inspect it.

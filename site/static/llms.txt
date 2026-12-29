@@ -1,0 +1,29 @@
+# asx
+
+> asx is a Rust library for AS2 (RFC 4130) and AS4 (OASIS ebMS3) B2B messaging. A network profile (BDEW, Peppol, eDelivery, ENTSOG, AS2) fixes the security settings; the client signs, encrypts, sends and returns only verified receipts and MDNs. It is a crate you embed, not a gateway.
+
+- Install: `cargo add asx`. Default features: `as2`, `as4`, `http-client`; optional: `peppol`, `metrics`, `test-util`.
+- Entry points: `asx::as4::As4::builder(Profile)`, `asx::as2::As2::builder(Profile)`, then `send` and `inbound`.
+- Profiles: `Profile::bdew()`, `peppol()`, `edelivery()`, `entsog()`, `as2()`, `bdew_as2()`.
+- Requires Rust 1.88 and OpenSSL 3. License: MIT OR Apache-2.0.
+- Not supported: AS4 pull, split/join, sending asynchronous AS2 MDNs, streaming receive.
+
+## Documentation
+
+- [Getting started](https://hupe1980.github.io/asx/docs/getting-started/): install, send, receive in axum, errors and retries
+- [Profiles](https://hupe1980.github.io/asx/docs/profiles/): what each network preset fixes and what `build()` refuses
+- [AS4](https://hupe1980.github.io/asx/docs/as4/): messages, receipts, error codes, path switch, Peppol envelopes and SMP lookup
+- [AS2](https://hupe1980.github.io/asx/docs/as2/): synchronous and asynchronous MDNs, MDN dispositions
+- [Keys and certificates](https://hupe1980.github.io/asx/docs/keys/): in-memory, HSM and KMS keys, rollover, mTLS
+- [Persistence](https://hupe1980.github.io/asx/docs/persistence/): the `DedupStore` and `AuditSink` contracts
+- [Observability](https://hupe1980.github.io/asx/docs/observability/): spans, metrics, audit records
+- [Security model](https://hupe1980.github.io/asx/docs/security/): verification order, revocation, TLS, limits
+- [Testing](https://hupe1980.github.io/asx/docs/testing/): test PKI, loopback partner, store conformance suites
+- [Conformance](https://hupe1980.github.io/asx/docs/conformance/): independent implementations asx is tested against
+
+## Reference
+
+- [API documentation](https://docs.rs/asx)
+- [Examples](https://github.com/hupe1980/asx/tree/main/examples)
+- [Changelog and upgrade notes](https://github.com/hupe1980/asx/blob/main/CHANGELOG.md)
+- [Threat model](https://github.com/hupe1980/asx/blob/main/THREAT_MODEL.md)

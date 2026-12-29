@@ -58,7 +58,8 @@ async fn every_preset_encrypts() {
         );
         let delivered = p.delivered.lock().unwrap();
         assert_eq!(
-            delivered[0].2[0], plaintext,
+            delivered[0].2[0],
+            preset.wire_body(plaintext),
             "{preset:?}: payload round trip"
         );
     }
@@ -208,7 +209,7 @@ async fn retried_message_keeps_messaging_and_body_digests() {
     // digests (signing precedes encryption, so the attachment digest covers the deterministic gzip bytes, not ciphertext).
     let p = pair(Preset::Bdew);
     // The first attempt's time, reused (the receiver's freshness window is
-    // five minutes, eDelivery 1.15 §5.1.3).
+    // 300 s ahead).
     let at = std::time::SystemTime::now();
     let message = Preset::Bdew
         .message(&p.to_b, b"retry me")
@@ -337,14 +338,12 @@ async fn invalid_message_is_config_and_nothing_is_sent() {
 async fn peppol_refuses_file_names() {
     let p = pair(Preset::Peppol);
     let message = Preset::Peppol.message(&p.to_b, b"<Invoice/>");
-    let named = Message::to(&p.to_b)
-        .service("urn:x")
-        .action("urn:y")
+    // Only a ping's payload is the caller's under Peppol.
+    let named = Message::ping(&p.to_b)
         .payload(Payload::new(&b"<Invoice/>"[..], "application/xml").named("invoice.xml"));
-    assert_eq!(
-        p.sender.send(named).await.unwrap_err().kind(),
-        ErrorKind::Config
-    ); // a named payload
+    let err = p.sender.send(named).await.expect_err("a named payload");
+    assert_eq!(err.kind(), ErrorKind::Config);
+    assert!(err.to_string().contains("file names"), "{err}");
     p.sender
         .send(message)
         .await
@@ -475,7 +474,8 @@ async fn bdew_sends_the_parts_and_properties_it_is_given() {
 
 #[tokio::test]
 async fn invalid_part_properties_are_refused_under_every_profile() {
-    for preset in AS4_PRESETS {
+    // Under Peppol the payload is the envelope; it takes no properties.
+    for preset in AS4_PRESETS.into_iter().filter(|p| *p != Preset::Peppol) {
         let p = pair(preset);
         for (name, value) in [
             ("MimeType", "text/plain"),
@@ -518,14 +518,69 @@ fn duplicate_property(preset: Preset, to: &asx::Partner) -> Message {
 
 fn rebuild(preset: Preset, to: &asx::Partner, f: impl FnOnce(Payload) -> Payload) -> Message {
     match preset {
-        Preset::Bdew => Message::to(to).service(peers::MP).payload(f(bdew_payload(&[]))),
-        Preset::Peppol => Message::to(to)
-            .service("urn:fdc:peppol.eu:2017:poacc:billing:01:1.0")
-            .action("busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017::2.1")
-            .payload(f(Payload::new(&b"<Invoice/>"[..], "application/xml"))),
+        Preset::Bdew => Message::to(to)
+            .service(peers::MP)
+            .payload(f(bdew_payload(&[]))),
+        Preset::Peppol => unreachable!("filtered"),
         Preset::Edelivery | Preset::Entsog => Message::to(to)
             .service("urn:example:service")
             .action("urn:example:action")
             .payload(f(Payload::new(&b"x"[..], "application/octet-stream"))),
     }
+}
+
+// ── Peppol (AS4 2.0.3 §4.6, §4.9): the header is the envelope's ─────────────
+
+/// What phase4 and Oxalis read: `eb:Service/@type`, the scheme inside
+/// `eb:Action`, and the typed `originalSender` and `finalRecipient`.
+#[tokio::test]
+async fn a_peppol_header_is_read_from_the_envelope() {
+    let p = pair(Preset::Peppol);
+    p.sender
+        .send(peers::sbd(b"<Invoice/>").message_to(&p.to_b))
+        .await
+        .expect("receipt");
+    let request = p.loopback.last_request().unwrap();
+    let wire = String::from_utf8_lossy(request.body());
+    for expected in [
+        r#"<ebms:Service type="cenbii-procid-ubl">urn:fdc:peppol.eu:2017:poacc:billing:01:1.0</ebms:Service>"#,
+        "<ebms:Action>busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1</ebms:Action>",
+        r#"<ebms:Property name="originalSender" type="iso6523-actorid-upis">0088:1111111111116</ebms:Property>"#,
+        r#"<ebms:Property name="finalRecipient" type="iso6523-actorid-upis">0088:2222222222222</ebms:Property>"#,
+    ] {
+        assert!(wire.contains(expected), "{expected} missing in {wire}");
+    }
+    assert!(!wire.contains("trackingIdentifier"));
+}
+
+/// No message can carry a header that contradicts its envelope.
+#[tokio::test]
+async fn a_peppol_message_and_its_envelope_cannot_disagree() {
+    let p = pair(Preset::Peppol);
+    let from_envelope = || peers::sbd(b"<Invoice/>").message_to(&p.to_b);
+    let xml = || Payload::new(&b"<Invoice/>"[..], "application/xml");
+    for (message, names) in [
+        (
+            Message::to(&p.to_b)
+                .service("urn:x")
+                .action("urn:y")
+                .payload(xml()),
+            "Envelope::message_to",
+        ),
+        (from_envelope().service("urn:x"), "envelope's"),
+        (from_envelope().action("urn:x"), "envelope's"),
+        (from_envelope().payload(xml()), "1 per message"),
+    ] {
+        let err = p.sender.send(message).await.expect_err(names);
+        assert_eq!(err.kind(), ErrorKind::Config);
+        assert!(err.to_string().contains(names), "{err}");
+    }
+    let other = pair(Preset::Edelivery);
+    let err = other
+        .sender
+        .send(peers::sbd(b"<Invoice/>").message_to(&other.to_b))
+        .await
+        .expect_err("an envelope under eDelivery");
+    assert!(err.to_string().contains("Profile::peppol()"), "{err}");
+    assert_eq!(p.loopback.requests() + other.loopback.requests(), 0);
 }

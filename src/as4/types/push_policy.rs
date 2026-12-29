@@ -22,13 +22,19 @@ pub(crate) struct As4PushPolicy {
     pub max_decompressed_bytes: u64,
     /// The most payload parts one business message may declare (`bdew()`:
     /// one, RzÜ AS4 2.6 Kap. 7.2); `None` leaves only the global cap.
+    /// The answer to an unsigned message: EBMS:0101 under BDEW (RzÜ AS4 2.6
+    /// Kap. 5, Verstoßvariante 2), EBMS:0103 elsewhere.
+    pub unsigned: super::Ebms,
     pub max_payloads: Option<usize>,
     /// The signer is named only by a `wsse:Reference` to an `#X509v3`
     /// BinarySecurityToken (`peppol()`: Peppol AS4 2.0.3 §4.7).
     pub x509v3_signer_token: bool,
+    /// A business message names `originalSender` and `finalRecipient`
+    /// (`peppol()`: Peppol AS4 2.0.3 §4.9).
+    pub require_four_corner: bool,
 }
 
-/// The inbound `eb:Timestamp` window, asymmetric: `future` is the clock skew (eDelivery AS4 1.15 §5.1.3, 300 s);
+/// The inbound `eb:Timestamp` window, asymmetric: `future` is the clock skew (300 s);
 /// `past` is the duplicate-detection retention, because the window only has
 /// to catch replays the dedup store no longer remembers — and a retry that
 /// reuses `Message::timestamp` must not be refused after five minutes.
@@ -48,6 +54,7 @@ impl std::fmt::Debug for As4PushPolicy {
             .field("timestamp_window", &self.timestamp_window)
             .field("max_payloads", &self.max_payloads)
             .field("x509v3_signer_token", &self.x509v3_signer_token)
+            .field("require_four_corner", &self.require_four_corner)
             .finish()
     }
 }

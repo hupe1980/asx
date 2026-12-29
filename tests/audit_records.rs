@@ -951,7 +951,7 @@ fn typed_references(record: &AuditRecord) -> Vec<(String, String, Vec<u8>)> {
 
 /// A store proves delivery from typed calls only, and every value equals what
 /// an independent parse reads from the wire; a serde round trip answers the
-/// same (SR-005, US1).
+/// same.
 #[tokio::test]
 async fn typed_evidence_of_a_delivered_send() {
     let p = pair(Preset::Bdew);
@@ -994,7 +994,7 @@ async fn typed_evidence_of_a_delivered_send() {
 }
 
 /// The receipts the library issues record the digests they echo and read as
-/// NRR: accepted, duplicate and test legs (SR-002, US2).
+/// NRR: accepted, duplicate and test legs.
 #[tokio::test]
 async fn an_issued_receipt_records_its_nrr() {
     let p = pair(Preset::Bdew);
@@ -1043,7 +1043,7 @@ async fn an_issued_receipt_records_its_nrr() {
 }
 
 /// `signer()` is the stored certificate; a store that corrupted it gets `None`,
-/// never an error or a certificate the library did not verify (SR-009).
+/// never an error or a certificate the library did not verify.
 #[tokio::test]
 async fn signer_reads_the_stored_certificate_and_none_when_corrupt() {
     let p = pair(Preset::Bdew);
@@ -1063,7 +1063,7 @@ async fn signer_reads_the_stored_certificate_and_none_when_corrupt() {
 fn edited(record: &AuditRecord, edit: impl FnOnce(&mut Value)) -> AuditRecord {
     let mut json = serde_json::to_value(record).unwrap();
     edit(&mut json);
-    serde_json::from_value(json).expect("a changed record still reads (FR-004)")
+    serde_json::from_value(json).expect("a changed record still reads")
 }
 
 /// The receipt names the message it acknowledges and echoes its references,

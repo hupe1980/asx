@@ -1,6 +1,8 @@
 use super::ParsedAs4UserMessage;
-use crate::as4::types::{As4NriReference, As4ReceivedError, ParsedWsAddressingHeaders};
+use crate::as4::types::{As4NriReference, As4ReceivedError, Ebms};
+use crate::as4::{FINAL_RECIPIENT, ORIGINAL_SENDER, Property};
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result, SessionContext};
+use crate::xml::NodeExt as _;
 use roxmltree::{Document, Node};
 
 const EBMS3_CORE_NS: &str = "http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/";
@@ -23,21 +25,21 @@ struct As4UserMessageParseState {
     message_id: Option<String>,
     ref_to_message_id: Option<String>,
     action: Option<String>,
-    original_sender: Option<String>,
-    final_recipient: Option<String>,
-    tracking_identifier: Option<String>,
+    service_type: Option<String>,
+    from_role: Option<String>,
+    to_role: Option<String>,
+    agreement: Option<String>,
+    properties: Vec<Property>,
     service: Option<String>,
     conversation_id: Option<String>,
     timestamp: Option<String>,
     from_party_ids: Vec<String>,
     to_party_ids: Vec<String>,
     mpc: Option<String>,
-    // WS-Addressing headers (optional; populated when present)
-    wsa_message_id: Option<String>,
-    wsa_action: Option<String>,
-    wsa_to: Option<String>,
-    wsa_reply_to: Option<String>,
 }
+
+/// The namespace of `mf:MessageFragment` (ebMS3 Part 2 §4).
+const FRAGMENT_NS: &str = "http://docs.oasis-open.org/ebxml-msg/ns/v3.0/mf/2010/04/";
 
 pub(super) fn parse_as4_user_message_document<'a>(
     xml: &'a str,
@@ -57,26 +59,7 @@ pub(super) fn parse_as4_user_message_document<'a>(
     })
 }
 
-/// Build a [`ParsedWsAddressingHeaders`] from the parse state.
-///
-/// Returns `None` when no WS-Addressing elements were present in the SOAP Header.
-fn build_parsed_wsa_headers(state: &As4UserMessageParseState) -> Option<ParsedWsAddressingHeaders> {
-    if state.wsa_message_id.is_none()
-        && state.wsa_action.is_none()
-        && state.wsa_to.is_none()
-        && state.wsa_reply_to.is_none()
-    {
-        return None;
-    }
-    Some(ParsedWsAddressingHeaders {
-        message_id: state.wsa_message_id.clone(),
-        action: state.wsa_action.clone(),
-        to: state.wsa_to.clone(),
-        reply_to: state.wsa_reply_to.clone(),
-    })
-}
-
-pub(super) fn parse_as4_user_message_from_doc(
+pub(crate) fn parse_as4_user_message_from_doc(
     session: &SessionContext,
     doc: &Document<'_>,
 ) -> Result<ParsedAs4UserMessage> {
@@ -105,17 +88,6 @@ pub(super) fn parse_as4_user_message_from_doc(
             ErrorContext::for_session("as4_parse_user_message", session),
         ));
     }
-
-    if !state.has_security {
-        return Err(AsxError::new(
-            ErrorCode::ParseFailed,
-            "AS4 SOAP Header missing wsse:Security",
-            ErrorContext::for_session("as4_parse_user_message", session),
-        ));
-    }
-
-    // Extract WS-Addressing fields BEFORE any partial moves on `state`.
-    let wsa_headers = build_parsed_wsa_headers(&state);
 
     let message_id = state.message_id.ok_or_else(|| {
         AsxError::new(
@@ -172,44 +144,6 @@ pub(super) fn parse_as4_user_message_from_doc(
         ));
     }
 
-    // The four-corner properties are the Peppol envelope's; a session built
-    // from a `Profile` does not require them of BDEW, eDelivery or ENTSOG
-    // senders.
-    let require_four_corner = !session.metadata().profile_built;
-    if state.original_sender.is_none() && require_four_corner {
-        return Err(AsxError::new(
-            ErrorCode::ParseFailed,
-            "AS4 UserMessage missing Property originalSender",
-            ErrorContext::for_session_with_message(
-                "as4_parse_user_message",
-                session,
-                message_id.clone(),
-            ),
-        ));
-    }
-    if state.final_recipient.is_none() && require_four_corner {
-        return Err(AsxError::new(
-            ErrorCode::ParseFailed,
-            "AS4 UserMessage missing Property finalRecipient",
-            ErrorContext::for_session_with_message(
-                "as4_parse_user_message",
-                session,
-                message_id.clone(),
-            ),
-        ));
-    }
-    if state.tracking_identifier.is_none() && require_four_corner {
-        return Err(AsxError::new(
-            ErrorCode::ParseFailed,
-            "AS4 UserMessage missing Property trackingIdentifier",
-            ErrorContext::for_session_with_message(
-                "as4_parse_user_message",
-                session,
-                message_id.clone(),
-            ),
-        ));
-    }
-
     Ok(ParsedAs4UserMessage {
         message_id,
         action,
@@ -222,11 +156,12 @@ pub(super) fn parse_as4_user_message_from_doc(
         has_ws_security_header: state.has_security,
         service: state.service,
         ref_to_message_id: state.ref_to_message_id,
-        original_sender: state.original_sender,
-        final_recipient: state.final_recipient,
-        tracking_identifier: state.tracking_identifier,
+        service_type: state.service_type,
+        from_role: state.from_role,
+        to_role: state.to_role,
+        agreement: state.agreement,
+        properties: state.properties,
         timestamp: state.timestamp,
-        wsa_headers,
     })
 }
 
@@ -355,55 +290,19 @@ fn parse_as4_user_message_summary_dom_from_doc(
             continue;
         }
 
-        // WS-Addressing 1.0 header elements — extract and record.
-        // `wsa:Action` commonly carries `mustUnderstand="true"`; process it
-        // before the unknown-mandatory-block check to avoid false rejections.
-        const WSA_NS: &str = "http://www.w3.org/2005/08/addressing";
-        if child.tag_name().namespace() == Some(WSA_NS) {
-            match child.tag_name().name() {
-                "MessageID" => {
-                    if let Some(v) = child.text() {
-                        let v = v.trim();
-                        if !v.is_empty() {
-                            state.wsa_message_id = Some(v.to_string());
-                        }
-                    }
-                }
-                "Action" => {
-                    if let Some(v) = child.text() {
-                        let v = v.trim();
-                        if !v.is_empty() {
-                            state.wsa_action = Some(v.to_string());
-                        }
-                    }
-                }
-                "To" => {
-                    if let Some(v) = child.text() {
-                        let v = v.trim();
-                        if !v.is_empty() {
-                            state.wsa_to = Some(v.to_string());
-                        }
-                    }
-                }
-                "ReplyTo" => {
-                    // `wsa:ReplyTo` contains `wsa:Address` child.
-                    if let Some(addr) = child.descendants().find(|n| {
-                        n.is_element()
-                            && n.tag_name().namespace() == Some(WSA_NS)
-                            && n.tag_name().name() == "Address"
-                    }) && let Some(v) = addr.text()
-                    {
-                        let v = v.trim();
-                        if !v.is_empty() {
-                            state.wsa_reply_to = Some(v.to_string());
-                        }
-                    }
-                }
-                _ => {}
-            }
-            // WS-Addressing elements are understood — do NOT fall through to
-            // the unknown-mandatory-block rejection below.
+        // A sender may add WS-Addressing headers for its intermediaries;
+        // asx routes by the ebMS header and reads none of them.
+        if child.tag_name().namespace() == Some("http://www.w3.org/2005/08/addressing") {
             continue;
+        }
+
+        if child.has_tag_name((FRAGMENT_NS, "MessageFragment")) {
+            return Err(AsxError::new(
+                ErrorCode::InteropViolation,
+                "the message is a fragment (ebMS3 Part 2); splitting is not supported",
+                ErrorContext::for_session("as4_parse_user_message", session),
+            )
+            .answered(Ebms::FeatureNotSupported));
         }
 
         if targeting.must_understand_true && header_is_targeted_to_receiver_dom(&targeting) {
@@ -411,7 +310,8 @@ fn parse_as4_user_message_summary_dom_from_doc(
                 ErrorCode::InteropViolation,
                 "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
                 ErrorContext::for_session("as4_parse_user_message", session),
-            ));
+            )
+            .answered(Ebms::FeatureNotSupported));
         }
 
         if targeting.invalid_must_understand {
@@ -423,97 +323,117 @@ fn parse_as4_user_message_summary_dom_from_doc(
         }
     }
 
-    if let Some(messaging) = messaging_node
-        && let Some(user_message) = messaging.descendants().find(|n| {
-            n.is_element()
-                && n.tag_name().namespace() == Some(EBMS3_CORE_NS)
-                && n.tag_name().name() == "UserMessage"
-        })
-    {
-        state.has_user_message = true;
+    let Some(messaging) = messaging_node else {
+        return Ok(state);
+    };
+    // Every element of the ebMS header schema below is read from its own
+    // place and at most once: a repeated one is refused, never settled by
+    // document order.
+    let one = |parent: Option<Node<'_, '_>>, name: &'static str| -> Result<bool> {
+        let count = parent.map_or(0, |p| eb_children(p, name).count());
+        if count > 1 {
+            return Err(AsxError::new(
+                ErrorCode::InteropViolation,
+                format!("AS4 UserMessage contains duplicate {name}"),
+                ErrorContext::for_session("as4_parse_user_message", session),
+            ));
+        }
+        Ok(count == 1)
+    };
+    macro_rules! child {
+        ($parent:expr, $name:literal) => {{
+            let parent = $parent;
+            one(parent, $name)?
+                .then(|| parent.and_then(|p| eb_children(p, $name).next()))
+                .flatten()
+        }};
+    }
+    let unsupported = |detail: &str| {
+        AsxError::new(
+            ErrorCode::InteropViolation,
+            detail,
+            ErrorContext::for_session("as4_parse_user_message", session),
+        )
+        .answered(Ebms::FeatureNotSupported)
+    };
+    match (
+        eb_children(messaging, "UserMessage").count(),
+        eb_children(messaging, "SignalMessage").next().is_some(),
+    ) {
+        (0, true) => {
+            return Err(unsupported(
+                "only user messages are received here: no pull requests and no asynchronous signals",
+            ));
+        }
+        (1, true) | (2.., _) => {
+            return Err(unsupported(
+                "eb:Messaging bundles several messages; send one user message per request",
+            ));
+        }
+        _ => {}
+    }
+    let Some(user_message) = child!(Some(messaging), "UserMessage") else {
+        return Ok(state);
+    };
+    let user_message = Some(user_message);
+    state.has_user_message = true;
+    state.mpc = user_message.and_then(|n| signal_attribute(n, "mpc"));
 
-        if let Some(mpc) = user_message.attribute("mpc") {
-            let mpc = mpc.trim();
-            if !mpc.is_empty() {
-                state.mpc = Some(mpc.to_string());
+    let info = child!(user_message, "MessageInfo");
+    state.message_id = child!(info, "MessageId").and_then(|n| n.value());
+    state.ref_to_message_id = child!(info, "RefToMessageId").and_then(|n| n.value());
+    state.timestamp = child!(info, "Timestamp").and_then(|n| n.value());
+
+    let collaboration = child!(user_message, "CollaborationInfo");
+    state.agreement = child!(collaboration, "AgreementRef").and_then(|n| n.value());
+    let service = child!(collaboration, "Service");
+    state.service = service.and_then(|n| n.value());
+    state.service_type = service.and_then(|n| signal_attribute(n, "type"));
+    state.action = child!(collaboration, "Action").and_then(|n| n.value());
+    state.conversation_id = child!(collaboration, "ConversationId").and_then(|n| n.value());
+
+    let parties = child!(user_message, "PartyInfo");
+    // One party may have several `PartyId`s; the first names it.
+    let ids = |party: Option<Node<'_, '_>>| -> (Vec<String>, Option<String>) {
+        let ids = || party.into_iter().flat_map(|p| eb_children(p, "PartyId"));
+        (
+            ids().filter_map(|n| n.value()).collect(),
+            ids().next().and_then(|n| signal_attribute(n, "type")),
+        )
+    };
+    let (from, to) = (child!(parties, "From"), child!(parties, "To"));
+    (state.from_party_ids, state.from_party_type) = ids(from);
+    (state.to_party_ids, state.to_party_type) = ids(to);
+    state.from_role = child!(from, "Role").and_then(|n| n.value());
+    state.to_role = child!(to, "Role").and_then(|n| n.value());
+
+    child!(user_message, "PayloadInfo");
+    if let Some(properties) = child!(user_message, "MessageProperties") {
+        for property in eb_children(properties, "Property") {
+            let Some(name) = property.plain("name") else {
+                continue;
+            };
+            let Some(value) =
+                property_value_from_node(property, session, "as4_parse_user_message")?
+            else {
+                continue;
+            };
+            // Two values for one corner have no reading; other names may repeat.
+            if [ORIGINAL_SENDER, FINAL_RECIPIENT].contains(&name)
+                && state.properties.iter().any(|p| p.name == name)
+            {
+                return Err(AsxError::new(
+                    ErrorCode::InteropViolation,
+                    format!("AS4 UserMessage contains duplicate Property {name}"),
+                    ErrorContext::for_session("as4_parse_user_message", session),
+                ));
             }
+            state.properties.push(Property {
+                name: name.to_string(),
+                property_type: signal_attribute(property, "type"),
+                value,
+            });
         }
-
-        let message_ids = descendant_texts(&user_message, EBMS3_CORE_NS, "MessageId");
-        if message_ids.len() > 1 {
-            return Err(AsxError::new(
-                ErrorCode::InteropViolation,
-                "AS4 UserMessage contains duplicate MessageId",
-                ErrorContext::for_session("as4_parse_user_message", session),
-            ));
-        }
-        state.message_id = message_ids.into_iter().next();
-
-        state.ref_to_message_id = descendant_text(&user_message, EBMS3_CORE_NS, "RefToMessageId");
-
-        let actions = descendant_texts(&user_message, EBMS3_CORE_NS, "Action");
-        if actions.len() > 1 {
-            return Err(AsxError::new(
-                ErrorCode::InteropViolation,
-                "AS4 UserMessage contains duplicate Action",
-                ErrorContext::for_session("as4_parse_user_message", session),
-            ));
-        }
-        state.action = actions.into_iter().next();
-
-        state.service = descendant_text(&user_message, EBMS3_CORE_NS, "Service");
-
-        // `eb:ConversationId` is `maxOccurs="1"` in ebMS3 Core. Taking the
-        // first of several is document order deciding which conversation a
-        // message belongs to — and a schema validator and a downstream MSH
-        // need not agree on which one that is.
-        let conversation_ids = descendant_texts(&user_message, EBMS3_CORE_NS, "ConversationId");
-        if conversation_ids.len() > 1 {
-            return Err(AsxError::new(
-                ErrorCode::InteropViolation,
-                "AS4 UserMessage contains duplicate ConversationId",
-                ErrorContext::for_session("as4_parse_user_message", session),
-            ));
-        }
-        state.conversation_id = conversation_ids.into_iter().next();
-
-        state.timestamp = descendant_text(&user_message, EBMS3_CORE_NS, "Timestamp");
-
-        let original_senders = message_property_values(&user_message, "originalSender", session)?;
-        if original_senders.len() > 1 {
-            return Err(AsxError::new(
-                ErrorCode::InteropViolation,
-                "AS4 UserMessage contains duplicate Property originalSender",
-                ErrorContext::for_session("as4_parse_user_message", session),
-            ));
-        }
-        state.original_sender = original_senders.into_iter().next();
-
-        let final_recipients = message_property_values(&user_message, "finalRecipient", session)?;
-        if final_recipients.len() > 1 {
-            return Err(AsxError::new(
-                ErrorCode::InteropViolation,
-                "AS4 UserMessage contains duplicate Property finalRecipient",
-                ErrorContext::for_session("as4_parse_user_message", session),
-            ));
-        }
-        state.final_recipient = final_recipients.into_iter().next();
-
-        let tracking_identifiers =
-            message_property_values(&user_message, "trackingIdentifier", session)?;
-        if tracking_identifiers.len() > 1 {
-            return Err(AsxError::new(
-                ErrorCode::InteropViolation,
-                "AS4 UserMessage contains duplicate Property trackingIdentifier",
-                ErrorContext::for_session("as4_parse_user_message", session),
-            ));
-        }
-        state.tracking_identifier = tracking_identifiers.into_iter().next();
-
-        state.from_party_ids = party_ids_for(&user_message, "From");
-        state.from_party_type = first_party_type(&user_message, "From");
-        state.to_party_type = first_party_type(&user_message, "To");
-        state.to_party_ids = party_ids_for(&user_message, "To");
     }
 
     Ok(state)
@@ -563,83 +483,14 @@ struct SoapHeaderTargetingDom {
     role: Option<String>,
 }
 
-fn descendant_text(node: &Node<'_, '_>, ns: &str, local_name: &str) -> Option<String> {
-    descendant_texts(node, ns, local_name).into_iter().next()
-}
-
-fn descendant_texts(node: &Node<'_, '_>, ns: &str, local_name: &str) -> Vec<String> {
-    node.descendants()
-        .filter(|n| {
-            n.is_element()
-                && n.tag_name().namespace() == Some(ns)
-                && n.tag_name().name() == local_name
-        })
-        .filter_map(|n| n.text())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-/// The `type` attribute of the first `eb:PartyId` under `direction`.
-fn first_party_type(user_message: &Node<'_, '_>, direction: &str) -> Option<String> {
-    user_message
-        .descendants()
-        .find(|n| {
-            n.is_element()
-                && n.tag_name().namespace() == Some(EBMS3_CORE_NS)
-                && n.tag_name().name() == "PartyId"
-                && n.ancestors().any(|a| {
-                    a.is_element()
-                        && a.tag_name().namespace() == Some(EBMS3_CORE_NS)
-                        && a.tag_name().name() == direction
-                })
-        })
-        .and_then(|n| n.attribute("type"))
-        .map(|t| t.trim().to_string())
-}
-
-fn party_ids_for(user_message: &Node<'_, '_>, direction: &str) -> Vec<String> {
-    user_message
-        .descendants()
-        .filter(|n| {
-            n.is_element()
-                && n.tag_name().namespace() == Some(EBMS3_CORE_NS)
-                && n.tag_name().name() == "PartyId"
-                && n.ancestors().any(|a| {
-                    a.is_element()
-                        && a.tag_name().namespace() == Some(EBMS3_CORE_NS)
-                        && a.tag_name().name() == direction
-                })
-        })
-        .filter_map(|n| n.text())
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-fn message_property_values(
-    user_message: &Node<'_, '_>,
-    property_name: &str,
-    session: &SessionContext,
-) -> Result<Vec<String>> {
-    user_message
-        .descendants()
-        .filter(|n| {
-            n.is_element()
-                && n.tag_name().namespace() == Some(EBMS3_CORE_NS)
-                && n.tag_name().name() == "Property"
-                && n.attribute("name") == Some(property_name)
-                && n.ancestors().any(|a| {
-                    a.is_element()
-                        && a.tag_name().namespace() == Some(EBMS3_CORE_NS)
-                        && a.tag_name().name() == "MessageProperties"
-                })
-        })
-        .map(|node| property_value_from_node(node, session, "as4_parse_user_message"))
-        .filter_map(Result::transpose)
-        .collect()
+/// The `eb:` children of `parent` named `name`.
+fn eb_children<'a, 'i>(
+    parent: Node<'a, 'i>,
+    name: &'static str,
+) -> impl Iterator<Item = Node<'a, 'i>> {
+    parent
+        .children()
+        .filter(move |n| is_element(n, EBMS3_CORE_NS, name))
 }
 
 /// The value of an `eb:Property`: its element text (ebMS3 header schema:
@@ -652,22 +503,16 @@ pub(super) fn property_value_from_node(
     session: &SessionContext,
     stage: &'static str,
 ) -> Result<Option<String>> {
-    let text: String = node
-        .children()
-        .filter(|c| c.is_text())
-        .filter_map(|c| c.text())
-        .collect();
-    let text = text.trim();
-    if !text.is_empty() {
-        return Ok(Some(text.to_string()));
+    if let Some(text) = node.value() {
+        return Ok(Some(text));
     }
-    if node.attribute("value").is_some() {
+    if node.plain("value").is_some() {
         return Err(AsxError::new(
             ErrorCode::InteropViolation,
             format!(
                 "eb:Property \"{}\" carries its value in a `value` attribute; ebMS3 Property \
                  values are element text",
-                node.attribute("name").unwrap_or_default()
+                node.plain("name").unwrap_or_default()
             ),
             ErrorContext::for_session(stage, session),
         ));
@@ -709,8 +554,8 @@ const MAX_SIGNAL_ERRORS: usize = 64;
 /// default-namespace documents are handled identically, and character
 /// references and CDATA are part of the text they appear in.
 #[derive(Debug, Default)]
-pub(super) struct ParsedAs4SignalEnvelope {
-    pub(super) has_signal_message: bool,
+pub(crate) struct ParsedAs4SignalEnvelope {
+    pub(crate) has_signal_message: bool,
     pub(super) has_receipt: bool,
     pub(super) has_non_repudiation_info: bool,
     pub(super) has_signature: bool,
@@ -725,23 +570,11 @@ fn is_element(node: &Node<'_, '_>, ns: &str, local: &str) -> bool {
     node.is_element() && node.tag_name().namespace() == Some(ns) && node.tag_name().name() == local
 }
 
-/// All text inside `node` (character references and CDATA included),
-/// trimmed; `None` when empty.
-fn element_text(node: Node<'_, '_>) -> Option<String> {
-    let text: String = node
-        .descendants()
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .collect();
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
 /// An unprefixed attribute, trimmed; `None` when absent or empty. ebMS3
 /// (`errorCode`, `severity`, …) and XMLDSig (`URI`, `Algorithm`) both declare
 /// these unqualified, so prefixed look-alikes are deliberately ignored.
 fn signal_attribute(node: Node<'_, '_>, name: &str) -> Option<String> {
-    node.attribute(name)
+    node.plain(name)
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
@@ -754,7 +587,7 @@ fn signal_attribute(node: Node<'_, '_>, name: &str) -> Option<String> {
 /// unambiguity rules described above.  Policy enforcement lives in
 /// `receipt_verify`, so callers can distinguish "counterparty rejected the message"
 /// (Error signal) from "counterparty acknowledged it" (Receipt).
-pub(super) fn parse_as4_signal_envelope(
+pub(crate) fn parse_as4_signal_envelope(
     doc: &Document<'_>,
     session: &SessionContext,
     stage: &'static str,
@@ -836,7 +669,7 @@ pub(super) fn parse_as4_signal_envelope(
                 .descendants()
                 .filter(|n| is_element(n, EBMS3_CORE_NS, local))
             {
-                let Some(value) = element_text(node) else {
+                let Some(value) = node.value() else {
                     continue;
                 };
                 if slot.is_some() {
@@ -880,7 +713,7 @@ pub(super) fn parse_as4_signal_envelope(
                 let digest_value_b64 = reference
                     .descendants()
                     .find(|n| is_element(n, XMLDSIG_NS, "DigestValue"))
-                    .and_then(element_text);
+                    .and_then(|n| n.value());
                 if let (Some(uri), Some(digest_method_uri), Some(digest_value_b64)) = (
                     signal_attribute(reference, "URI"),
                     digest_method_uri,
@@ -888,6 +721,8 @@ pub(super) fn parse_as4_signal_envelope(
                 ) {
                     out.nri_references.push(As4NriReference {
                         uri,
+                        // Not compared: some partners leave them out.
+                        transforms: Vec::new(),
                         digest_method_uri,
                         digest_value_b64,
                     });
@@ -905,7 +740,7 @@ pub(super) fn parse_as4_signal_envelope(
             error
                 .descendants()
                 .find(|n| is_element(n, EBMS3_CORE_NS, local))
-                .and_then(element_text)
+                .and_then(|n| n.value())
         };
         out.errors.push(As4ReceivedError {
             error_code: signal_attribute(error, "errorCode")
@@ -980,7 +815,7 @@ mod tests {
     /// resolved by document order.
     #[test]
     fn duplicate_four_corner_properties_are_rejected() {
-        for name in ["originalSender", "finalRecipient", "trackingIdentifier"] {
+        for name in ["originalSender", "finalRecipient"] {
             let mut props = String::from(
                 "<eb:MessageProperties><eb:Property name=\"originalSender\">sender-a</eb:Property><eb:Property name=\"finalRecipient\">receiver-b</eb:Property><eb:Property name=\"trackingIdentifier\">t-1</eb:Property>",
             );
@@ -998,60 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn strict_user_message_parse_rejects_missing_tracking_identifier_property() {
-        let session = SessionContext::new("s-parse-strict", "p1", "strict").expect("session");
-        let xml = strict_user_message_with_properties(
-            "<eb:MessageProperties><eb:Property name=\"originalSender\">sender-a</eb:Property><eb:Property name=\"finalRecipient\">receiver-b</eb:Property></eb:MessageProperties>",
-        );
-        let doc = parse_as4_user_message_document(&xml, &session).expect("doc");
-
-        let err = parse_as4_user_message_from_doc(&session, &doc)
-            .expect_err("strict mode must require trackingIdentifier");
-
-        assert_eq!(err.code, ErrorCode::ParseFailed);
-        assert!(
-            err.to_string()
-                .contains("AS4 UserMessage missing Property trackingIdentifier")
-        );
-    }
-
-    #[test]
-    fn strict_user_message_parse_rejects_missing_original_sender_property() {
-        let session = SessionContext::new("s-parse-strict", "p1", "strict").expect("session");
-        let xml = strict_user_message_with_properties(
-            "<eb:MessageProperties><eb:Property name=\"finalRecipient\">receiver-b</eb:Property><eb:Property name=\"trackingIdentifier\">trk-123</eb:Property></eb:MessageProperties>",
-        );
-        let doc = parse_as4_user_message_document(&xml, &session).expect("doc");
-
-        let err = parse_as4_user_message_from_doc(&session, &doc)
-            .expect_err("strict mode must require originalSender");
-
-        assert_eq!(err.code, ErrorCode::ParseFailed);
-        assert!(
-            err.to_string()
-                .contains("AS4 UserMessage missing Property originalSender")
-        );
-    }
-
-    #[test]
-    fn strict_user_message_parse_rejects_missing_final_recipient_property() {
-        let session = SessionContext::new("s-parse-strict", "p1", "strict").expect("session");
-        let xml = strict_user_message_with_properties(
-            "<eb:MessageProperties><eb:Property name=\"originalSender\">sender-a</eb:Property><eb:Property name=\"trackingIdentifier\">trk-123</eb:Property></eb:MessageProperties>",
-        );
-        let doc = parse_as4_user_message_document(&xml, &session).expect("doc");
-
-        let err = parse_as4_user_message_from_doc(&session, &doc)
-            .expect_err("strict mode must require finalRecipient");
-
-        assert_eq!(err.code, ErrorCode::ParseFailed);
-        assert!(
-            err.to_string()
-                .contains("AS4 UserMessage missing Property finalRecipient")
-        );
-    }
-
-    #[test]
     fn strict_user_message_parse_extracts_four_corner_properties() {
         let session = SessionContext::new("s-parse-strict", "p1", "strict").expect("session");
         let xml = strict_user_message_with_properties(
@@ -1061,9 +842,14 @@ mod tests {
 
         let parsed = parse_as4_user_message_from_doc(&session, &doc).expect("strict parse");
 
-        assert_eq!(parsed.original_sender.as_deref(), Some("participant-a"));
-        assert_eq!(parsed.final_recipient.as_deref(), Some("participant-b"));
-        assert_eq!(parsed.tracking_identifier.as_deref(), Some("trk-123"));
+        assert_eq!(
+            parsed.property("originalSender").map(|p| p.value.as_str()),
+            Some("participant-a")
+        );
+        assert_eq!(
+            parsed.property("finalRecipient").map(|p| p.value.as_str()),
+            Some("participant-b")
+        );
     }
 
     #[test]
@@ -1131,19 +917,6 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("AS4 eb:Messaging missing UserMessage")
-        );
-    }
-
-    #[test]
-    fn parse_user_message_rejects_missing_wsse_security_explicitly_in_strict_mode() {
-        let err = parse_user_message_error(
-            "<S12:Envelope xmlns:S12='http://www.w3.org/2003/05/soap-envelope' xmlns:eb='http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/'><S12:Header><eb:Messaging S12:mustUnderstand='true'><eb:UserMessage><eb:MessageInfo><eb:MessageId>msg-1</eb:MessageId></eb:MessageInfo><eb:PartyInfo><eb:From><eb:PartyId>sender-a</eb:PartyId></eb:From><eb:To><eb:PartyId>receiver-b</eb:PartyId></eb:To></eb:PartyInfo><eb:CollaborationInfo><eb:Service>urn:svc</eb:Service><eb:Action>urn:act</eb:Action></eb:CollaborationInfo></eb:UserMessage></eb:Messaging></S12:Header><S12:Body/></S12:Envelope>",
-        );
-
-        assert_eq!(err.code, ErrorCode::ParseFailed);
-        assert!(
-            err.to_string()
-                .contains("AS4 SOAP Header missing wsse:Security")
         );
     }
 }

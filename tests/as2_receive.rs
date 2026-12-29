@@ -31,13 +31,12 @@ fn mdn_disposition(resp: &http::Response<bytes::Bytes>) -> String {
 /// A raw AS2 message: optionally signed by `signer`, optionally encrypted to
 /// `recipient` (`asx::__fuzz::as2_raw_message`; the client always does both).
 fn raw_message(
-    signer: Option<&asx::testkit::pki::KeyPair>,
-    recipient: Option<&asx::testkit::pki::KeyPair>,
+    signer: Option<&asx::testkit::pki::TestKey>,
+    recipient: Option<&asx::testkit::pki::TestKey>,
 ) -> (String, Vec<u8>) {
     asx::__fuzz::as2_raw_message(
         PAYLOAD,
         EDI,
-        A_ID,
         signer.map(|s| (s.cert_pem.as_slice(), s.key_pem.as_slice())),
         recipient.map(|r| r.cert_pem.as_slice()),
     )
@@ -206,10 +205,9 @@ async fn duplicate_is_answered_duplicate_document_without_calling_the_handler() 
 }
 
 #[tokio::test]
-async fn unsigned_or_unencrypted_is_insufficient_message_security() {
+async fn an_unencrypted_message_is_insufficient_message_security() {
     let p = pair();
     for (label, signer, recipient) in [
-        ("encrypted only", None, Some(&p.b.encryption)),
         ("signed only", Some(&p.a.signing), None),
         ("neither", None, None),
     ] {
@@ -236,51 +234,149 @@ async fn unsigned_or_unencrypted_is_insufficient_message_security() {
     assert!(p.receiver_audit.records().is_empty());
 }
 
+/// AES-256-GCM (`AuthEnvelopedData`) for `to`, as OpenSSL writes it.
+fn gcm(to: &asx::testkit::pki::TestKey, entity: &[u8]) -> Vec<u8> {
+    let mut certs = openssl::stack::Stack::new().unwrap();
+    certs
+        .push(openssl::x509::X509::from_pem(&to.cert_pem).unwrap())
+        .unwrap();
+    openssl::cms::CmsContentInfo::encrypt(
+        &certs,
+        entity,
+        openssl::symm::Cipher::aes_256_gcm(),
+        openssl::cms::CMSOptions::BINARY,
+    )
+    .and_then(|cms| cms.to_der())
+    .expect("encrypt")
+}
+
+/// A missing signature and a wrong one are named under AES-GCM. Under
+/// AES-CBC, whose content anyone can alter, they are the same answer as a
+/// ciphertext that does not decrypt.
 #[tokio::test]
-async fn bad_signature_is_authentication_failed() {
+async fn a_bad_or_missing_signature_is_named_only_behind_an_authentication_tag() {
     let p = pair();
+    let unsigned = b"Content-Type: text/plain\r\n\r\nhello".to_vec();
     // Same CA and AS2 id as the partner, but not its pinned certificate.
-    let impostor = p.ca.as2_party(A_ID);
-    let (content_type, body) = raw_message(Some(&impostor.signing), Some(&p.b.encryption));
-    let resp = post(
-        &p,
-        request(A_ID, B_ID, "impostor@test", &content_type, body),
-    )
-    .await;
-    assert_eq!(resp.status(), http::StatusCode::OK);
-    assert_eq!(
-        mdn_disposition(&resp),
-        "processed/error: authentication-failed"
-    );
-    // A signer from another CA entirely.
+    let impostor = p.ca.as2_party(A_ID).signing;
     let stranger =
-        asx::testkit::pki::KeyPair::self_signed("stranger", asx::testkit::pki::KeyAlg::Rsa2048);
-    let (content_type, body) = raw_message(Some(&stranger), Some(&p.b.encryption));
-    let resp = post(
-        &p,
-        request(A_ID, B_ID, "stranger@test", &content_type, body),
-    )
-    .await;
-    assert_eq!(
-        mdn_disposition(&resp),
-        "processed/error: authentication-failed"
-    );
+        asx::testkit::pki::TestKey::self_signed("stranger", asx::testkit::pki::KeyAlg::Rsa2048);
+    for (label, signer, entity, named) in [
+        (
+            "unsigned",
+            None,
+            unsigned.clone(),
+            "insufficient-message-security",
+        ),
+        (
+            "impostor",
+            Some(&impostor),
+            as2_peers::sign_entity(&impostor, &unsigned),
+            "authentication-failed",
+        ),
+        (
+            "stranger",
+            Some(&stranger),
+            as2_peers::sign_entity(&stranger, &unsigned),
+            "authentication-failed",
+        ),
+    ] {
+        let (cbc_type, cbc) = raw_message(signer, Some(&p.b.encryption));
+        for (mode, content_type, body, expected) in [
+            ("cbc", cbc_type.as_str(), cbc, "decryption-failed"),
+            (
+                "gcm",
+                "application/pkcs7-mime; smime-type=authEnveloped-data",
+                gcm(&p.b.encryption, &entity),
+                named,
+            ),
+        ] {
+            let id = format!("{label}-{mode}@test");
+            let resp = post(&p, request(A_ID, B_ID, &id, content_type, body)).await;
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(
+                mdn_disposition(&resp),
+                format!("processed/error: {expected}"),
+                "{id}"
+            );
+            assert_signed_by(&resp, &p.b);
+        }
+    }
     assert_eq!(p.calls.load(Ordering::SeqCst), 0);
+}
+
+/// The padding oracle of AES-CBC: append a chosen block and a block of the
+/// message to the genuine ciphertext. For one value of the chosen block's
+/// last octet the padding is right; every value must get the same answer, for
+/// both signature forms, although the signed structure itself is intact.
+#[tokio::test]
+async fn appended_ciphertext_blocks_never_tell_whether_their_padding_is_right() {
+    let p = pair();
+    let (content_type, detached) = raw_message(Some(&p.a.signing), Some(&p.b.encryption));
+    let signer = openssl::x509::X509::from_pem(&p.a.signing.cert_pem).unwrap();
+    let key = openssl::pkey::PKey::private_key_from_pem(&p.a.signing.key_pem).unwrap();
+    let opaque = openssl::cms::CmsContentInfo::sign(
+        Some(&signer),
+        Some(&key),
+        None,
+        Some(b"Content-Type: text/plain\r\n\r\nhello"),
+        openssl::cms::CMSOptions::BINARY,
+    )
+    .and_then(|cms| cms.to_der())
+    .unwrap();
+    let mut entity =
+        b"Content-Type: application/pkcs7-mime; smime-type=signed-data\r\n\r\n".to_vec();
+    entity.extend_from_slice(&opaque);
+    let mut to = openssl::stack::Stack::new().unwrap();
+    to.push(openssl::x509::X509::from_pem(&p.b.encryption.cert_pem).unwrap())
+        .unwrap();
+    let opaque = openssl::cms::CmsContentInfo::encrypt(
+        &to,
+        &entity,
+        openssl::symm::Cipher::aes_128_cbc(),
+        openssl::cms::CMSOptions::BINARY,
+    )
+    .and_then(|cms| cms.to_der())
+    .unwrap();
+    for (form, body) in [("detached", detached), ("opaque", opaque)] {
+        let resp = post(&p, request(A_ID, B_ID, form, &content_type, body.clone())).await;
+        assert_eq!(mdn_disposition(&resp), "processed", "{form}");
+        for guess in 0..=255u8 {
+            let probe = tampered(&body, |e| {
+                let content = e.encrypted_content.encrypted_content.as_mut().unwrap();
+                let mut bytes = content.as_bytes().to_vec();
+                let target = bytes[16..32].to_vec();
+                let mut chosen = [0x5a; 16];
+                chosen[15] = guess;
+                bytes.extend_from_slice(&chosen);
+                bytes.extend_from_slice(&target);
+                *content = der::asn1::OctetString::new(bytes).unwrap();
+            });
+            let id = format!("{form}-{guess}@test");
+            let resp = post(&p, request(A_ID, B_ID, &id, &content_type, probe)).await;
+            assert_eq!(
+                mdn_disposition(&resp),
+                "processed/error: decryption-failed",
+                "{id}"
+            );
+        }
+    }
+    assert_eq!(p.calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
 async fn every_decryption_failure_is_the_same_decryption_failed() {
     let p = pair();
     let elsewhere =
-        asx::testkit::pki::KeyPair::self_signed("elsewhere", asx::testkit::pki::KeyAlg::Rsa2048);
+        asx::testkit::pki::TestKey::self_signed("elsewhere", asx::testkit::pki::KeyAlg::Rsa2048);
     let (wrong_ct, wrong_key) = raw_message(Some(&p.a.signing), Some(&elsewhere));
     let (good_ct, good) = raw_message(Some(&p.a.signing), Some(&p.b.encryption));
     let mut corrupted = good.clone();
+    // The ciphertext ends the structure; this octet flips the CBC padding
+    // length of its last block, which is never valid then.
     let n = corrupted.len();
-    for b in &mut corrupted[n - 120..n - 40] {
-        *b = if *b == b'A' { b'B' } else { b'A' };
-    }
-    let garbage = b"MIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data\r\nContent-Transfer-Encoding: base64\r\n\r\nTm90IGEgQ01TIHN0cnVjdHVyZQ==\r\n".to_vec();
+    corrupted[n - 17] ^= 0xff;
+    let garbage = b"Tm90IGEgQ01TIHN0cnVjdHVyZQ==\r\n".to_vec();
     let mut answers = Vec::new();
     for (i, (ct, body)) in [
         (wrong_ct.as_str(), wrong_key),
@@ -316,7 +412,7 @@ async fn unknown_sender_is_refused_before_any_private_key_operation() {
     // Encrypted to a key the receiver does not hold. Were it decrypted
     // first, the answer would be decryption-failed; it is refused on AS2-From.
     let elsewhere =
-        asx::testkit::pki::KeyPair::self_signed("elsewhere", asx::testkit::pki::KeyAlg::Rsa2048);
+        asx::testkit::pki::TestKey::self_signed("elsewhere", asx::testkit::pki::KeyAlg::Rsa2048);
     let (content_type, body) = raw_message(Some(&p.a.signing), Some(&elsewhere));
     let resp = post(
         &p,
@@ -384,7 +480,6 @@ fn compressed_message(p: &as2_peers::Pair, inner: &[u8]) -> (String, Vec<u8>) {
     asx::__fuzz::as2_raw_message(
         &compressed,
         asx::__fuzz::AS2_COMPRESSED_CONTENT_TYPE,
-        A_ID,
         Some((&p.a.signing.cert_pem, &p.a.signing.key_pem)),
         Some(&p.b.encryption.cert_pem),
     )
@@ -681,36 +776,29 @@ fn signed_report(resp: &http::Response<bytes::Bytes>) -> Vec<u8> {
         .nth(1)
         .expect("a boundary")
         .trim_matches('"');
-    let delimiter = format!("--{boundary}");
     let body = resp.body();
     let text = String::from_utf8_lossy(body);
-    let start = text.find(&delimiter).expect("first part") + delimiter.len() + 1;
-    let end = start + text[start..].find(&delimiter).expect("second part");
+    let open = format!("--{boundary}\r\n");
+    let start = text.find(&open).expect("first part") + open.len();
+    let end = start
+        + text[start..]
+            .find(&format!("\r\n--{boundary}"))
+            .expect("second part");
     body[start..end].to_vec()
 }
 
-/// `body` (an asx S/MIME EnvelopedData) with its `EnvelopedData` changed by
-/// `tamper`.
+/// `body` (the `EnvelopedData` asx sends) changed by `tamper`.
 fn tampered(body: &[u8], tamper: impl FnOnce(&mut cms::enveloped_data::EnvelopedData)) -> Vec<u8> {
-    use base64::Engine as _;
     use der::{Decode as _, Encode as _};
-    let der = openssl::cms::CmsContentInfo::smime_read_cms(body)
-        .and_then(|c| c.to_der())
-        .expect("an S/MIME EnvelopedData");
-    let info = cms::content_info::ContentInfo::from_der(&der).unwrap();
+    let info = cms::content_info::ContentInfo::from_der(body).expect("a DER ContentInfo");
     let mut enveloped: cms::enveloped_data::EnvelopedData = info.content.decode_as().unwrap();
     tamper(&mut enveloped);
-    let der = cms::content_info::ContentInfo {
+    cms::content_info::ContentInfo {
         content_type: info.content_type,
         content: der::Any::encode_from(&enveloped).unwrap(),
     }
     .to_der()
-    .unwrap();
-    format!(
-        "MIME-Version: 1.0\r\nContent-Type: application/pkcs7-mime; smime-type=enveloped-data; name=\"smime.p7m\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
-        base64::engine::general_purpose::STANDARD.encode(der)
-    )
-    .into_bytes()
+    .unwrap()
 }
 
 /// A PKCS#1 v1.5 padding failure (the CEK does not unwrap) and a
@@ -761,57 +849,49 @@ async fn padding_and_content_failures_produce_identical_mdns() {
     assert_eq!(p.calls.load(Ordering::SeqCst), 0);
 }
 
-/// RFC 4130 §6.1: a missing or unsupported `AS2-Version` is refused with
-/// HTTP 400 and a signed `unexpected-processing-error` MDN; 1.0, 1.1 and 1.2
-/// are accepted.
+/// RFC 4130 §6.1: a receiver "MUST NOT fail due to the absence of the
+/// AS2-Version header field", and reads every version from 1.0 to 1.9 as an
+/// extension of 1.0. Anything else is refused with HTTP 400 and a signed
+/// `unexpected-processing-error` MDN.
 #[tokio::test]
 async fn as2_version_is_checked() {
     let p = pair();
     let (content_type, body) = raw_message(Some(&p.a.signing), Some(&p.b.encryption));
-    for (i, version) in [None, Some("2.0"), Some("1.3"), Some("one")]
-        .into_iter()
-        .enumerate()
-    {
-        let mut req = request(
-            A_ID,
-            B_ID,
-            &format!("v{i}@test"),
-            &content_type,
-            body.clone(),
-        );
+    let post = |id: String, version: Option<&'static str>| {
+        let mut req = request(A_ID, B_ID, &id, &content_type, body.clone());
         match version {
-            Some(v) => {
-                req.headers_mut()
-                    .insert("as2-version", http::HeaderValue::from_static(v));
-            }
-            None => {
-                req.headers_mut().remove("as2-version");
-            }
-        }
-        let resp = post(&p, req).await;
-        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST, "{version:?}");
+            Some(v) => req
+                .headers_mut()
+                .insert("as2-version", http::HeaderValue::from_static(v)),
+            None => req.headers_mut().remove("as2-version"),
+        };
+        post(&p, req)
+    };
+    for (i, version) in ["2.0", "1.10", "1.", "1", "one"].into_iter().enumerate() {
+        let resp = post(format!("v{i}@test"), Some(version)).await;
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST, "{version}");
         assert_eq!(
             mdn_disposition(&resp),
             "processed/error: unexpected-processing-error",
-            "{version:?}"
+            "{version}"
         );
         assert_signed_by(&resp, &p.b);
     }
     assert_eq!(p.calls.load(Ordering::SeqCst), 0);
-    for (i, version) in ["1.0", "1.1", "1.2"].into_iter().enumerate() {
-        let mut req = request(
-            A_ID,
-            B_ID,
-            &format!("ok{i}@test"),
-            &content_type,
-            body.clone(),
-        );
-        req.headers_mut()
-            .insert("as2-version", http::HeaderValue::from_static(version));
-        let resp = post(&p, req).await;
-        assert_eq!(resp.status(), http::StatusCode::OK, "{version}");
-        assert_eq!(mdn_disposition(&resp), "processed", "{version}");
+    let read = [
+        None,
+        Some("1.0"),
+        Some("1.1"),
+        Some("1.2"),
+        Some("1.3"),
+        Some("1.9"),
+    ];
+    for (i, version) in read.into_iter().enumerate() {
+        let resp = post(format!("ok{i}@test"), version).await;
+        assert_eq!(resp.status(), http::StatusCode::OK, "{version:?}");
+        assert_eq!(mdn_disposition(&resp), "processed", "{version:?}");
     }
+    assert_eq!(p.calls.load(Ordering::SeqCst), 6);
 }
 
 /// A renewal overlap: `b` decrypts with two certificates over one key, and a

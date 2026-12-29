@@ -6,8 +6,8 @@
 use super::signals::*;
 use super::stream::extract_multipart_related_payload_if_present;
 use super::*;
+use crate::core::SessionContext;
 use crate::core::constant_time_eq;
-use crate::core::{ErrorCode, SessionContext};
 use crate::crypto::wssec::{
     WsSecOutboundKeyInfoProfile, WsSecVerifyOptions, verify_enveloped_signature,
 };
@@ -148,48 +148,11 @@ fn multipart_keeps_every_part_in_wire_order() {
 // already-invalid PayloadFilename; the type system prevents it.
 
 #[test]
-fn generate_receipt_is_deterministic() {
-    let session = SessionContext::new("s1", "p1", "strict").expect("session");
-    let out = generate_receipt(&session, "receipt-msg-1", "msg-1").expect("receipt");
-    let xml = match std::str::from_utf8(&out) {
-        Ok(xml) => xml,
-        Err(err) => panic!("receipt XML must be valid UTF-8: {err}"),
-    };
-    assert!(
-        xml.contains("<eb:MessageId>receipt-msg-1</eb:MessageId>"),
-        "receipt must include its own MessageId per ebMS3 §5.2.2.1"
-    );
-    assert!(
-        xml.contains("<eb:RefToMessageId>msg-1</eb:RefToMessageId>"),
-        "receipt must reference the original message ID"
-    );
-    // Receipts are unsigned by default; callers apply signing credentials
-    // via generate_xmlsig_signature before transmitting for NRI.
-    assert!(
-        !xml.contains("<ds:Signature>"),
-        "unsigned receipt must not contain a stub signature element"
-    );
-}
-
-#[test]
-fn generate_receipt_rejects_empty_message_id() {
-    let session = SessionContext::new("s1", "p1", "strict").expect("session");
-    let err = generate_receipt(&session, "", "ref-1").expect_err("must fail");
-    assert_eq!(err.code, ErrorCode::InvalidInput);
-}
-
-#[test]
-fn generate_receipt_rejects_empty_ref() {
-    let session = SessionContext::new("s1", "p1", "strict").expect("session");
-    let err = generate_receipt(&session, "msg-id", "").expect_err("must fail");
-    assert_eq!(err.code, ErrorCode::InvalidInput);
-}
-
-#[test]
 fn generate_receipt_with_nri_embeds_reference_elements() {
     let session = SessionContext::new("s1", "p1", "strict").expect("session");
     let nri_refs = vec![As4NriReference {
         uri: "#body".to_string(),
+        transforms: Vec::new(),
         digest_method_uri: "http://www.w3.org/2001/04/xmlenc#sha256".to_string(),
         digest_value_b64: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string(),
     }];
@@ -219,33 +182,11 @@ fn generate_receipt_with_nri_embeds_reference_elements() {
 }
 
 #[test]
-fn generate_receipt_with_nri_empty_refs_matches_generate_receipt() {
-    let session = SessionContext::new("s1", "p1", "strict").expect("session");
-    let plain = generate_receipt(&session, "r1", "ref-1").expect("plain");
-    let with_nri =
-        generate_receipt_with_nri(&session, "r1", "ref-1", &[]).expect("nri with empty refs");
-    // Timestamps make byte-for-byte equality unreliable; compare structure instead.
-    let plain_xml = std::str::from_utf8(&plain).expect("utf8");
-    let nri_xml = std::str::from_utf8(&with_nri).expect("utf8");
-    assert!(
-        plain_xml.contains("<ebbpsig:NonRepudiationInformation/>"),
-        "empty-refs receipt must contain self-closing NRI element"
-    );
-    assert!(
-        nri_xml.contains("<ebbpsig:NonRepudiationInformation/>"),
-        "nri with empty refs must match plain receipt NRI form"
-    );
-    assert!(
-        !nri_xml.contains("xmlns:ds="),
-        "ds namespace must not appear when no NRI refs are provided"
-    );
-}
-
-#[test]
 fn generate_receipt_with_nri_xml_injection_is_escaped() {
     let session = SessionContext::new("s1", "p1", "strict").expect("session");
     let nri_refs = vec![As4NriReference {
         uri: "#body\"><script>attack</script>".to_string(),
+        transforms: Vec::new(),
         digest_method_uri: "http://example.com/?a=1&b=2".to_string(),
         digest_value_b64: "abc123".to_string(),
     }];
@@ -258,6 +199,7 @@ fn generate_receipt_with_nri_xml_injection_is_escaped() {
 fn test_nri_refs() -> Vec<As4NriReference> {
     vec![As4NriReference {
         uri: "#body".to_string(),
+        transforms: Vec::new(),
         digest_method_uri: "http://www.w3.org/2001/04/xmlenc#sha256".to_string(),
         digest_value_b64: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string(),
     }]
@@ -331,31 +273,6 @@ fn generate_signed_receipt_tampering_breaks_verification() {
 }
 
 #[test]
-fn generate_signed_receipt_rejects_mismatched_credentials() {
-    let session = SessionContext::new("s1", "p1", "strict").expect("session");
-    let creds_a = test_receipt_credentials();
-    let creds_b = test_receipt_credentials();
-    let creds = As4ReceiptCredentials {
-        signing_key_pem: creds_b.signing_key_pem.clone(),
-        signing_cert_pem: creds_a.signing_cert_pem.clone(),
-        key_info_profile: WsSecOutboundKeyInfoProfile::default(),
-    };
-    let err = generate_signed_receipt_with_nri(&session, "receipt-signed-3", "msg-1", &[], &creds)
-        .expect_err("mismatched cert/key must fail");
-    assert_eq!(err.code, ErrorCode::InvalidInput);
-    assert!(err.message.contains("does not match signing_key_pem"));
-}
-
-#[test]
-fn generate_signed_receipt_rejects_empty_message_id() {
-    let session = SessionContext::new("s1", "p1", "strict").expect("session");
-    let creds = test_receipt_credentials();
-    let err = generate_signed_receipt_with_nri(&session, "", "ref-1", &[], &creds)
-        .expect_err("must fail");
-    assert_eq!(err.code, ErrorCode::InvalidInput);
-}
-
-#[test]
 fn constant_time_eq_returns_true_for_equal_slices() {
     assert!(constant_time_eq(b"secret", b"secret"));
     assert!(constant_time_eq(b"", b""));
@@ -366,4 +283,29 @@ fn constant_time_eq_returns_false_for_differing_slices() {
     assert!(!constant_time_eq(b"secret", b"wrong_"));
     assert!(!constant_time_eq(b"secret", b"secre")); // different length
     assert!(!constant_time_eq(b"", b"x"));
+}
+
+/// A receipt repeats each `ds:Reference` of the message whole: a sender such
+/// as phase4 compares the transforms too.
+#[test]
+fn a_receipt_repeats_the_transforms_of_each_reference() {
+    const REFERENCES: &str = r##"<ds:Reference URI="#body"><ds:Transforms><ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"><ec:InclusiveNamespaces xmlns:ec="http://www.w3.org/2001/10/xml-exc-c14n#" PrefixList="S12 eb"/></ds:Transform></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=</ds:DigestValue></ds:Reference><ds:Reference URI="cid:part@a"><ds:Transforms><ds:Transform Algorithm="http://docs.oasis-open.org/wss/oasis-wss-SwAProfile-1.1#Attachment-Content-Signature-Transform"/></ds:Transforms><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=</ds:DigestValue></ds:Reference><ds:Reference URI="#bare"><ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/><ds:DigestValue>47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=</ds:DigestValue></ds:Reference>"##;
+    let message = format!(
+        r#"<S12:Envelope xmlns:S12="http://www.w3.org/2003/05/soap-envelope" xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><S12:Header><ds:Signature><ds:SignedInfo><ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/><ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>{REFERENCES}</ds:SignedInfo><ds:SignatureValue>AA==</ds:SignatureValue></ds:Signature></S12:Header><S12:Body/></S12:Envelope>"#
+    );
+    let references: Vec<As4NriReference> =
+        crate::crypto::wssec::parse_signature_references(&message)
+            .expect("references")
+            .into_iter()
+            .map(As4NriReference::from)
+            .collect();
+    let session = SessionContext::new("s1", "p1", "strict").expect("session");
+    let receipt = generate_receipt_with_nri(&session, "r1", "ref-1", &references).expect("receipt");
+    let receipt = String::from_utf8(receipt).expect("utf8");
+    let repeated: String = receipt
+        .split("<ebbpsig:MessagePartNRInformation>")
+        .skip(1)
+        .filter_map(|part| part.split("</ebbpsig:MessagePartNRInformation>").next())
+        .collect();
+    assert_eq!(repeated, REFERENCES);
 }

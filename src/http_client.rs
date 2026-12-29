@@ -4,7 +4,7 @@
 //! filter on every connection, the mTLS identity from
 //! `LocalParty::tls_identity`, a 10 s connect (TCP and TLS) and a 300 s
 //! request timeout. A revocation fetch (marked by the crate-private
-//! [`crate::revocation::RevocationFetch`]) may be plain `http`, presents no
+//! [`crate::revocation::RevocationFetch`]) may be plain `http` or `ldap`, presents no
 //! identity, times out at 3 s / 10 s and reads at most its cap.
 
 use crate::error::{BoxError, BoxFuture, Error, ErrorKind, Stage};
@@ -24,7 +24,9 @@ use crate::error::{BoxError, BoxFuture, Error, ErrorKind, Stage};
 /// distribution point and a `POST` of an `application/ocsp-request`, both
 /// to URLs taken from a verified, authorized partner certificate and
 /// possibly plain `http` (CRLs and OCSP responses are signed; RFC 5280
-/// §4.2.1.13). Their responses are refused above 10 MiB (CRL) and 64 KiB
+/// §4.2.1.13). A CRL address may also be `ldap://`: the built-in client reads
+/// it from the directory; a client that cannot returns an error, and the next
+/// address is tried. Their responses are refused above 10 MiB (CRL) and 64 KiB
 /// (OCSP) whatever the client returns.
 pub trait HttpClient: Send + Sync + std::fmt::Debug + 'static {
     /// Perform one exchange. A message URL was already validated as HTTPS.
@@ -101,6 +103,8 @@ type Pool = hyper_util::client::legacy::Client<
 pub(crate) struct BuiltinClient {
     messages: Pool,
     revocation: Pool,
+    /// The connector of `revocation`, for a CRL in an LDAP directory.
+    directory: crate::transport::connector::Connector,
     hook: crate::transport::connector::RevocationHook,
     pins: crate::transport::connector::Pins,
     policy: crate::transport::tls::TlsPolicy,
@@ -165,7 +169,8 @@ impl BuiltinClient {
         };
         Ok(Self {
             messages: pool(messages),
-            revocation: pool(revocation),
+            revocation: pool(revocation.clone()),
+            directory: revocation,
             hook,
             pins,
             policy,
@@ -212,6 +217,9 @@ impl BuiltinClient {
         );
         let url = request.uri().to_string();
         let exchange = async {
+            if stage == "revocation_fetch" && request.uri().scheme_str() == Some("ldap") {
+                return self.read_directory(request.uri(), cap).await;
+            }
             let response = pool.request(request).await.map_err(|err| {
                 // The connector's refusals arrive wrapped: unwrap them so the
                 // caller sees what was refused and that nothing was written.
@@ -262,6 +270,22 @@ impl BuiltinClient {
                 ErrorContext::new(stage),
             )))),
         }
+    }
+}
+
+#[cfg(feature = "http-client")]
+impl BuiltinClient {
+    /// The CRL an `ldap` distribution point names, as an HTTP response.
+    async fn read_directory(
+        &self,
+        uri: &http::Uri,
+        max_bytes: usize,
+    ) -> std::result::Result<http::Response<bytes::Bytes>, BoxError> {
+        use crate::transport::ldap;
+        let entry = ldap::entry(uri)?;
+        let mut stream = self.directory.ldap(uri).await?;
+        let crl = ldap::read_crl(&mut stream, &entry, max_bytes).await?;
+        Ok(http::Response::new(crl.into()))
     }
 }
 
@@ -443,6 +467,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("plain HTTP"), "{err}");
+    }
+
+    /// The directory is reached through the same pins and address filter as
+    /// everything else, for a revocation fetch only.
+    #[tokio::test]
+    async fn an_ldap_distribution_point_is_read_from_the_directory() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        const URL: &str = "ldap://dir.example/cn=ca?certificateRevocationList";
+        // LDAPMessage 1, SearchResultEntry "", certificateRevocationList {"crl"}.
+        const ENTRY: &[u8] = b"\x30\x2d\x02\x01\x01\x64\x28\x04\x00\x30\x24\x30\x22\x04\x19\
+            certificateRevocationList\x31\x05\x04\x03crl";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            tcp.read_u8().await.unwrap();
+            tcp.write_all(ENTRY).await.unwrap();
+            let _ = tcp.read_to_end(&mut Vec::new()).await;
+        });
+        let client = builtin(&[("dir.example", addr)]);
+        let response = client.send(revocation_get(URL, 1024)).await.unwrap();
+        assert_eq!(&response.into_body()[..], b"crl");
+
+        let message = http::Request::get(URL).body(bytes::Bytes::new()).unwrap();
+        client.send(message).await.unwrap_err();
+        let private = format!("ldap://127.0.0.1:{}/cn=ca", addr.port());
+        let err = client.send(revocation_get(&private, 1024)).await;
+        assert!(err.unwrap_err().to_string().contains("private or loopback"));
     }
 
     #[tokio::test]

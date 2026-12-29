@@ -99,6 +99,28 @@ impl Connector {
     }
 }
 
+impl Connector {
+    /// A plain TCP connection to the directory `uri` names (`ldap`, port
+    /// 389), through the same pins and address filter as every other.
+    pub(crate) async fn ldap(&self, uri: &http::Uri) -> Result<TcpStream, BoxError> {
+        let inner = &self.inner;
+        let connect = async {
+            let host = bare_host(uri).unwrap_or_default();
+            let addrs = resolve(inner, host, uri.port_u16().unwrap_or(389)).await?;
+            connect_tcp(&addrs, inner.stage).await
+        };
+        tokio::time::timeout(inner.connect_timeout, connect)
+            .await
+            .unwrap_or_else(|_| {
+                Err(refuse(
+                    ErrorCode::TransportFailure,
+                    format!("connecting to {uri} timed out"),
+                    inner.stage,
+                ))
+            })
+    }
+}
+
 fn refuse(code: ErrorCode, detail: impl Into<String>, stage: &'static str) -> BoxError {
     Box::new(NotWritten(AsxError::new(
         code,
@@ -247,22 +269,47 @@ async fn resolve(inner: &Inner, host: &str, port: u16) -> Result<Vec<SocketAddr>
     Ok(resolved)
 }
 
+/// How long one address may stay silent before the next is tried as well
+/// (RFC 8305 §5, "Connection Attempt Delay").
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
 async fn connect_tcp(addrs: &[SocketAddr], stage: &'static str) -> Result<TcpStream, BoxError> {
-    let mut last = None;
-    for addr in addrs {
-        match TcpStream::connect(addr).await {
-            Ok(tcp) => {
-                let _ = tcp.set_nodelay(true);
-                return Ok(tcp);
+    let tcp = first_connected(addrs, TcpStream::connect)
+        .await
+        .map_err(|detail| refuse(ErrorCode::TransportFailure, detail, stage))?;
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
+}
+
+/// The first of `addrs` that `connect` reaches. An address that fails or stays
+/// silent does not use up the connect timeout of the ones after it: the
+/// attempts overlap, and the losers are dropped.
+async fn first_connected<T, F>(
+    addrs: &[SocketAddr],
+    connect: impl Fn(SocketAddr) -> F,
+) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: Future<Output = io::Result<T>> + Send + 'static,
+{
+    let mut waiting = addrs.iter().copied();
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut detail = "no address to connect to".to_string();
+    loop {
+        if let Some(addr) = waiting.next() {
+            let attempt = connect(addr);
+            attempts.spawn(async move { (addr, attempt.await) });
+        }
+        match tokio::time::timeout(ATTEMPT_DELAY, attempts.join_next()).await {
+            Err(_) => {}
+            Ok(None) => return Err(detail),
+            Ok(Some(Ok((_, Ok(connected))))) => return Ok(connected),
+            Ok(Some(Ok((addr, Err(err))))) => {
+                detail = format!("TCP connect to {addr} failed: {err}");
             }
-            Err(err) => last = Some((addr, err)),
+            Ok(Some(Err(err))) => detail = format!("TCP connect failed: {err}"),
         }
     }
-    let detail = match last {
-        Some((addr, err)) => format!("TCP connect to {addr} failed: {err}"),
-        None => "no address to connect to".to_string(),
-    };
-    Err(refuse(ErrorCode::TransportFailure, detail, stage))
 }
 
 async fn handshake(
@@ -459,6 +506,33 @@ mod tests {
             .await
             .expect_err("unpinned literal");
         assert!(not_written(&err).contains("private or loopback"));
+    }
+
+    /// A silent address must not use up the connect timeout of the address
+    /// after it, and a refused one not even the attempt delay.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_address_does_not_starve_the_next_one() {
+        let [silent, refused, good]: [SocketAddr; 3] =
+            ["192.0.2.1:1", "192.0.2.2:1", "192.0.2.3:1"].map(|a| a.parse().unwrap());
+        let connect = move |addr: SocketAddr| async move {
+            if addr == silent {
+                std::future::pending::<()>().await;
+            }
+            if addr == good {
+                Ok(addr)
+            } else {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let reached = first_connected(&[silent, refused, good], connect).await;
+        assert_eq!(reached, Ok(good));
+        assert_eq!(started.elapsed(), ATTEMPT_DELAY);
+
+        let err = first_connected(&[refused], connect).await.unwrap_err();
+        assert!(err.contains("192.0.2.2:1 failed"), "{err}");
+        let err = first_connected(&[], connect).await.unwrap_err();
+        assert!(err.contains("no address"), "{err}");
     }
 
     #[tokio::test]

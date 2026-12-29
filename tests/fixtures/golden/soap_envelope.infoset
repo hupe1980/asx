@@ -1,8 +1,5 @@
 {http://www.w3.org/2003/05/soap-envelope}Envelope
   {http://www.w3.org/2003/05/soap-envelope}Header
-    {http://www.w3.org/2005/08/addressing}MessageID = "urn:uuid:a<b&c\"d'e>f"
-    {http://www.w3.org/2005/08/addressing}Action @{http://www.w3.org/2003/05/soap-envelope}mustUnderstand="true" = "urn:wsa:a<b&c\"d'e>f"
-    {http://www.w3.org/2005/08/addressing}To = "https://partner.test/as4?a<b&c\"d'e>f"
     {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}Messaging @{http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd}Id="as4-messaging" @{http://www.w3.org/2003/05/soap-envelope}mustUnderstand="true"
       {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}UserMessage
         {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}MessageInfo
@@ -22,9 +19,8 @@
           {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}Action = "urn:action:a<b&c\"d'e>f"
           {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}ConversationId = "conv-a<b&c\"d'e>f"
         {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}MessageProperties
-          {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}Property @{}name="originalSender" = "c1-a<b&c\"d'e>f"
-          {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}Property @{}name="finalRecipient" = "c4-a<b&c\"d'e>f"
-          {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}Property @{}name="trackingIdentifier" = "track-a<b&c\"d'e>f"
+          {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}Property @{}name="originalSender" @{}type="c1t-a<b&c\"d'e>f" = "c1-a<b&c\"d'e>f"
+          {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}Property @{}name="finalRecipient" @{}type="c4t-a<b&c\"d'e>f" = "c4-a<b&c\"d'e>f"
         {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}PayloadInfo
           {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}PartInfo @{}href="cid:payload-a<b&c\"d'e>f@asx.test"
             {http://docs.oasis-open.org/ebxml-msg/ebms/v3.0/ns/core/200704/}PartProperties

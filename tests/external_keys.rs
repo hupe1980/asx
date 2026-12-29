@@ -18,6 +18,8 @@ mod as4 {
     use asx::testkit::loopback::Loopback;
     use asx::testkit::pki::{TestCa, TestParty};
     use asx::{ErrorKind, LocalParty, MemoryDedup, Profile, Reject, Verified};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn local(party: &TestParty, signer: &CountingKeys, decrypters: &[CountingKeys]) -> LocalParty {
         let mut local = LocalParty::new(&party.id)
@@ -36,6 +38,7 @@ mod as4 {
         b_sign: CountingKeys,
         b_enc: Vec<CountingKeys>,
         loopback: Loopback,
+        delivered: Arc<AtomicUsize>,
     }
 
     /// `b` holds `extra` additional decryption keys; `a` encrypts to `b_enc_for`.
@@ -88,10 +91,13 @@ mod as4 {
             .http_client(loopback.clone())
             .build()
             .unwrap();
+        let delivered = Arc::<AtomicUsize>::default();
+        let count = delivered.clone();
         loopback.mount(
             B_URL,
-            receiver.inbound(MemoryDedup::default(), |_m: Verified<UserMessage>| async {
-                Ok::<(), Reject>(())
+            receiver.inbound(MemoryDedup::default(), move |_m: Verified<UserMessage>| {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<(), Reject>(()) }
             }),
         );
         Setup {
@@ -101,6 +107,7 @@ mod as4 {
             b_sign,
             b_enc,
             loopback,
+            delivered,
         }
     }
 
@@ -146,15 +153,21 @@ mod as4 {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn failing_decrypter_is_the_uniform_decryption_error() {
+    async fn an_unavailable_decrypter_makes_the_sender_retry() {
         let s = setup(0, false);
         s.b_enc[0].fail();
+        let message = Preset::Bdew.message(&s.to_b, b"x");
         let err = s
             .sender
-            .send(Preset::Bdew.message(&s.to_b, b"x"))
+            .send(message.clone())
             .await
             .expect_err("decrypter down");
-        assert_eq!(err.ebms_code(), Some("EBMS:0102"), "{err}");
+        assert!(err.is_retryable(), "{err}");
+        assert_ne!(err.ebms_code(), Some("EBMS:0102"), "{err}");
+        // Nothing was claimed: the retry is delivered, not a duplicate.
+        s.b_enc[0].recover();
+        s.sender.send(message).await.expect("the retry");
+        assert_eq!(s.delivered.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -287,17 +300,22 @@ mod as2 {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn failing_decrypter_is_the_uniform_decryption_failure() {
+    async fn an_unavailable_decrypter_makes_the_sender_retry() {
         let s = setup(0, false);
         s.b_enc[0].fail();
+        let message = message(&s, b"x");
         let err = s
             .sender
-            .send(message(&s, b"x"))
+            .send(message.clone())
             .await
             .expect_err("decrypter down");
-        assert_eq!(err.kind(), ErrorKind::PartnerError, "{err}");
-        assert!(err.to_string().contains("decryption-failed"), "{err}");
+        assert!(err.is_retryable(), "{err}");
+        assert!(!err.to_string().contains("decryption-failed"), "{err}");
         assert!(s.delivered.lock().unwrap().is_empty());
+        // Nothing was claimed: the retry is delivered, not a duplicate.
+        s.b_enc[0].recover();
+        s.sender.send(message).await.expect("the retry");
+        assert_eq!(s.delivered.lock().unwrap().len(), 1);
     }
 }
 
@@ -337,7 +355,7 @@ fn no_private_key_leaves_keys_rs() {
             for needle in ["key_pem()", "as_key_pair", ".key_pair", "PKey<Private>"] {
                 assert!(
                     !text.contains(needle),
-                    "{rel}: `{needle}` — AS2 keys go through Signer/Decrypter (T060)"
+                    "{rel}: `{needle}` — AS2 keys go through Signer/Decrypter"
                 );
             }
         }

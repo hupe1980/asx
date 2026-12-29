@@ -4,8 +4,8 @@
 //! into a serial index ([`ParsedCrl`]); whether it covers a given
 //! certificate and whether it is current are decided per check.
 
-use openssl::x509::{X509Crl, X509Ref};
-use std::collections::BTreeSet;
+use openssl::x509::{X509Crl, X509Name, X509Ref};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use x509_parser::extensions::{DistributionPointName, GeneralName, ParsedExtension};
 use x509_parser::prelude::FromDer;
@@ -47,7 +47,10 @@ pub(crate) fn distribution_points(
                         _ => None,
                     })
                 });
-                let uris = all.iter().filter(|u| is_http(u)).cloned().collect();
+                // LDAP last: an address in a private directory (Active
+                // Directory) would cost its timeout before the public one.
+                let (http, ldap) = (all.iter().filter(|u| is_http(u)), all.iter());
+                let uris = http.chain(ldap.filter(|u| is_ldap(u))).cloned().collect();
                 out.push(DistributionPoint {
                     uris,
                     all_uris: all,
@@ -60,11 +63,17 @@ pub(crate) fn distribution_points(
     Ok(None)
 }
 
-/// `http` or `https`: everything else (`ldap://`, `file:`) is
-/// skipped.
+/// `http` or `https`.
 pub(crate) fn is_http(uri: &str) -> bool {
     let lower = uri.to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// `ldap` with a host. Everything else (`file:`, `ldap:///`) is skipped.
+fn is_ldap(uri: &str) -> bool {
+    uri.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ldap://"))
+        && !uri[7..].starts_with('/')
 }
 
 /// What a check needs to know about the certificate it checks.
@@ -124,9 +133,9 @@ pub(crate) struct ParsedCrl {
     pub(crate) this_update: SystemTime,
     pub(crate) next_update: Option<SystemTime>,
     idp: Option<Idp>,
-    /// `(entry issuer name DER, serial)` of every entry: the CRL issuer, or
+    /// The serials of the entries by issuer name (DER): the CRL issuer, or
     /// the `CertificateIssuer` in force (RFC 5280 §5.3.3).
-    revoked: BTreeSet<(Vec<u8>, Vec<u8>)>,
+    revoked: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
 }
 
 /// CRL extensions this module processes (RFC 5280 §5.2): authority key
@@ -145,6 +154,18 @@ const DELTA_CRL_INDICATOR: &str = "2.5.29.27";
 /// invalidity date, certificate issuer.
 const KNOWN_ENTRY_EXTENSIONS: &[&str] = &["2.5.29.21", "2.5.29.23", "2.5.29.24", "2.5.29.29"];
 const CERTIFICATE_ISSUER: &str = "2.5.29.29";
+
+/// Whether two DER names are the same name (RFC 5280 §7.1): string type,
+/// case and white space do not count. OpenSSL chains certificates by this
+/// comparison, so a CRL is matched by it too: comparing the DER would miss an
+/// entry whose name is encoded as another string type.
+pub(crate) fn same_name(a: &[u8], b: &[u8]) -> bool {
+    a == b
+        || matches!(
+            (X509Name::from_der(a), X509Name::from_der(b)),
+            (Ok(a), Ok(b)) if a.try_cmp(&b).is_ok_and(std::cmp::Ordering::is_eq)
+        )
+}
 
 fn time(t: x509_parser::time::ASN1Time) -> SystemTime {
     let secs = t.timestamp();
@@ -171,6 +192,15 @@ pub(crate) fn parse_and_verify(
     if !openssl_crl.verify(&key).unwrap_or(false) {
         return Err("the CRL signature does not verify with the issuing key".into());
     }
+    read(der, signer, next_update_required)
+}
+
+/// [`parse_and_verify`] behind the signature check.
+pub(crate) fn read(
+    der: &[u8],
+    signer: &X509Ref,
+    next_update_required: bool,
+) -> Result<ParsedCrl, String> {
     let (rest, crl) =
         CertificateRevocationList::from_der(der).map_err(|e| format!("unparseable CRL: {e}"))?;
     if !rest.is_empty() {
@@ -179,7 +209,7 @@ pub(crate) fn parse_and_verify(
     let signer_der = signer.to_der().map_err(|e| e.to_string())?;
     let (_, signer_parsed) = x509_parser::certificate::X509Certificate::from_der(&signer_der)
         .map_err(|e| format!("unparseable CRL signer: {e}"))?;
-    if crl.issuer().as_raw() != signer_parsed.subject().as_raw() {
+    if !same_name(crl.issuer().as_raw(), signer_parsed.subject().as_raw()) {
         return Err("the CRL issuer is not the signing certificate's subject".into());
     }
     if let Ok(Some(usage)) = signer_parsed.key_usage()
@@ -259,9 +289,9 @@ pub(crate) fn parse_and_verify(
         _ => {}
     }
 
-    let crl_issuer = crl.issuer().as_raw().to_vec();
-    let mut entry_issuer = crl_issuer.clone();
-    let mut revoked = BTreeSet::new();
+    let mut entry_issuer = crl.issuer().as_raw().to_vec();
+    let mut serials = BTreeSet::new();
+    let mut revoked = BTreeMap::<_, BTreeSet<_>>::new();
     for entry in crl.iter_revoked_certificates() {
         for ext in entry.extensions() {
             let oid = ext.oid.to_id_string();
@@ -273,14 +303,21 @@ pub(crate) fn parse_and_verify(
                          IssuingDistributionPoint.indirectCRL"
                         .into());
                 }
-                entry_issuer = certificate_issuer(ext.value)
+                let next = certificate_issuer(ext.value)
+                    .filter(|name| X509Name::from_der(name).is_ok())
                     .ok_or("an unreadable CertificateIssuer entry extension")?;
+                let listed = std::mem::take(&mut serials);
+                revoked
+                    .entry(std::mem::replace(&mut entry_issuer, next))
+                    .or_default()
+                    .extend(listed);
             } else if ext.critical && !KNOWN_ENTRY_EXTENSIONS.contains(&oid.as_str()) {
                 return Err(format!("unknown critical CRL entry extension {oid}"));
             }
         }
-        revoked.insert((entry_issuer.clone(), trim(entry.raw_serial()).to_vec()));
+        serials.insert(trim(entry.raw_serial()).to_vec());
     }
+    revoked.entry(entry_issuer).or_default().extend(serials);
     Ok(ParsedCrl {
         this_update,
         next_update,
@@ -382,13 +419,14 @@ impl ParsedCrl {
 
     /// Whether `subject` is listed (CertificateIssuer-aware).
     pub(crate) fn lists(&self, subject: &Subject) -> bool {
-        self.revoked
-            .contains(&(subject.issuer.clone(), subject.serial.clone()))
+        self.revoked.iter().any(|(issuer, serials)| {
+            serials.contains(&subject.serial) && same_name(issuer, &subject.issuer)
+        })
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.revoked.len()
+        self.revoked.values().map(BTreeSet::len).sum()
     }
 }
 
@@ -419,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn distribution_points_are_read_in_order_and_ldap_is_skipped() {
+    fn distribution_points_are_read_in_order_and_ldap_comes_last() {
         let ca = TestCa::new("dp root", KeyAlg::EcP256);
         let leaf = ca.issue_with_options(
             "dp leaf",
@@ -428,6 +466,7 @@ mod tests {
                 cdp: Cdp::Points(vec![
                     vec![
                         "ldap://dir.example/cn=ca".into(),
+                        "ldap:///CN=ca,DC=ad,DC=example".into(),
                         "http://a.example/1.crl".into(),
                     ],
                     vec!["https://b.example/2.crl".into()],
@@ -437,8 +476,11 @@ mod tests {
         );
         let points = distribution_points(&x509(&leaf.cert_pem)).unwrap().unwrap();
         assert_eq!(points.len(), 2);
-        assert_eq!(points[0].uris, vec!["http://a.example/1.crl".to_string()]);
-        assert_eq!(points[0].all_uris.len(), 2);
+        assert_eq!(
+            points[0].uris,
+            ["http://a.example/1.crl", "ldap://dir.example/cn=ca"]
+        );
+        assert_eq!(points[0].all_uris.len(), 3);
         assert_eq!(points[1].uris, vec!["https://b.example/2.crl".to_string()]);
         let none = ca.issue_with_options(
             "no dp",
@@ -464,6 +506,37 @@ mod tests {
         let twin = TestCa::new("changeover ca", KeyAlg::EcP256);
         let err = parse_and_verify(&crl, &ca_x509(&twin), true).unwrap_err();
         assert!(err.contains("signature"), "{err}");
+    }
+
+    /// A certificate whose issuer field spells the CA's name in another
+    /// string type or case chains to that CA (RFC 5280 §7.1), so its CRL
+    /// entry must be found.
+    #[test]
+    fn a_revocation_is_found_whatever_the_encoding_of_the_issuer_name() {
+        use openssl::asn1::Asn1Type;
+        use openssl::nid::Nid;
+        use openssl::x509::X509NameBuilder;
+        let name = |cn: &str, kind: Asn1Type| {
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid_with_type(Nid::COMMONNAME, cn, kind)
+                .unwrap();
+            name.build().to_der().unwrap()
+        };
+        let ca = TestCa::new("encoding ca", KeyAlg::EcP256);
+        let leaf = ca.issue("leaf", KeyAlg::EcP256);
+        let crl = ca.crl_builder().revoke(&leaf).build();
+        let parsed = parse_and_verify(&crl, &ca_x509(&ca), true).expect("valid");
+        let mut subject = Subject::of(&x509(&leaf.cert_pem)).unwrap();
+        for issuer in [
+            name("encoding ca", Asn1Type::UTF8STRING),
+            name("encoding ca", Asn1Type::PRINTABLESTRING),
+            name("Encoding  CA", Asn1Type::PRINTABLESTRING),
+        ] {
+            subject.issuer = issuer;
+            assert!(parsed.lists(&subject), "{:x?}", subject.issuer);
+        }
+        subject.issuer = name("another ca", Asn1Type::UTF8STRING);
+        assert!(!parsed.lists(&subject));
     }
 
     #[test]

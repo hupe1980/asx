@@ -7,7 +7,7 @@
     <h1>AS2 and AS4 messaging for Rust, strict by default.</h1>
     <p class="lede">
       <strong>asx</strong> is an async Rust library for AS2 (RFC 4130) and
-      AS4 (OASIS ebMS3 / eDelivery). Pick a network profile — BDEW, Peppol, eDelivery, ENTSOG or AS2 —
+      AS4 (OASIS ebMS3 / eDelivery). Pick a network profile (BDEW, Peppol, eDelivery, ENTSOG or AS2)
       and the client signs, encrypts and verifies as that network requires.
       A crate you embed, not a gateway you operate.
     </p>
@@ -29,7 +29,7 @@
     <article class="card">
       <h3>A profile, not knobs</h3>
       <p>
-        <code>Profile::bdew()</code>, <code>peppol()</code>, <code>edelivery_1_15()</code>,
+        <code>Profile::bdew()</code>, <code>peppol()</code>, <code>edelivery()</code>,
         <code>entsog()</code> and <code>as2()</code> fix every algorithm, token form and
         header rule. Nothing loosens a profile; misconfiguration is refused at
         <code>build()</code>.
@@ -57,7 +57,7 @@
   <h2>What it implements</h2>
   <div class="grid grid-2">
     <article class="card">
-      <h3>AS2 — RFC 4130</h3>
+      <h3>AS2 (RFC 4130)</h3>
       <ul>
         <li>CMS/S/MIME signing and encryption: RSA, RSASSA-PSS, ECDSA; AES-CBC or AES-GCM <code>AuthEnvelopedData</code>; RSA-OAEP, ECDH</li>
         <li>German energy market: RzÜ 1.11 (<code>Profile::bdew_as2()</code>)</li>
@@ -68,14 +68,14 @@
       <a class="more" href="{{ get_url(path='@/docs/as2.md') | safe }}">AS2 guide →</a>
     </article>
     <article class="card">
-      <h3>AS4 — OASIS ebMS3</h3>
+      <h3>AS4 (OASIS ebMS3)</h3>
       <ul>
         <li>WS-Security signatures with XML Signature Wrapping defences; ECDSA as XMLDSig 1.1 <code>r ‖ s</code></li>
         <li>WSS SwA encryption: RSA-OAEP or ECDH-ES + ConcatKDF, AES-GCM</li>
         <li>Signed receipts verified as non-repudiation evidence</li>
-        <li>One-Way/Push, the BDEW path switch, the ebMS3 test service and the 4ÜNB Fahrplan connectivity test</li>
+        <li>One-Way/Push and Two-Way replies, the BDEW path switch, the ebMS3 test service and the 4ÜNB Fahrplan connectivity test</li>
         <li>BDEW: SM-PKI mutual TLS with BrainpoolP256r1 (BSI TR-03116-3)</li>
-        <li>Peppol: the G3 PKI built in, dynamic discovery (BDXL, SMP), Message Level Status</li>
+        <li>Peppol: envelopes, the G3 PKI built in, dynamic discovery (BDXL, SMP), Message Level Status</li>
       </ul>
       <a class="more" href="{{ get_url(path='@/docs/as4.md') | safe }}">AS4 guide →</a>
     </article>
@@ -86,7 +86,7 @@
   <h2>Send a BDEW AS4 message</h2>
   <pre><code class="language-rust">use asx::{as4::{As4, Message}, Certificate, KeyPair, LocalParty, Partner, Payload, Profile};
 
-async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: Certificate, edi: Vec&lt;u8&gt;) -&gt; asx::Result&lt;()&gt; {
+async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: Certificate, partner_ca: Certificate, edi: Vec&lt;u8&gt;) -&gt; asx::Result&lt;()&gt; {
     let as4 = As4::builder(Profile::bdew())
         .local(LocalParty::new("9900000000001")
             .party_type("urn:oasis:names:tc:ebcore:partyid-type:unregistered:BDEW")
@@ -94,6 +94,7 @@ async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: 
             .decrypter(enc)
             .tls_identity(tls))
         .trust_anchor(root)
+        .trust_anchor(partner_ca) // the Sub-CA that issued the partner's certificates
         .partner(partner.clone())
         .build()?;
     let receipt = as4
@@ -115,73 +116,13 @@ async fn send(partner: Partner, sig: KeyPair, enc: KeyPair, tls: KeyPair, root: 
 <section class="wrap section" id="faq">
   <h2>FAQ</h2>
   <div class="faq">
+    {%- set faq = load_data(path="faq.toml") %}
+    {% for item in faq.faq %}
     <details>
-      <summary>Is this a gateway I have to run?</summary>
-      <p>
-        No. It is a crate you link into your own service. Deduplication, the
-        audit sink and keys are traits you implement; a
-        <a href="{{ get_url(path='@/docs/persistence.md') | safe }}">conformance suite</a>
-        tests your backend.
-      </p>
+      <summary>{{ item.q }}</summary>
+      <p>{{ item.a | markdown(inline=true) | safe }}</p>
     </details>
-    <details>
-      <summary>Which networks use AS4?</summary>
-      <p>
-        Peppol (e-invoicing), eDelivery (EU sector networks), the German energy
-        market (BDEW; mandatory for electricity and gas) and ENTSOG (gas
-        transmission). Each is a preset; see
-        <a href="{{ get_url(path='@/docs/profiles.md') | safe }}">profiles</a>.
-      </p>
-    </details>
-    <details>
-      <summary>Does it do AS2 as well?</summary>
-      <p>
-        Yes — RFC 4130: S/MIME signing and encryption, signed MDNs (synchronous,
-        or asynchronous on send), duplicate detection. For the German energy
-        market, <code>Profile::bdew_as2()</code> implements the
-        <em>Regelungen zum Übertragungsweg</em> 1.11 (binding from 1 April
-        2027): RSASSA-PSS, AES-128-GCM under RSA-OAEP, ECDSA and ECDH received,
-        TLS per BSI TR-03116-4; see
-        <a href="{{ get_url(path='@/docs/profiles.md') | safe }}#bdew-as2">profiles</a>.
-      </p>
-    </details>
-    <details>
-      <summary>Is it ready for the Peppol G3 PKI and MLS?</summary>
-      <p>
-        Yes. The Peppol PKI 2025 (G3) access point and SMP CAs ship with the
-        crate (<code>peppol::ap_anchor</code>, <code>Smp::new</code>), and
-        <code>peppol::mls</code> says whom to send the Message Level Status to,
-        ahead of the 2027 phase-in; see
-        <a href="{{ get_url(path='@/docs/as4.md') | safe }}#peppol">Peppol</a>.
-      </p>
-    </details>
-    <details>
-      <summary>How do I prove a message was delivered?</summary>
-      <p>
-        <code>send</code> returns the partner's signed receipt;
-        <code>receipt.is_nrr()</code> says it carries non-repudiation (AS4
-        NRR, AS2 MIC), and <code>receipt.timestamp()</code> is the time of
-        receipt. Every leg is stored as an
-        <a href="{{ get_url(path='@/docs/observability.md') | safe }}">audit record</a>
-        with the raw signed evidence.
-      </p>
-    </details>
-    <details>
-      <summary>Is it conformance-certified?</summary>
-      <p>
-        No. It is tested against independent implementations — phase4 (BDEW,
-        both directions), xmlsec1, the <code>openssl</code> CLI and Holodeck B2B;
-        see the <a href="{{ get_url(path='@/docs/conformance.md') | safe }}">conformance page</a>.
-      </p>
-    </details>
-    <details>
-      <summary>What does it need to build?</summary>
-      <p>
-        Rust 1.88 or newer and OpenSSL 3 (BDEW TLS 1.3 needs 3.2). <code>as2</code>,
-        <code>as4</code> and <code>http-client</code> are default features;
-        <code>peppol</code> and <code>metrics</code> are opt-in. No <code>unsafe</code>.
-      </p>
-    </details>
+    {% endfor %}
   </div>
 </section>
 

@@ -2,12 +2,12 @@
 //! internal send path, the HTTP exchange, and MDN verification bound to the
 //! sent id, MIC and pin.
 
-use super::ParsedMdn;
 use super::client::{
-    As2, Message, PendingMdn, check_message, check_validity_at_use, header_id, mdn_verify_view,
-    send_view,
+    As2, Message, PendingMdn, check_message, header_id, mdn_verify_view, send_view,
 };
-use super::mdn::{mic_values_match, parse_disposition, parse_mdn_with_signer};
+use super::mdn::{mic_values_match, parse_disposition, parse_mdn};
+use super::mime::HttpHead;
+use super::{MAX_AS2_MDN_BYTES, ParsedMdn};
 use crate::audit::{AuditOutcome, AuditRecord, Direction, Protocol, RecordBuilder, Signal};
 use crate::core::{AsxError, ErrorCode, ErrorContext, SessionContext};
 use crate::error::{Error, ErrorKind, Result, Stage};
@@ -15,7 +15,6 @@ use crate::keys::Certificate;
 use crate::profile::{PartnerPolicy, Quirk};
 use crate::verified::{Receipt, Verified};
 use bytes::Bytes;
-use std::sync::Arc;
 
 /// A signed receipt with a SHA-256 MIC, always.
 const MDN_OPTIONS: &str =
@@ -23,9 +22,6 @@ const MDN_OPTIONS: &str =
 /// RzÜ 1.11 Kap. 7.5: the signed MDN is required.
 const MDN_OPTIONS_REQUIRED: &str =
     "signed-receipt-protocol=required, pkcs7-signature; signed-receipt-micalg=required, sha-256";
-
-/// The most of an MDN this side reads.
-const MAX_MDN_BYTES: usize = super::MAX_AS2_MDN_BYTES;
 
 /// A packaged, not yet transmitted message.
 struct Outbound {
@@ -46,13 +42,13 @@ async fn package(client: &As2, message: Message, receipt_url: Option<&str>) -> R
         (Some(policy), Some(session)) => (policy.clone(), session.clone()),
         _ => {
             // An unregistered partner is validated at send time.
-            crate::builder::check_partner(
+            let policy = crate::builder::resolve_partner(
                 &config.profile,
                 &message.partner,
                 false,
-                config.clock.now(),
+                &config.anchors,
+                &config.clock,
             )?;
-            let policy = crate::profile::resolve(&config.profile, &message.partner, &config.clock);
             let session = super::client::session_for(config, &policy)?;
             (policy, session)
         }
@@ -69,29 +65,24 @@ async fn package(client: &As2, message: Message, receipt_url: Option<&str>) -> R
             message.partner.id()
         )));
     };
-    check_validity_at_use(config, &policy)?;
-    let message_id = check_message(config, &message)?;
+    config.check_validity_at_use(&policy)?;
+    check_message(config, &message)?;
+    let message_id = message.message_id.clone();
     if let Some(url) = receipt_url {
         check_receipt_url(url)?;
     }
-    let view = send_view(&policy, &config.local.id);
+    config.check_recipient(&policy).await?;
+    let view = send_view(&policy);
     let payload = message.payload;
-    let entity = {
-        let session = session.clone();
-        let message_id = message_id.clone();
-        let view = view.clone();
-        crate::runtime::spawn_crypto("as2_send", &session.clone(), move || {
-            super::send_path::outbound_entity(
-                &session,
-                &message_id,
-                payload.bytes(),
-                &view,
-                Some(payload.mime_type()),
-            )
-        })
-        .await
-        .map_err(Error::internal)?
-    };
+    let entity = crate::runtime::spawn_crypto("as2_send", &session, move || {
+        Ok(super::send_path::outbound_entity(
+            payload.bytes(),
+            payload.mime_type(),
+            view.mic_algorithm,
+        ))
+    })
+    .await
+    .map_err(Error::internal)?;
     // The one private-key operation, through the `Signer`: a failing
     // signer is `Backend` and nothing is sent.
     let signer = config.local.signer_ref().signer.clone();
@@ -104,16 +95,15 @@ async fn package(client: &As2, message: Message, receipt_url: Option<&str>) -> R
     )
     .await
     .map_err(super::cms_keys::SignError::into_error)?;
-    let mime = {
-        let recipient = recipient.clone();
-        crate::runtime::spawn_crypto("as2_send", &session.clone(), move || {
-            super::send_path::envelope(signed, Some(recipient.x509()), &view, None)
-        })
-        .await
-        .map_err(Error::internal)?
-    };
-    let sent_mic_base64 = entity.mic_base64;
-    let sent_digest_alg = entity.digest_alg;
+    let sealed = crate::runtime::spawn_crypto("as2_send", &session, move || {
+        super::cms_seal::encrypt(
+            &signed.into_entity(),
+            recipient.x509(),
+            view.encryption_cipher,
+        )
+    })
+    .await
+    .map_err(Error::internal)?;
 
     let mut request = http::Request::post(endpoint.as_str())
         .header("AS2-Version", "1.2")
@@ -121,7 +111,7 @@ async fn package(client: &As2, message: Message, receipt_url: Option<&str>) -> R
         .header("AS2-To", header_id(message.partner.id()))
         .header("Message-ID", format!("<{message_id}>"))
         .header("MIME-Version", "1.0")
-        .header(http::header::CONTENT_TYPE, mime.content_type.as_str())
+        .header(http::header::CONTENT_TYPE, sealed.content_type.as_str())
         .header("Disposition-Notification-To", header_id(&config.local.id))
         .header(
             "Disposition-Notification-Options",
@@ -135,14 +125,14 @@ async fn package(client: &As2, message: Message, receipt_url: Option<&str>) -> R
         request = request.header("Receipt-Delivery-Option", url);
     }
     let request = request
-        .body(Bytes::from(mime.body.to_vec()))
+        .body(Bytes::from(sealed.body))
         .map_err(|err| Error::config(format!("Partner::endpoint: {err}")))?;
     Ok(Outbound {
         policy,
         session,
         message_id,
-        mic: format!("{sent_mic_base64}, {sent_digest_alg}"),
-        mic_base64: sent_mic_base64,
+        mic: format!("{}, {}", entity.mic_base64, entity.digest_alg),
+        mic_base64: entity.mic_base64,
         request,
     })
 }
@@ -165,7 +155,12 @@ pub(super) async fn send(client: &As2, message: Message) -> Result<Verified<Rece
     let outbound = package(client, message, None).await?;
     let span = crate::telemetry::send_span("as2", &outbound.session, &outbound.message_id);
     let result = tracing::Instrument::instrument(exchange(client, outbound), span.clone()).await;
-    close_span(&span, started, &result);
+    close_span(
+        &span,
+        started,
+        crate::telemetry::SendOutcome::Delivered,
+        result.as_ref().err(),
+    );
     result
 }
 
@@ -185,11 +180,7 @@ async fn exchange(client: &As2, outbound: Outbound) -> Result<Verified<Receipt>>
         .await
         .map_err(crate::http_client::classify)?;
     let status = response.status();
-    let content_type = response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let head = HttpHead::of(response.headers());
     let body = response.into_body();
     if body.is_empty() {
         return Err(Error::new(
@@ -207,7 +198,7 @@ async fn exchange(client: &As2, outbound: Outbound) -> Result<Verified<Receipt>>
         &message_id,
         &mic,
         body,
-        content_type,
+        head,
         status,
     )
     .await
@@ -264,18 +255,13 @@ pub(super) async fn send_async_mdn(
         span.clone(),
     )
     .await;
-    {
-        use crate::telemetry::{SendOutcome, finish_send};
-        match &result {
-            // The leg is open until the MDN arrives.
-            Ok(_) => finish_send(&span, "as2", SendOutcome::Delivered, None, None, started),
-            Err(_) => close_span(
-                &span,
-                started,
-                &Err(Error::new(ErrorKind::Indeterminate, "")),
-            ),
-        }
-    }
+    // The leg is open until the MDN arrives.
+    close_span(
+        &span,
+        started,
+        crate::telemetry::SendOutcome::Sent,
+        result.as_ref().err(),
+    );
     result
 }
 
@@ -325,11 +311,7 @@ pub(super) async fn verify_async_mdn(
         Some(session) => session.clone(),
         None => super::client::session_for(config, &policy)?,
     };
-    let content_type = request
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let head = HttpHead::of(request.headers());
     let mic = format!("{}, {}", pending.mic, pending.mic_alg);
     let span = crate::telemetry::send_span("as2", &session, &pending.message_id);
     let started = tokio::time::Instant::now();
@@ -341,40 +323,48 @@ pub(super) async fn verify_async_mdn(
             &pending.message_id,
             &mic,
             request.into_body(),
-            content_type,
+            head,
             http::StatusCode::OK,
         ),
         span.clone(),
     )
     .await;
-    close_span(&span, started, &result);
+    close_span(
+        &span,
+        started,
+        crate::telemetry::SendOutcome::Delivered,
+        result.as_ref().err(),
+    );
     result
 }
 
+/// Close an `asx.send` span with `success`, or with what `err` is.
 fn close_span(
     span: &tracing::Span,
     started: tokio::time::Instant,
-    result: &Result<Verified<Receipt>>,
+    success: crate::telemetry::SendOutcome,
+    err: Option<&Error>,
 ) {
     use crate::telemetry::{SendOutcome, finish_send};
-    match result {
-        Ok(_) => finish_send(span, "as2", SendOutcome::Delivered, None, None, started),
-        Err(err) => {
-            let outcome = match err.kind() {
-                ErrorKind::PartnerError => SendOutcome::PartnerError,
-                ErrorKind::Indeterminate => SendOutcome::Indeterminate,
-                ErrorKind::Backend => SendOutcome::Failed("storage"),
-                ErrorKind::Transport => SendOutcome::Failed("transport"),
-                _ => SendOutcome::Failed("config"),
-            };
-            let internal = AsxError::new(
-                ErrorCode::TransportFailure,
-                err.to_string(),
-                ErrorContext::new("as2_send"),
-            );
-            finish_send(span, "as2", outcome, Some(&internal), None, started);
-        }
-    }
+    let Some(err) = err else {
+        return finish_send(span, "as2", success, None, None, started);
+    };
+    let (outcome, code) = match err.kind() {
+        ErrorKind::PartnerError => (SendOutcome::PartnerError, None),
+        ErrorKind::Indeterminate => (SendOutcome::Indeterminate, None),
+        ErrorKind::Backend => (
+            SendOutcome::Failed("storage"),
+            Some(ErrorCode::StorageBackendFailure),
+        ),
+        ErrorKind::Transport => (
+            SendOutcome::Failed("transport"),
+            Some(ErrorCode::TransportFailure),
+        ),
+        _ => (SendOutcome::Failed("config"), Some(ErrorCode::InvalidInput)),
+    };
+    let internal =
+        code.map(|code| AsxError::new(code, err.to_string(), ErrorContext::new("as2_send")));
+    finish_send(span, "as2", outcome, internal.as_ref(), None, started);
 }
 
 // ── MDN verification ────────────────────────────────────────────────────────
@@ -392,7 +382,7 @@ enum Verdict {
 
 struct Checked {
     parsed: Option<ParsedMdn>,
-    signer_der: Option<Vec<u8>>,
+    signer: Option<Certificate>,
     /// The verified signer's path (signer first, anchor last).
     signer_path: Vec<openssl::x509::X509>,
     /// An unsigned MDN accepted under [`Quirk::UnsignedMdn`].
@@ -408,72 +398,59 @@ fn verify_failed(message: impl Into<String>) -> AsxError {
     )
 }
 
-/// Signature (by a pin, or absent under `UnsignedMdn`), Original-Message-ID,
-/// disposition and MIC — in that order.
+/// The signature (by a pin, or absent under `UnsignedMdn`), then the verdict.
 fn check_mdn(
     session: &SessionContext,
     policy: &PartnerPolicy,
     require_signed: bool,
     raw: &[u8],
-    content_type: Option<&str>,
+    head: &HttpHead,
     expected_id: &str,
     expected_mic: &str,
 ) -> Checked {
     let indeterminate = |err: AsxError| Checked {
         parsed: None,
-        signer_der: None,
+        signer: None,
         signer_path: Vec::new(),
         unsigned_accepted: false,
         verdict: Verdict::Indeterminate(err),
     };
-    if raw.len() > MAX_MDN_BYTES {
+    if raw.len() > MAX_AS2_MDN_BYTES {
         return indeterminate(AsxError::new(
             ErrorCode::PayloadTooLarge,
-            format!("the MDN exceeds {MAX_MDN_BYTES} bytes"),
+            format!("the MDN exceeds {MAX_AS2_MDN_BYTES} bytes"),
             ErrorContext::new("as2_mdn_verify"),
         ));
     }
-    // Partners differ in whether the HTTP body repeats the MIME headers.
-    let original: Arc<[u8]> = Arc::from(raw);
-    let entity = super::body_with_mime_headers(session, &original, content_type);
-    let verify = |signed: &[u8]| super::verify_signed(session, policy, signed);
-    let (parsed, signer_der, signer_path) =
-        match parse_mdn_with_signer(&entity, require_signed, session, &verify) {
-            Ok(parsed) => parsed,
-            Err(err) => return indeterminate(err),
-        };
-    let mut checked = Checked {
+    let (parsed, verified) = match parse_mdn(&head.entity(raw), require_signed, |entity, signed| {
+        super::verify_signed(session, policy, entity, signed)
+    }) {
+        Ok(parsed) => parsed,
+        Err(err) => return indeterminate(err),
+    };
+    let verdict = verdict(&parsed, expected_id, expected_mic);
+    let (signer, signer_path) = verified.map(|v| (v.signer, v.signer_path)).unzip();
+    Checked {
         unsigned_accepted: !parsed.is_signed,
         parsed: Some(parsed),
-        signer_der,
-        signer_path,
-        verdict: Verdict::Indeterminate(verify_failed("unverified")),
-    };
-    let parsed = checked.parsed.as_ref().expect("set above");
-    // The signer must be a pin of this partner.
-    if parsed.is_signed {
-        let pinned = checked
-            .signer_der
-            .as_deref()
-            .and_then(|der| Certificate::from_der(der).ok())
-            .is_some_and(|cert| policy.pins.contains(cert.fingerprint()));
-        if !pinned {
-            checked.verdict = Verdict::Indeterminate(verify_failed(
-                "the MDN is not signed by a pinned certificate of the partner",
-            ));
-            return checked;
-        }
+        signer,
+        signer_path: signer_path.unwrap_or_default(),
+        verdict,
     }
+}
+
+/// What a verified MDN says about our message: Original-Message-ID,
+/// disposition and MIC, in that order.
+fn verdict(parsed: &ParsedMdn, expected_id: &str, expected_mic: &str) -> Verdict {
     let answers_ours = parsed
         .original_message_id
         .as_deref()
         .is_some_and(|id| super::normalize_message_id(id) == expected_id);
     if !answers_ours {
-        checked.verdict = Verdict::Indeterminate(verify_failed(format!(
+        return Verdict::Indeterminate(verify_failed(format!(
             "the MDN Original-Message-ID {:?} is not the sent message {expected_id:?}",
             parsed.original_message_id.as_deref().unwrap_or("<absent>")
         )));
-        return checked;
     }
     let action = parsed
         .disposition
@@ -481,21 +458,11 @@ fn check_mdn(
         .map(|(_, action)| action.trim().to_string())
         .unwrap_or_default();
     let disposition = parse_disposition(&parsed.disposition);
-    // `error: decryption-failed` → `error`.
-    let modifier = disposition
-        .modifier
-        .map(|m| m.split(':').next().unwrap_or(m).trim().to_ascii_lowercase());
-    let processed = disposition
-        .disposition_type
-        .eq_ignore_ascii_case("processed");
-    checked.verdict = if disposition.disposition_type.eq_ignore_ascii_case("failed")
-        || (processed && modifier.as_deref() == Some("error"))
-    {
-        Verdict::Refused {
+    match (disposition.kind.as_str(), disposition.modifier.as_deref()) {
+        ("failed", _) | ("processed", Some("error")) => Verdict::Refused {
             disposition: action,
-        }
-    } else if processed && matches!(modifier.as_deref(), None | Some("warning")) {
-        match parsed.received_content_mic.as_deref() {
+        },
+        ("processed", None | Some("warning")) => match parsed.received_content_mic.as_deref() {
             Some(actual) if mic_values_match(actual, expected_mic) => Verdict::Delivered,
             Some(_) => Verdict::Indeterminate(verify_failed(
                 "the MDN Received-Content-MIC does not match the MIC of the sent message",
@@ -503,17 +470,15 @@ fn check_mdn(
             None => Verdict::Indeterminate(verify_failed(
                 "the processed MDN carries no Received-Content-MIC",
             )),
-        }
-    } else {
-        Verdict::Indeterminate(AsxError::new(
+        },
+        _ => Verdict::Indeterminate(AsxError::new(
             ErrorCode::InteropViolation,
             format!(
                 "the MDN disposition {action:?} is not processed, processed/warning, processed/error or failed"
             ),
             ErrorContext::new("as2_mdn_verify"),
-        ))
-    };
-    checked
+        )),
+    }
 }
 
 /// Verify an MDN answering `expected_id` inside the `asx.mdn` span, write its
@@ -526,7 +491,7 @@ async fn verify_mdn(
     expected_id: &str,
     expected_mic: &str,
     body: Bytes,
-    content_type: Option<String>,
+    head: HttpHead,
     status: http::StatusCode,
 ) -> Result<Verified<Receipt>> {
     let span = tracing::debug_span!(
@@ -546,7 +511,7 @@ async fn verify_mdn(
             expected_id,
             expected_mic,
             body,
-            content_type,
+            head,
             status,
             &span,
             &mut signed,
@@ -569,13 +534,9 @@ async fn verify_mdn(
 /// partner's free text.
 fn disposition_class(disposition: &str) -> String {
     let parsed = parse_disposition(disposition);
-    let kind = parsed.disposition_type.to_ascii_lowercase();
     match parsed.modifier {
-        Some(m) => format!(
-            "{kind}/{}",
-            m.split(':').next().unwrap_or(m).trim().to_ascii_lowercase()
-        ),
-        None => kind,
+        Some(modifier) => format!("{}/{modifier}", parsed.kind),
+        None => parsed.kind,
     }
 }
 
@@ -587,7 +548,7 @@ async fn verify_mdn_inner(
     expected_id: &str,
     expected_mic: &str,
     body: Bytes,
-    content_type: Option<String>,
+    head: HttpHead,
     status: http::StatusCode,
     span: &tracing::Span,
     signed: &mut bool,
@@ -607,7 +568,7 @@ async fn verify_mdn_inner(
                 &policy,
                 require_signed,
                 &body,
-                content_type.as_deref(),
+                &head,
                 &expected_id,
                 &expected_mic,
             ))
@@ -674,8 +635,8 @@ async fn verify_mdn_inner(
                     record,
                 ));
             }
-            let signer = match checked.signer_der.as_deref() {
-                Some(der) => Certificate::from_der(der).ok(),
+            let signer = match checked.signer {
+                Some(signer) => Some(signer),
                 // UnsignedMdn: nothing signed; the partner's pinned
                 // certificate names whom the MDN is attributed to, and the
                 // evidence records the quirk and no signer.
@@ -755,7 +716,7 @@ fn mdn_record(
     )
     .profile(Some(config.profile.name()))
     .disposition(parsed.map(|p| p.disposition.as_str()))
-    .signer_der(checked.signer_der.clone())
+    .signer_der(checked.signer.as_ref().map(|c| c.der().to_vec()))
     .signal(Signal {
         bytes: raw,
         message_id: None,
@@ -765,7 +726,7 @@ fn mdn_record(
         nrr: &[],
     });
     if let Some((algorithm, value)) = super::split_mic(expected_mic) {
-        builder = builder.mic(algorithm, value);
+        builder = builder.mic(&algorithm, value);
     }
     let (outcome, error_kind) = match &checked.verdict {
         Verdict::Delivered => (AuditOutcome::Delivered, None),

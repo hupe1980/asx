@@ -16,40 +16,11 @@
 //! over the identifier and the record, so the parts that decide *where a
 //! message goes* are unit-testable against the specification's own vectors
 //! rather than against a live network.
-//!
-//! # Why the resolver is a trait
-//!
-//! A NAPTR query is not a plain host lookup, so `getaddrinfo` cannot serve it
-//! and some DNS client has to. Which one is a deployment decision: whether to
-//! validate DNSSEC (the Peppol SML zones are signed), which resolver to trust,
-//! how a service mesh or split-horizon zone is reached. [`BdxlResolver`] is
-//! that seam — enable the `dns` feature for [`HickoryBdxlResolver`], or
-//! implement it over whatever already resolves names in your process.
 
-use std::collections::HashMap;
-#[cfg(feature = "peppol")]
 use std::sync::Arc;
 
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result};
 use crate::error::BoxFuture;
-
-/// How the SMP base URL is located for a participant.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub enum SmlDiscovery {
-    /// BDXL U-NAPTR over SHA-256/base32 — what Peppol and CEF eDelivery
-    /// publish today. Requires a [`BdxlResolver`].
-    Naptr,
-
-    /// A fixed SMP base URL, skipping DNS discovery entirely.
-    ///
-    /// For a bilateral agreement, a test SMP, or a deployment whose SMP is
-    /// named by configuration rather than found by lookup.
-    Static {
-        /// Base URL of the SMP, e.g. `https://smp.example.org`.
-        smp_base_url: String,
-    },
-}
 
 /// RFC 4648 §6 base32 alphabet (uppercase, no padding emitted).
 const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -129,8 +100,9 @@ const BDXL_SERVICE_SMP: &str = "meta:smp";
 ///
 /// # Errors
 ///
-/// [`ErrorCode::NotFound`] when no record qualifies — including the case where
-/// every candidate carried an unusable URI, whose reason is reported.
+/// [`ErrorCode::NotFound`] when no record names an SMP (the participant is not
+/// registered); [`ErrorCode::InteropViolation`] when one does and its URI is
+/// unusable.
 pub fn select_smp_base_url(records: &[NaptrRecord]) -> Result<String> {
     let mut candidates: Vec<&NaptrRecord> = records
         .iter()
@@ -148,19 +120,25 @@ pub fn select_smp_base_url(records: &[NaptrRecord]) -> Result<String> {
         }
     }
 
-    let detail = if rejections.is_empty() {
-        format!(
-            "no NAPTR record with flags=\"U\" and service=\"Meta:SMP\" among {} record(s)",
-            records.len()
+    let (code, detail) = if rejections.is_empty() {
+        (
+            ErrorCode::NotFound,
+            format!(
+                "no NAPTR record with flags=\"U\" and service=\"Meta:SMP\" among {} record(s)",
+                records.len()
+            ),
         )
     } else {
-        format!(
-            "every Meta:SMP record was unusable — {}",
-            rejections.join("; ")
+        (
+            ErrorCode::InteropViolation,
+            format!(
+                "every Meta:SMP record was unusable: {}",
+                rejections.join("; ")
+            ),
         )
     };
     Err(AsxError::new(
-        ErrorCode::NotFound,
+        code,
         format!("BDXL discovery found no SMP for this participant: {detail}"),
         ErrorContext::new("bdxl_select_smp"),
     ))
@@ -225,12 +203,7 @@ fn unaptr_uri(regexp: &str) -> std::result::Result<String, String> {
     Ok(uri.trim_end_matches('/').to_string())
 }
 
-/// Resolves BDXL U-NAPTR records.
-///
-/// Implement over whatever DNS client the deployment already trusts, or enable
-/// the `dns` feature for [`HickoryBdxlResolver`]. The name passed in is
-/// already fully qualified; an implementation should not append a search
-/// domain to it.
+/// Resolves BDXL U-NAPTR records. A trait so that tests answer from a table.
 pub trait BdxlResolver: Send + Sync + std::fmt::Debug {
     /// Return every NAPTR record published at `name`.
     ///
@@ -241,32 +214,16 @@ pub trait BdxlResolver: Send + Sync + std::fmt::Debug {
     fn lookup_naptr<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<NaptrRecord>>>;
 }
 
-/// A [`BdxlResolver`] backed by a fixed table, for tests and closed networks.
-///
-/// Nothing here touches the network, so a discovery path can be exercised
-/// end-to-end — including the ordering and URI rules — without DNS.
+/// A resolver over a fixed table: every other name is "not registered".
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
-pub struct StaticBdxlResolver {
-    records: HashMap<String, Vec<NaptrRecord>>,
-}
+pub struct StaticBdxlResolver(std::collections::HashMap<String, Vec<NaptrRecord>>);
 
+#[cfg(test)]
 impl StaticBdxlResolver {
-    /// An empty table: every lookup reports "not registered".
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Publish `records` at `name`.
-    #[must_use]
-    pub fn with_records(mut self, name: impl Into<String>, records: Vec<NaptrRecord>) -> Self {
-        self.records.insert(name.into(), records);
-        self
-    }
-
     /// Publish a single terminal `Meta:SMP` record pointing at `smp_base_url`.
-    #[must_use]
     pub fn with_smp(mut self, name: impl Into<String>, smp_base_url: &str) -> Self {
-        self.records.insert(
+        self.0.insert(
             name.into(),
             vec![NaptrRecord {
                 order: 100,
@@ -281,26 +238,21 @@ impl StaticBdxlResolver {
     }
 }
 
+#[cfg(test)]
 impl BdxlResolver for StaticBdxlResolver {
     fn lookup_naptr<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<NaptrRecord>>> {
-        let records = self.records.get(name).cloned().unwrap_or_default();
+        let records = self.0.get(name).cloned().unwrap_or_default();
         Box::pin(async move { Ok(records) })
     }
 }
 
 /// A [`BdxlResolver`] over [`hickory_resolver`], using the system resolver
 /// configuration (`/etc/resolv.conf`, or the Windows registry).
-///
-/// Available under the `dns` feature. A deployment that needs DNSSEC
-/// validation, a specific resolver, or a mesh-aware client should implement
-/// [`BdxlResolver`] itself instead — that choice is the reason this is a trait.
-#[cfg(feature = "peppol")]
 #[derive(Debug, Clone)]
 pub struct HickoryBdxlResolver {
     resolver: Arc<hickory_resolver::TokioResolver>,
 }
 
-#[cfg(feature = "peppol")]
 impl HickoryBdxlResolver {
     /// Build a resolver from the system configuration.
     ///
@@ -324,16 +276,8 @@ impl HickoryBdxlResolver {
             resolver: Arc::new(resolver),
         })
     }
-
-    /// Wrap an already-configured resolver.
-    pub fn from_resolver(resolver: hickory_resolver::TokioResolver) -> Self {
-        Self {
-            resolver: Arc::new(resolver),
-        }
-    }
 }
 
-#[cfg(feature = "peppol")]
 impl BdxlResolver for HickoryBdxlResolver {
     fn lookup_naptr<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Vec<NaptrRecord>>> {
         Box::pin(async move {
@@ -511,7 +455,7 @@ mod tests {
     fn rejects_a_plaintext_uri() {
         let err = select_smp_base_url(&[naptr(10, 10, "!.*!http://smp.example!")])
             .expect_err("http must be refused");
-        assert_eq!(err.code, ErrorCode::NotFound);
+        assert_eq!(err.code, ErrorCode::InteropViolation);
         assert!(err.message.contains("not an https URI"), "{}", err.message);
     }
 
@@ -575,7 +519,7 @@ mod tests {
 
     #[tokio::test]
     async fn static_resolver_answers_registered_names_only() {
-        let resolver = StaticBdxlResolver::new().with_smp("a.example", "https://smp.example");
+        let resolver = StaticBdxlResolver::default().with_smp("a.example", "https://smp.example");
         assert_eq!(
             resolver
                 .lookup_naptr("a.example")

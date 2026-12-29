@@ -9,7 +9,7 @@
 
 use asx::__fuzz::wssec::{XmlEncPayloadAlgorithm, decrypt_swa, encrypt_swa};
 use asx::__fuzz::{AsxError, ErrorCode};
-use asx::testkit::pki::{KeyAlg, KeyPair};
+use asx::testkit::pki::{KeyAlg, TestKey};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ const XENC: &str = "http://www.w3.org/2001/04/xmlenc#";
 const XENC11: &str = "http://www.w3.org/2009/xmlenc11#";
 
 struct Case {
-    pair: KeyPair,
+    pair: TestKey,
     xml: String,
 }
 
@@ -51,7 +51,7 @@ fn cid_in(xml: &str) -> String {
 }
 
 fn encrypted(alg: KeyAlg, cipher: XmlEncPayloadAlgorithm) -> Case {
-    let pair = KeyPair::self_signed("asx-xmlenc-recipient", alg);
+    let pair = TestKey::self_signed("asx-xmlenc-recipient", alg);
     let cid = format!("part{}@asx.test", NEXT.fetch_add(1, Ordering::SeqCst));
     let (xml, mut bodies) = encrypt_swa(
         &[(cid.as_str(), "application/gzip", PLAINTEXT)],

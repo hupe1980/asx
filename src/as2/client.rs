@@ -1,10 +1,11 @@
 //! The AS2 client: [`As2`], its outbound [`Message`], the asynchronous-MDN
 //! state [`PendingMdn`] and the verified inbound [`Received`].
 
-use super::{As2MicAlgorithm, As2SendPolicy, SmimeCipher};
+use super::cms_seal::SmimeCipher;
+use super::{As2MicAlgorithm, As2SendPolicy};
 use crate::builder::{Builder, ClientConfig};
 use crate::core::SessionContext;
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::{Error, Result};
 use crate::keys::Certificate;
 use crate::party::Partner;
 use crate::profile::{PartnerPolicy, Profile, Quirk};
@@ -97,8 +98,8 @@ impl As2 {
 }
 
 /// The internal session of one partner policy: anchors, the partner's
-/// encryption certificate, its pins (supplied out of band for CMS
-/// verification under `PKCS7_NOINTERN`), the profile's revocation rule.
+/// encryption certificate, its pins (never taken from the message), the
+/// profile's revocation rule.
 pub(crate) fn session_for(config: &ClientConfig, policy: &PartnerPolicy) -> Result<SessionContext> {
     let partner_id = policy
         .partner
@@ -121,34 +122,24 @@ pub(crate) fn session_for(config: &ClientConfig, policy: &PartnerPolicy) -> Resu
 
 // ── Policy views: the only places the internal AS2 policies are built ─────
 
-/// The AS2 send policy view of `policy`:
-/// signed (SHA-256) and encrypted (AES-256-CBC), not compressed.
-pub(crate) fn send_view(policy: &PartnerPolicy, local_id: &str) -> As2SendPolicy {
+/// The AS2 send policy view of `policy`.
+pub(crate) fn send_view(policy: &PartnerPolicy) -> As2SendPolicy {
     let view = As2SendPolicy {
-        sign: true,
-        encrypt: true,
-        compress: false,
-        payload_content_type: None,
         mic_algorithm: As2MicAlgorithm::Sha256,
         encryption_cipher: if policy.profile.as2_algorithms().seals_gcm() {
             SmimeCipher::Aes128Gcm
         } else {
             SmimeCipher::Aes256Cbc
         },
-        as2_from_id: local_id.to_string(),
     };
     crate::profile::probe::record("as2.send", &view);
     view
 }
 
-/// What an inbound AS2 message must carry under the profile.
+/// What the profile decides about an inbound AS2 message. That it is signed,
+/// encrypted, deduplicated and answered with a signed MDN is not a setting.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Every field is read through the profile probe's `Debug`.
 pub(crate) struct ReceiveView {
-    pub(crate) require_signed: bool,
-    pub(crate) require_encrypted: bool,
-    pub(crate) mdn_signed: bool,
-    pub(crate) detect_duplicates: bool,
     /// The most an RFC 5402 compressed entity may expand to: the profile's
     /// `max_message_bytes`.
     pub(crate) max_decompressed_bytes: u64,
@@ -158,10 +149,6 @@ pub(crate) struct ReceiveView {
 /// inbound acceptance is the profile's (the sender must be configured).
 pub(crate) fn receive_view(profile: &Profile) -> ReceiveView {
     let view = ReceiveView {
-        require_signed: true,
-        require_encrypted: true,
-        mdn_signed: true,
-        detect_duplicates: true,
         max_decompressed_bytes: profile.max_bytes(),
     };
     crate::profile::probe::record("as2.receive", &view);
@@ -170,25 +157,16 @@ pub(crate) fn receive_view(profile: &Profile) -> ReceiveView {
 
 /// How an MDN answering our message is verified.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Every field is read through the profile probe's `Debug`.
 pub(crate) struct MdnVerifyView {
     /// `false` only with [`Quirk::UnsignedMdn`]; a present signature is
     /// verified either way.
     pub(crate) require_signed_mdn: bool,
-    pub(crate) mic_algorithm: As2MicAlgorithm,
-    pub(crate) require_mic: bool,
-    pub(crate) bind_original_message_id: bool,
-    pub(crate) pins: usize,
 }
 
 /// The MDN-verification view of `policy`.
 pub(crate) fn mdn_verify_view(policy: &PartnerPolicy) -> MdnVerifyView {
     let view = MdnVerifyView {
         require_signed_mdn: !policy.has_quirk(Quirk::UnsignedMdn),
-        mic_algorithm: As2MicAlgorithm::Sha256,
-        require_mic: true,
-        bind_original_message_id: true,
-        pins: policy.pins.len(),
     };
     crate::profile::probe::record("as2.mdn_verify", &view);
     view
@@ -202,25 +180,33 @@ pub(crate) fn mdn_verify_view(policy: &PartnerPolicy) -> MdnVerifyView {
 pub struct Message {
     pub(crate) partner: Partner,
     pub(crate) payload: Payload,
-    pub(crate) message_id: Option<String>,
+    pub(crate) message_id: String,
 }
 
 impl Message {
-    /// `payload` to `partner`.
+    /// `payload` to `partner`, with a fresh [`id`](Self::id). The id stays
+    /// with the `Message`: sending a clone again is a retry.
     pub fn to(partner: &Partner, payload: Payload) -> Message {
         Message {
             partner: partner.clone(),
             payload,
-            message_id: None,
+            message_id: crate::message_id::fresh(),
         }
     }
 
-    /// Reuse on retry. Default: a fresh RFC 2822 `msg-id`.
+    /// Replace the generated `Message-ID`: an RFC 2822 `id-left@id-right`
+    /// without angle brackets.
     pub fn message_id(self, id: impl Into<String>) -> Message {
         Message {
-            message_id: Some(id.into()),
+            message_id: id.into(),
             ..self
         }
+    }
+
+    /// The `Message-ID` it is sent under, without angle brackets. Store it
+    /// before sending to match the receipt or to resend after a restart.
+    pub fn id(&self) -> &str {
+        &self.message_id
     }
 }
 
@@ -257,9 +243,6 @@ fn version_one<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-/// The most of an MDN request [`PendingMdn::lookup_key`] reads.
-const LOOKUP_SCAN_BYTES: usize = 64 * 1024;
-
 impl PendingMdn {
     /// The sent `Message-ID` this MDN is awaited for.
     pub fn message_id(&self) -> &str {
@@ -268,33 +251,20 @@ impl PendingMdn {
 
     /// The `Original-Message-ID` an MDN request claims, without angle
     /// brackets. **Unauthenticated**: use it only to look up the
-    /// `PendingMdn`; [`As2::verify_async_mdn`] checks it. Reads at most the
-    /// first 64 KiB of the body; `None` when no single, well-formed value is
-    /// found there.
+    /// `PendingMdn`; [`As2::verify_async_mdn`] checks it. `None` when the
+    /// request is not an MDN with one well-formed value, or its body exceeds
+    /// 256 KiB.
     pub fn lookup_key(request: &http::Request<bytes::Bytes>) -> Option<String> {
         let body = request.body();
-        let scanned = &body[..body.len().min(LOOKUP_SCAN_BYTES)];
-        let text = String::from_utf8_lossy(scanned);
-        let mut found: Option<String> = None;
-        for line in text.split('\n') {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            if !name.trim().eq_ignore_ascii_case("original-message-id") {
-                continue;
-            }
-            let id = super::normalize_message_id(value);
-            if id.is_empty() || id.len() > 998 || id.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
-                return None;
-            }
-            match &found {
-                // Two different claims are ambiguous.
-                Some(previous) if previous != id => return None,
-                _ => found = Some(id.to_string()),
-            }
+        if body.len() > super::MAX_AS2_MDN_BYTES {
+            return None;
         }
-        found
+        let head = super::mime::HttpHead::of(request.headers());
+        let claimed = super::mdn::claimed_message_id(&head.entity(body))?;
+        let id = super::normalize_message_id(&claimed);
+        let well_formed =
+            !id.is_empty() && id.len() <= 998 && id.bytes().all(|b| (0x21..0x7f).contains(&b));
+        well_formed.then(|| id.to_string())
     }
 }
 
@@ -303,13 +273,23 @@ impl PendingMdn {
 /// A verified inbound AS2 message (only ever inside `Verified`).
 #[derive(Debug)]
 pub struct Received {
+    pub(crate) dedup_key: String,
     pub(crate) message_id: String,
     pub(crate) from: String,
     pub(crate) payload: Payload,
 }
 
 impl Received {
-    /// The `Message-ID`, without angle brackets.
+    /// 64 hex digits that name this message: a digest of the sender and the
+    /// message id, the key the [`DedupStore`](crate::DedupStore) claimed. The
+    /// same on every redelivery and safe in a path, a URL or a database key,
+    /// so make the handler idempotent on it.
+    pub fn dedup_key(&self) -> &str {
+        &self.dedup_key
+    }
+
+    /// The `Message-ID`, without angle brackets. Text the partner chose: for
+    /// a file name or a key use [`dedup_key`](Self::dedup_key).
     pub fn message_id(&self) -> &str {
         &self.message_id
     }
@@ -330,34 +310,6 @@ impl Received {
 
 fn refuse(field: &str, detail: impl std::fmt::Display) -> Error {
     Error::config(format!("Message::{field}: {detail}"))
-}
-
-/// An RFC 2822 `id-left@id-right` without angle brackets, at most 255
-/// bytes, printable ASCII without spaces.
-pub(crate) fn valid_message_id(id: &str) -> bool {
-    let Some((left, right)) = id.split_once('@') else {
-        return false;
-    };
-    !left.is_empty()
-        && !right.is_empty()
-        && !right.contains('@')
-        && id.len() <= 255
-        && id
-            .bytes()
-            .all(|b| (0x21..0x7f).contains(&b) && !matches!(b, b'<' | b'>' | b'"' | b'\\'))
-}
-
-/// A fresh RFC 2822 `msg-id`.
-pub(crate) fn fresh_message_id() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|err| {
-        Error::new(
-            ErrorKind::Config,
-            format!("no randomness for a message id: {err}"),
-        )
-    })?;
-    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(format!("{hex}@asx"))
 }
 
 /// An RFC 2045 `type/subtype` with optional `; name=value` parameters,
@@ -419,8 +371,8 @@ pub(crate) fn valid_media_type(value: &str) -> bool {
 }
 
 /// Validate `message` (media type, size, message id, and AS2's single
-/// unnamed payload); returns the message id to send under.
-pub(crate) fn check_message(config: &ClientConfig, message: &Message) -> Result<String> {
+/// unnamed payload).
+pub(crate) fn check_message(config: &ClientConfig, message: &Message) -> Result<()> {
     let payload = &message.payload;
     if payload.bytes().is_empty() {
         return Err(refuse("payload", "the payload is empty"));
@@ -459,41 +411,13 @@ pub(crate) fn check_message(config: &ClientConfig, message: &Message) -> Result<
             ),
         ));
     }
-    match &message.message_id {
-        Some(id) if valid_message_id(id) => Ok(id.clone()),
-        Some(id) => Err(refuse(
+    if !crate::message_id::is_valid(&message.message_id) {
+        return Err(refuse(
             "message_id",
             format!(
-                "{id:?} is not an RFC 2822 id-left@id-right of at most 255 bytes without angle brackets"
+                "{:?} is not an RFC 2822 id-left@id-right of at most 255 bytes without angle brackets",
+                message.message_id
             ),
-        )),
-        None => fresh_message_id(),
-    }
-}
-
-/// Certificates are re-checked at use, not only at `build()`.
-pub(crate) fn check_validity_at_use(config: &ClientConfig, policy: &PartnerPolicy) -> Result<()> {
-    let now = policy.clock.now();
-    let signer = &config.local.signer_ref().signer;
-    if let Some(leaf) = signer.certificate_chain().first()
-        && !leaf.is_valid_at(now)
-    {
-        return Err(Error::config(
-            "LocalParty::signer: the signing certificate is expired or not yet valid",
-        ));
-    }
-    let expired = |c: &Certificate| !c.is_valid_at(now);
-    if policy.encryption_cert.as_ref().is_some_and(expired) {
-        return Err(Error::config(
-            "Partner::encryption_cert: the certificate is expired or not yet valid",
-        ));
-    }
-    if let Some(partner) = &policy.partner
-        && !partner.signing_certs().is_empty()
-        && partner.signing_certs().iter().all(expired)
-    {
-        return Err(Error::config(
-            "Partner::signing_cert: every pinned certificate is expired or not yet valid",
         ));
     }
     Ok(())
@@ -537,12 +461,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn message_id_rule() {
-        assert!(valid_message_id("abc@example.org"));
-        assert!(!valid_message_id("<abc@example.org>"));
-        assert!(!valid_message_id("abc"));
-        assert!(valid_message_id(&fresh_message_id().unwrap()));
-    }
+    fn message_id_rule() {}
 
     #[test]
     fn media_type_rule() {

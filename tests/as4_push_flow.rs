@@ -47,7 +47,11 @@ async fn signed_push_is_delivered_and_receipted() {
         let (message_id, from, payloads) = &delivered[0];
         assert_eq!(message_id, &id, "{preset:?}");
         assert_eq!(from, &p.a.id, "{preset:?}");
-        assert_eq!(payloads, &vec![b"push-flow-payload".to_vec()], "{preset:?}");
+        assert_eq!(
+            payloads,
+            &vec![preset.wire_body(b"push-flow-payload")],
+            "{preset:?}"
+        );
 
         assert_eq!(receipt.signer(), &p.b.signing.certificate(), "{preset:?}");
         let signal = String::from_utf8(receipt.evidence().signal().unwrap().to_vec()).unwrap();

@@ -15,6 +15,7 @@ import org.w3c.dom.Node;
 import com.helger.collection.commons.ICommonsList;
 import com.helger.http.header.HttpHeaderMap;
 import com.helger.phase4.attachment.WSS4JAttachment;
+import com.helger.phase4.ebms3header.Ebms3Property;
 import com.helger.phase4.ebms3header.Ebms3SignalMessage;
 import com.helger.phase4.ebms3header.Ebms3UserMessage;
 import com.helger.phase4.error.AS4ErrorList;
@@ -81,6 +82,24 @@ public final class InboxSpi implements IAS4IncomingMessageProcessorSPI
       aEntry.put ("decrypted", Boolean.valueOf (aState.isSoapDecrypted ()));
       aEntry.put ("ping", Boolean.valueOf (aState.isPingMessage ()));
       aEntry.put ("service", aUserMessage.getCollaborationInfo ().getService ().getValue ());
+      aEntry.put ("serviceType", aUserMessage.getCollaborationInfo ().getService ().getType ());
+      aEntry.put ("conversationId", aUserMessage.getCollaborationInfo ().getConversationId ());
+      aEntry.put ("refToMessageId", aUserMessage.getMessageInfo ().getRefToMessageId ());
+      aEntry.put ("fromRole", aUserMessage.getPartyInfo ().getFrom ().getRole ());
+      aEntry.put ("toRole", aUserMessage.getPartyInfo ().getTo ().getRole ());
+      if (aUserMessage.getCollaborationInfo ().getAgreementRef () != null)
+        aEntry.put ("agreement", aUserMessage.getCollaborationInfo ().getAgreementRef ().getValue ());
+      final List <Map <String, Object>> aProperties = new ArrayList <> ();
+      if (aUserMessage.getMessageProperties () != null)
+        for (final Ebms3Property p : aUserMessage.getMessageProperties ().getProperty ())
+        {
+          final Map <String, Object> aProperty = new LinkedHashMap <> ();
+          aProperty.put ("name", p.getName ());
+          aProperty.put ("type", p.getType ());
+          aProperty.put ("value", p.getValue ());
+          aProperties.add (aProperty);
+        }
+      aEntry.put ("properties", aProperties);
       aEntry.put ("action", aUserMessage.getCollaborationInfo ().getAction ());
       aEntry.put ("parts", aParts);
       INBOX.put (sMessageId, aEntry);

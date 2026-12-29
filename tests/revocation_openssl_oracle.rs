@@ -10,7 +10,7 @@
 
 use asx::__fuzz::revocation::decide;
 use asx::Profile;
-use asx::testkit::pki::{Cdp, Idp, IssueOptions, KeyAlg, KeyPair, TestCa};
+use asx::testkit::pki::{Cdp, Idp, IssueOptions, KeyAlg, TestCa, TestKey};
 use openssl::x509::{X509, X509Crl};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -32,7 +32,7 @@ struct Vector {
     name: &'static str,
     root: TestCa,
     sub: TestCa,
-    leaf: KeyPair,
+    leaf: TestKey,
     signer: Option<TestCa>,
     /// `(URL, DER)` of every CRL, as the CDPs name them.
     crls: Vec<(String, Vec<u8>)>,

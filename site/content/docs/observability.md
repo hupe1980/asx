@@ -1,6 +1,9 @@
 +++
 title = "Observability"
-description = "Tracing spans, optional metrics, and the audit record of every exchange: typed non-repudiation evidence for AS4 receipts and AS2 MDNs."
+description = "Tracing spans, metrics and the audit record of every AS2 and AS4 exchange, with typed non-repudiation evidence."
+
+[extra]
+seo_title = "AS2 and AS4 tracing, metrics and audit records"
 +++
 
 Three observability seams; none can change what happens to a message:
@@ -19,7 +22,7 @@ The application installs a subscriber and a recorder, for example:
 
 ```toml
 [dependencies]
-asx = { version = "0.24", features = ["metrics"] }
+asx = { version = "0.25", features = ["metrics"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics-exporter-prometheus = "0.17"
 ```
@@ -97,6 +100,8 @@ Every `asx.send` and `asx.receive` span ends with exactly one event inside it.
 | `asx.receive` | accepted | INFO | `message received` |
 | `asx.receive` | duplicate or in flight | INFO | `duplicate message` |
 | `asx.receive` | rejected, before or after authentication | WARN | `message rejected` |
+
+`message rejected` has the fields `error.kind`, `ebms.code` (AS4) and `error`: the reason, as text for a person. The sender is told less, and no caller is returned this error, so this event is where to look first. When your handler refused the message it is your error with its sources; it may quote identifiers from the message.
 
 Other events:
 

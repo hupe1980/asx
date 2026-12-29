@@ -465,7 +465,7 @@ async fn cid_digest_is_stable_across_retries() {
     assert_eq!(a, b);
 }
 
-/// RSA form: under `edelivery_1_15()` the recipient's
+/// RSA form: under `edelivery()` the recipient's
 /// BST comes first, the `EncryptedKey` references it, and RSA-OAEP declares
 /// SHA-256 and MGF1-SHA-256.
 #[tokio::test]

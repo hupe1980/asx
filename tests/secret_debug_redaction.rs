@@ -59,7 +59,7 @@ fn assert_redacted(name: &str, value: &dyn std::fmt::Debug, secrets: &[String]) 
 #[test]
 fn key_pair_debug_prints_the_certificate_only() {
     for alg in [KeyAlg::Rsa2048, KeyAlg::EcP256] {
-        let pair = asx::testkit::pki::KeyPair::self_signed("debug", alg);
+        let pair = asx::testkit::pki::TestKey::self_signed("debug", alg);
         let secrets = key_renderings(&pair.key_pem);
         let key_pair = KeyPair::from_pem(&pair.cert_pem, &pair.key_pem).expect("key pair");
         assert_redacted("KeyPair", &key_pair, &secrets);
@@ -84,7 +84,7 @@ fn parties_builders_clients_and_inbounds_redact_their_keys() {
 
     let local = a.local();
     assert_redacted("LocalParty", &local, &secrets);
-    let builder = As4::builder(Profile::edelivery_1_15())
+    let builder = As4::builder(Profile::edelivery())
         .local(local)
         .trust_anchor(ca.anchor())
         .partner(b.partner("https://b.example/as4"));
@@ -107,8 +107,8 @@ fn parties_builders_clients_and_inbounds_redact_their_keys() {
 
 #[test]
 fn key_errors_never_echo_the_key() {
-    let pair = asx::testkit::pki::KeyPair::self_signed("debug", KeyAlg::Rsa2048);
-    let other = asx::testkit::pki::KeyPair::self_signed("other", KeyAlg::Rsa2048);
+    let pair = asx::testkit::pki::TestKey::self_signed("debug", KeyAlg::Rsa2048);
+    let other = asx::testkit::pki::TestKey::self_signed("other", KeyAlg::Rsa2048);
 
     // A key that does not match the leaf.
     let mut secrets = key_renderings(&other.key_pem);

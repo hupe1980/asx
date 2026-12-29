@@ -19,7 +19,7 @@ use asx::__fuzz::wssec::{
     WsSecOutboundKeyInfoProfile, WsSecVerifyOptions, generate_xmlsig_signature,
     verify_enveloped_signature,
 };
-use asx::testkit::pki::{KeyAlg, KeyPair};
+use asx::testkit::pki::{KeyAlg, TestKey};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use openssl::bn::BigNum;
@@ -122,8 +122,8 @@ fn independently_verifies(signature_xml: &str, cert_pem: &[u8]) -> bool {
     sig.verify(&digest, &key).unwrap()
 }
 
-fn sign_fresh(alg: KeyAlg) -> (KeyPair, String) {
-    let pair = KeyPair::self_signed("asx-ecdsa-fresh", alg);
+fn sign_fresh(alg: KeyAlg) -> (TestKey, String) {
+    let pair = TestKey::self_signed("asx-ecdsa-fresh", alg);
     let signature = generate_xmlsig_signature(
         &unsigned_envelope(),
         &["#body"],
@@ -323,7 +323,7 @@ fn key_family_must_match_method() {
         err.message
     );
 
-    let rsa = KeyPair::self_signed("asx-rsa-family", KeyAlg::Rsa2048);
+    let rsa = TestKey::self_signed("asx-rsa-family", KeyAlg::Rsa2048);
     let signature = generate_xmlsig_signature(
         &unsigned_envelope(),
         &["#body"],

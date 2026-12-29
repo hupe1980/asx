@@ -20,7 +20,8 @@
 //! derived per check and never stored.
 
 mod cache;
-mod crl;
+pub(crate) mod crl;
+mod flight;
 mod ocsp;
 #[cfg(test)]
 mod tests;
@@ -33,7 +34,6 @@ use bytes::Bytes;
 use crl::{DistributionPoint, ParsedCrl, Subject};
 use openssl::x509::{X509, X509NameRef, X509Ref};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -268,16 +268,6 @@ enum Status {
     Absent,
 }
 
-/// One single-flight slot per cache key (one fetch per key per client).
-#[derive(Debug, Default)]
-struct Flight {
-    generation: AtomicU64,
-    /// Whether the last attempt succeeded.
-    last: tokio::sync::Mutex<Option<bool>>,
-    /// When the refresh of this key started failing (cleared on success).
-    failing_since: Mutex<Option<SystemTime>>,
-}
-
 /// A verified CRL as last seen under one key.
 #[derive(Debug, Clone)]
 struct Seen {
@@ -294,7 +284,10 @@ pub(crate) struct Revocation {
     clock: SharedClock,
     anchors: Vec<X509>,
     crl_signers: Vec<X509>,
-    flights: Mutex<HashMap<String, Arc<Flight>>>,
+    crl_fetches: flight::SingleFlight<Option<Seen>>,
+    ocsp_fetches: flight::SingleFlight<Status>,
+    /// When the refresh of a CRL started failing (cleared on success).
+    failing: Mutex<lru::LruCache<String, SystemTime>>,
     /// The last verified CRL per key: a cached entry with the same bytes is
     /// not parsed or verified again (the serial index is built once per
     /// fetch); different bytes are.
@@ -323,6 +316,7 @@ impl Revocation {
         cache: Option<Arc<dyn RevocationCache>>,
     ) -> Self {
         let cache = cache.unwrap_or_else(|| Arc::new(MemoryRevocationCache::new(clock.clone())));
+        const KEYS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(256).expect("non-zero");
         Self {
             rule,
             cache,
@@ -330,10 +324,10 @@ impl Revocation {
             clock,
             anchors,
             crl_signers,
-            flights: Mutex::default(),
-            seen: Mutex::new(lru::LruCache::new(
-                std::num::NonZeroUsize::new(256).expect("non-zero"),
-            )),
+            crl_fetches: flight::SingleFlight::default(),
+            ocsp_fetches: flight::SingleFlight::default(),
+            failing: Mutex::new(lru::LruCache::new(KEYS)),
+            seen: Mutex::new(lru::LruCache::new(KEYS)),
             #[cfg(test)]
             background: Mutex::default(),
         }
@@ -542,7 +536,9 @@ impl Revocation {
         self.crl_signers
             .iter()
             .find(|s| {
-                s.subject_name().to_der().ok().as_deref() == Some(name)
+                s.subject_name()
+                    .to_der()
+                    .is_ok_and(|subject| crl::same_name(&subject, name))
                     && s.not_before() <= now
                     && s.not_after() >= now
             })
@@ -670,7 +666,7 @@ impl Revocation {
             .cloned();
         let crl = match known {
             Some(seen) => seen.crl,
-            None => match crl::parse_and_verify(&der, signer, self.rule.next_update_required) {
+            None => match self.parse(&der, signer).await {
                 Ok(crl) => {
                     let crl = Arc::new(crl);
                     self.remember(key, &der, &crl, stored_at);
@@ -692,6 +688,16 @@ impl Revocation {
         ))
     }
 
+    /// Parse and verify a CRL off the async threads: one of the largest
+    /// accepted size takes hundreds of milliseconds.
+    async fn parse(&self, der: &Bytes, signer: &X509) -> Result<ParsedCrl, String> {
+        let (der, signer) = (der.clone(), signer.clone());
+        let next_update_required = self.rule.next_update_required;
+        crate::runtime::blocking(move || crl::parse_and_verify(&der, &signer, next_update_required))
+            .await
+            .unwrap_or_else(|err| Err(err.to_string()))
+    }
+
     fn remember(&self, key: &str, der: &Bytes, crl: &Arc<ParsedCrl>, fetched_at: SystemTime) {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).put(
             key.to_string(),
@@ -703,63 +709,29 @@ impl Revocation {
         );
     }
 
-    fn flight(&self, key: &str) -> Arc<Flight> {
-        self.flights
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key.to_string())
-            .or_default()
-            .clone()
-    }
-
     fn failing_since(&self, key: &str) -> Option<SystemTime> {
-        let flight = self
-            .flights
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()?;
-        *flight
-            .failing_since
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let failing = self.failing.lock().unwrap_or_else(|e| e.into_inner());
+        failing.peek(key).copied()
     }
 
-    /// Fetch the CRL under `key` once, however many checks wait for it: a
-    /// waiter whose fetch another task performed takes that result.
-    async fn fetch_crl(self: &Arc<Self>, key: &str, url: &str, signer: &X509) -> Option<Seen> {
-        let flight = self.flight(key);
-        let started = flight.generation.load(Ordering::Acquire);
-        let mut last = flight.last.lock().await;
-        if flight.generation.load(Ordering::Acquire) != started {
-            return match *last {
-                Some(true) => self
-                    .seen
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(key)
-                    .cloned(),
-                _ => None,
-            };
-        }
-        let result = self.fetch_and_store(key, url, signer).await;
-        let now = self.clock.now();
-        {
-            let mut failing = flight
-                .failing_since
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match &result {
-                Ok(_) => *failing = None,
+    /// Fetch the CRL under `key` once, however many checks wait for it.
+    async fn fetch_crl(&self, key: &str, url: &str, signer: &X509) -> Option<Seen> {
+        let fetch = async {
+            let result = self.fetch_and_store(key, url, signer).await;
+            let mut failing = self.failing.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(seen) => {
+                    failing.pop(key);
+                    Some(seen)
+                }
                 Err(err) => {
                     tracing::debug!(target: "asx", url, error = %err, "CRL fetch failed");
-                    failing.get_or_insert(now);
+                    failing.get_or_insert(key.to_string(), || self.clock.now());
+                    None
                 }
             }
-        }
-        *last = Some(result.is_ok());
-        flight.generation.fetch_add(1, Ordering::AcqRel);
-        result.ok()
+        };
+        self.crl_fetches.run(key, fetch).await
     }
 
     /// GET `url`, verify the CRL against `signer`, keep the newest valid CRL
@@ -771,7 +743,7 @@ impl Revocation {
             .map_err(|e| e.to_string())?;
         let body = self.fetch(request, MAX_CRL_BYTES).await?;
         let der = pem_or_der(body)?;
-        let crl = crl::parse_and_verify(&der, signer, self.rule.next_update_required)?;
+        let crl = self.parse(&der, signer).await?;
         let now = self.clock.now();
         crl.check_time(now)?;
         // The newest valid CRL wins: an older one fetched from a
@@ -825,9 +797,8 @@ impl Revocation {
         let span = tracing::Span::current();
         let task = handle.spawn(tracing::Instrument::instrument(
             async move {
-                let flight = this.flight(&key);
                 // Another refresh of this key is running: let it finish.
-                if flight.last.try_lock().is_err() {
+                if this.crl_fetches.running(&key) {
                     return;
                 }
                 if this.fetch_crl(&key, &url, &signer).await.is_none() {
@@ -885,13 +856,24 @@ impl Revocation {
                 ocsp::Status::Unknown => {}
             }
         }
-        let flight = self.flight(&key);
-        let _one = flight.last.lock().await;
+        let fetch = self.fetch_ocsp(&key, &request.der, urls, &verify);
+        self.ocsp_fetches.run(&key, fetch).await
+    }
+
+    /// Ask each responder in turn; the first good or revoked answer is
+    /// cached and decides.
+    async fn fetch_ocsp(
+        &self,
+        key: &str,
+        request: &[u8],
+        urls: Vec<String>,
+        verify: &(dyn Fn(&[u8]) -> Result<ocsp::Verified, String> + Sync),
+    ) -> Status {
         for url in urls {
             let Ok(http_request) = http::Request::post(url.as_str())
                 .header(http::header::CONTENT_TYPE, "application/ocsp-request")
                 .header(http::header::ACCEPT, "application/ocsp-response")
-                .body(Bytes::from(request.der.clone()))
+                .body(Bytes::copy_from_slice(request))
             else {
                 continue;
             };
@@ -916,7 +898,7 @@ impl Revocation {
                 .min(verified.this_update + DAY);
             if let Err(err) = self
                 .cache
-                .put(&key, cache::seal(now, &body), expires_at)
+                .put(key, cache::seal(now, &body), expires_at)
                 .await
             {
                 tracing::debug!(target: "asx", error = %err, "revocation cache write failed");

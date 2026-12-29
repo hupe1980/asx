@@ -73,7 +73,7 @@ fn message(w: &World, msh: &TlsMsh) -> Message {
 }
 
 /// A TLS certificate for `them` with one thing changed.
-fn tls_cert(ca: &TestCa, host: &str, eku: Vec<Eku>, alg: KeyAlg) -> asx::testkit::pki::KeyPair {
+fn tls_cert(ca: &TestCa, host: &str, eku: Vec<Eku>, alg: KeyAlg) -> asx::testkit::pki::TestKey {
     ca.issue_with_options(
         "tls",
         alg,

@@ -86,6 +86,7 @@ fn a_real_peppol_smp_signature_verifies() {
         SIGNED_SERVICE_METADATA,
         &[],
         &ChainPolicy::from(&owned),
+        std::time::SystemTime::now(),
     )
     .expect(
         "a signature produced by a live Peppol SMP must verify; if this fails, our \
@@ -116,8 +117,13 @@ fn a_tampered_endpoint_breaks_the_real_signature() {
     let tampered = SIGNED_SERVICE_METADATA.replacen(REAL_ENDPOINT_HOST, "ap.evil.example", 1);
 
     let owned = the_real_peppol_pki();
-    let err = verify_enveloped_document_signature(&tampered, &[], &ChainPolicy::from(&owned))
-        .expect_err("redirecting the endpoint must break the digest");
+    let err = verify_enveloped_document_signature(
+        &tampered,
+        &[],
+        &ChainPolicy::from(&owned),
+        std::time::SystemTime::now(),
+    )
+    .expect_err("redirecting the endpoint must break the digest");
     assert_eq!(err.code, ErrorCode::SecurityVerificationFailed);
 }
 
@@ -133,8 +139,13 @@ fn a_truncated_signature_value_is_rejected() {
     tampered.replace_range(start..start + 8, "AAAAAAAA");
 
     let owned = the_real_peppol_pki();
-    let err = verify_enveloped_document_signature(&tampered, &[], &ChainPolicy::from(&owned))
-        .expect_err("a corrupted SignatureValue must not verify");
+    let err = verify_enveloped_document_signature(
+        &tampered,
+        &[],
+        &ChainPolicy::from(&owned),
+        std::time::SystemTime::now(),
+    )
+    .expect_err("a corrupted SignatureValue must not verify");
     assert_eq!(err.code, ErrorCode::SecurityVerificationFailed);
 }
 
@@ -154,7 +165,7 @@ fn the_fixture_still_exercises_the_paths_it_was_captured_for() {
     assert!(
         SIGNED_SERVICE_METADATA
             .contains(r#"Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315""#),
-        "the fixture must use inclusive C14N 1.0 — the D49 path"
+        "the fixture must use inclusive C14N 1.0"
     );
     assert!(
         SIGNED_SERVICE_METADATA.contains(r#"<Reference URI="">"#),

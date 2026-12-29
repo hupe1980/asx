@@ -114,7 +114,7 @@ fn internal_policies_are_built_only_by_the_profile_views() {
     }
     assert!(
         outside.is_empty(),
-        "internal policy built outside the profile views (FR-004):\n{}",
+        "internal policy built outside the profile views:\n{}",
         outside.join("\n")
     );
     // The gate is not vacuous: the four views are found.
@@ -187,7 +187,7 @@ fn no_blocking_bridge_in_the_library() {
         .collect();
     assert!(
         offenders.is_empty(),
-        "blocking bridge in the library (FR-027):\n{}",
+        "blocking bridge in the library:\n{}",
         offenders.join("\n")
     );
 }

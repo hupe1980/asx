@@ -1,9 +1,6 @@
-use crate::crypto::soap_builder::WsAddressingHeaders;
 use crate::crypto::wssec::{
     WsSecOutboundKeyInfoProfile, WsSecSignatureReference, XmlEncPayloadAlgorithm,
 };
-use crate::sbdh::SbdhHeader;
-use std::sync::Arc;
 use zeroize::Zeroize;
 
 mod credentials;

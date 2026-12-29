@@ -3,19 +3,21 @@
 //! envelope and the verified signer's seat id (Peppol MLS 1.1.0 §4.1, §4.2;
 //! SPOG on MLS 1.0.0 §5.1), and no MLS answers an MLS (OP-MLS-03).
 
-use asx::as4::{As4, Message, UserMessage};
-use asx::peppol::{MLS_DOCUMENT_TYPE, MLS_PROCESS, Mls};
+use asx::as4::{As4, UserMessage};
+use asx::peppol::{Envelope, MLS_DOCUMENT_TYPE, MLS_PROCESS, Mls};
 use asx::testkit::loopback::Loopback;
 use asx::testkit::pki::{KeyAlg, TestCa};
-use asx::{MemoryDedup, Payload, Profile, Reject, Verified};
+use asx::{MemoryDedup, Profile, Reject, Verified};
 use std::sync::{Arc, Mutex};
 
 const B_URL: &str = "https://b.example/as4";
-const INVOICE_PROCESS: &str = "urn:fdc:peppol.eu:2017:poacc:billing:01:1.0";
-const INVOICE: &str = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1";
+const INVOICE_PROCESS: &str = "cenbii-procid-ubl::urn:fdc:peppol.eu:2017:poacc:billing:01:1.0";
+const INVOICE: &str = "busdox-docid-qns::urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1";
 
 /// A Business Message Envelope 2.0 around `<Invoice/>` with `extra` scopes.
-fn envelope(extra: &str) -> Vec<u8> {
+fn envelope(process: &str, document_type: &str, extra: &str) -> Envelope {
+    let (process, document_type) = (value(process), value(document_type));
+    Envelope::parse(
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <StandardBusinessDocument xmlns="http://www.unece.org/cefact/namespaces/StandardBusinessDocumentHeader">
@@ -31,22 +33,28 @@ fn envelope(extra: &str) -> Vec<u8> {
       <CreationDateAndTime>2026-12-16T12:00:00Z</CreationDateAndTime>
     </DocumentIdentification>
     <BusinessScope>
-      <Scope><Type>DOCUMENTID</Type><InstanceIdentifier>{INVOICE}</InstanceIdentifier><Identifier>busdox-docid-qns</Identifier></Scope>
-      <Scope><Type>PROCESSID</Type><InstanceIdentifier>{INVOICE_PROCESS}</InstanceIdentifier><Identifier>cenbii-procid-ubl</Identifier></Scope>
+      <Scope><Type>DOCUMENTID</Type><InstanceIdentifier>{document_type}</InstanceIdentifier><Identifier>busdox-docid-qns</Identifier></Scope>
+      <Scope><Type>PROCESSID</Type><InstanceIdentifier>{process}</InstanceIdentifier><Identifier>cenbii-procid-ubl</Identifier></Scope>
       {extra}
     </BusinessScope>
   </StandardBusinessDocumentHeader>
   <Invoice/>
 </StandardBusinessDocument>"#
     )
-    .into_bytes()
+    .into_bytes(),
+    )
+    .expect("envelope")
+}
+
+fn value(id: &str) -> &str {
+    id.split_once("::").expect("scheme").1
 }
 
 type Seen = Arc<Mutex<Vec<asx::Result<Option<Mls>>>>>;
 
-/// Send `body` from seat POP000001 to POP000002 as (`service`, `action`);
+/// Send `envelope` from seat POP000001 to POP000002;
 /// the handler records `peppol::mls` of what it received.
-async fn received(service: &str, action: &str, body: Vec<u8>) -> asx::Result<Option<Mls>> {
+async fn received(envelope: Envelope) -> asx::Result<Option<Mls>> {
     let ca = TestCa::new("Peppol-like ACCESS POINT CA", KeyAlg::Rsa2048);
     let (a, b) = (ca.peppol_party("POP000001"), ca.peppol_party("POP000002"));
     let loopback = Loopback::new();
@@ -73,12 +81,7 @@ async fn received(service: &str, action: &str, body: Vec<u8>) -> asx::Result<Opt
         .http_client(loopback.clone())
         .build()
         .unwrap()
-        .send(
-            Message::to(&partner)
-                .service(service)
-                .action(action)
-                .payload(Payload::new(body, "application/xml")),
-        )
+        .send(envelope.message_to(&partner))
         .await
         .expect("delivered");
     let mut seen = seen.lock().unwrap();
@@ -89,9 +92,9 @@ async fn received(service: &str, action: &str, body: Vec<u8>) -> asx::Result<Opt
 #[tokio::test]
 async fn the_mls_goes_to_the_senders_mls_to_and_honours_always_send() {
     let mls = received(
-        INVOICE_PROCESS,
-        INVOICE,
         envelope(
+            INVOICE_PROCESS,
+            INVOICE,
             r#"<Scope><Type>MLS_TO</Type><InstanceIdentifier>0242:000001-MLS</InstanceIdentifier><Identifier>iso6523-actorid-upis</Identifier></Scope>
                <Scope><Type>MLS_TYPE</Type><InstanceIdentifier>ALWAYS_SEND</InstanceIdentifier></Scope>"#,
         ),
@@ -100,8 +103,8 @@ async fn the_mls_goes_to_the_senders_mls_to_and_honours_always_send() {
     .expect("resolved")
     .expect("an MLS is due");
     assert!(mls.always_send());
-    assert_eq!(mls.receiver(), "0242:000001-MLS");
-    assert_eq!(mls.fallback_receiver(), "0242:000001");
+    assert_eq!(mls.receiver(), "iso6523-actorid-upis::0242:000001-MLS");
+    assert_eq!(mls.fallback_receiver(), "iso6523-actorid-upis::0242:000001");
     assert_eq!(
         mls.document_reference(),
         "90f14eff-3705-4869-ad3c-caae270a234e"
@@ -111,9 +114,9 @@ async fn the_mls_goes_to_the_senders_mls_to_and_honours_always_send() {
 #[tokio::test]
 async fn an_mls_to_of_another_provider_is_ignored() {
     let mls = received(
-        INVOICE_PROCESS,
-        INVOICE,
         envelope(
+            INVOICE_PROCESS,
+            INVOICE,
             r#"<Scope><Type>MLS_TO</Type><InstanceIdentifier>0242:999999</InstanceIdentifier><Identifier>iso6523-actorid-upis</Identifier></Scope>"#,
         ),
     )
@@ -123,26 +126,13 @@ async fn an_mls_to_of_another_provider_is_ignored() {
     assert!(!mls.always_send(), "absent MLS_TYPE is FAILURE_ONLY");
     assert_eq!(
         mls.receiver(),
-        "0242:000001",
+        "iso6523-actorid-upis::0242:000001",
         "the signer's SPID, not the envelope's"
     );
 }
 
 #[tokio::test]
 async fn no_mls_answers_an_mls() {
-    let mls = received(
-        MLS_PROCESS,
-        MLS_DOCUMENT_TYPE,
-        b"<ApplicationResponse/>".to_vec(),
-    )
-    .await;
+    let mls = received(envelope(MLS_PROCESS, MLS_DOCUMENT_TYPE, "")).await;
     assert_eq!(mls.unwrap(), None);
-}
-
-#[tokio::test]
-async fn a_payload_that_is_no_envelope_has_no_mls_receiver() {
-    let err = received(INVOICE_PROCESS, INVOICE, b"<Invoice/>".to_vec())
-        .await
-        .expect_err("no envelope");
-    assert_eq!(err.kind(), asx::ErrorKind::Rejected, "{err}");
 }

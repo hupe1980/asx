@@ -494,16 +494,16 @@ fn rejects_multiple_signature_elements_without_wsse_security_parent() {
         </S12:Body>
     </S12:Envelope>"##;
 
-    // Two ds:Signature elements and neither inside wsse:Security: there is no
-    // principled way to pick one, and resolving by document order would let an
+    // Two ds:Signature elements: there is no principled way to pick one, and
+    // resolving by document order would let an
     // attacker prepend a signature-shaped element to steer which signature is
     // verified. Fail closed.
     let err = parse_signature_references(xml)
         .expect_err("ambiguous multi-signature document must be rejected");
     assert_eq!(err.code, ErrorCode::InteropViolation);
     assert!(
-        err.message.contains("wsse:Security"),
-        "error must explain the resolution rule: {}",
+        err.message.contains("more than one ds:Signature"),
+        "{}",
         err.message
     );
 }

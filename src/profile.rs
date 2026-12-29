@@ -73,7 +73,7 @@ pub struct Profile {
 pub(crate) enum ProfileId {
     Bdew12,
     Peppol203,
-    Edelivery115,
+    Edelivery1,
     Entsog36,
     As2,
     BdewAs2,
@@ -94,7 +94,7 @@ pub(crate) enum SenderRule {
     /// Chains to an anchor and the signer's CN equals the claimed party id
     /// (Peppol AS4 2.0.3 §4.5, §4.7).
     AnchorAndCn,
-    /// A configured partner only (eDelivery AS4 1.15 without the Dynamic
+    /// A configured partner only (eDelivery AS4 1.16 without the Dynamic
     /// Receiver, §4.3; RFC 4130).
     RegisteredOnly,
 }
@@ -153,7 +153,8 @@ impl KeyRule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PartyTypeRule {
     OneOf(&'static [&'static str]),
-    Fixed(&'static str),
+    /// The value and the section fixing it.
+    Fixed(&'static str, &'static str),
     CallerSet,
 }
 
@@ -163,6 +164,11 @@ pub(crate) enum ServiceRule {
     OneOf(&'static [&'static str]),
     Required,
 }
+
+/// ENTSOG §2.3.1.1: the type of an Energy Identification Code.
+const EIC_PARTY_TYPE: &str = "http://www.entsoe.eu/eic-codes/eic-party-codes-x";
+/// ENTSOG §2.3.1.2.1: the type of an EDIG@S service.
+const EDIGAS_SERVICE_TYPE: &str = "http://edigas.org/service";
 
 const AS2_CURVES: &[Nid] = &[Nid::X9_62_PRIME256V1, Nid::SECP384R1];
 /// BSI TR-03116-4 (2025) Tabelle 22: the S/MIME curves.
@@ -186,7 +192,7 @@ impl Profile {
     /// |---|---|
     /// | MEP | One-Way/Push, receipts and errors synchronous (B Kap. 2.2.1, 2.2.2, 2.2.4, 2.2.5) |
     /// | Packaging | SwA, one MIME part per payload, empty Body; part type `application/octet-stream` (B Kap. 2.2.3.2) |
-    /// | Compression | gzip, always (B Kap. 2.2.3.3 "MUSS"); uncompressed inbound accepted (eDelivery 1.15 §3.3.1) |
+    /// | Compression | gzip, always (B Kap. 2.2.3.3 "MUSS"); uncompressed inbound accepted (eDelivery 1.16 §3.3.1) |
     /// | Signature | `ecdsa-sha256` on BrainpoolP256r1, SHA-256 digests (B Kap. 2.2.6.2.1; BSI TR-03116-3 §9.1) |
     /// | Signing token | BST `#X509PKIPathv1` (B Kap. 2.2.6.2.1) |
     /// | Encryption | ECDH-ES + ConcatKDF (SHA-256) + `kw-aes128`, `aes128-gcm`, recipient by `X509SKI` (B Kap. 2.2.6.2.2, 2.3.4.3; TR §9.2) |
@@ -219,9 +225,8 @@ impl Profile {
     /// last successful one; the first current CRL ends it. Every non-anchor
     /// certificate of the signer's path is checked, after the signature and
     /// the sender rule. The SM-PKI Root-CA CRL is indirect: supply its signer
-    /// with [`Builder::crl_signer`](crate::Builder::crl_signer). Only `http`
-    /// and `https` distribution points are fetched (an LDAP-only CDP is not
-    /// obtainable).
+    /// with [`Builder::crl_signer`](crate::Builder::crl_signer). `http`,
+    /// `https` and `ldap` distribution points are read.
     #[cfg(feature = "as4")]
     pub fn bdew() -> Profile {
         Self::preset(ProfileId::Bdew12)
@@ -234,9 +239,9 @@ impl Profile {
     /// | MEP | One-Way/Push (P §4.1) |
     /// | Packaging | attachments only; no file names (P §4.10 "SHALL NOT be used") |
     /// | Compression | gzip (P §4.10) |
-    /// | Signature | `rsa-sha256`, SHA-256 (P §3 → eDelivery 1.15 §3.2.6); RSA >= 2048 |
+    /// | Signature | `rsa-sha256`, SHA-256 (P §3 → eDelivery 1.16 §3.2.6); RSA >= 2048 |
     /// | Signing token | BST `#X509v3` (P §4.7) |
-    /// | Encryption | RSA-OAEP (MGF1-SHA-256, SHA-256), `aes128-gcm` (eDelivery 1.15 §3.2.6) |
+    /// | Encryption | RSA-OAEP (MGF1-SHA-256, SHA-256), `aes128-gcm` (eDelivery 1.16 §3.2.6) |
     /// | Decryption keys | a renewal (two certificates over one key) acts as one key |
     /// | Party id | fixed type `urn:fdc:peppol.eu:2017:identifiers:ap`; id = AP certificate CN (P §4.5) |
     /// | Service / Action | the process id / document type id (P §4.6), caller-set |
@@ -250,24 +255,28 @@ impl Profile {
         Self::preset(ProfileId::Peppol203)
     }
 
-    /// **eDelivery AS4 1.15 Common Profile**.
+    /// **eDelivery AS4 1.16 Common Profile** (the same on the wire as 1.15),
+    /// with the Four Corner Topology enhancement.
     ///
     /// | Setting | Value |
     /// |---|---|
-    /// | MEP | One-Way/Push, signed NRR receipt synchronous (E §3.2.1, §3.3.2) |
+    /// | MEP | One-Way/Push and Two-Way/Push-and-Push ([`Message::in_reply_to`](crate::as4::Message::in_reply_to)), signed NRR receipt synchronous (E §3.2.1, §3.3.2) |
     /// | Packaging | SwA (E §3.2.3) |
     /// | Compression | gzip (E §3.3.1 "SHOULD compress") |
     /// | Signature | `rsa-sha256`, SHA-256 (E §3.2.6); RSA >= 2048 |
     /// | Signing token | BST `#X509v3` (E §3.2.6) |
     /// | Encryption | RSA-OAEP (MGF1-SHA-256, SHA-256), `aes128-gcm` (E §3.2.6) |
     /// | Decryption keys | a renewal (two certificates over one key) acts as one key |
-    /// | Service / Action | caller-set (E §3.4.4); the service is required |
+    /// | Service / Action | caller-set (E §3.4.4); the service is required, its type optional |
+    /// | Roles | caller-set ([`Message::roles`](crate::as4::Message::roles)); by default initiator / responder, a reply the other way round |
+    /// | AgreementRef | [`Partner::agreement`](crate::Partner::agreement), then required inbound (E §3.2.2); no `type`, no `pmode` |
+    /// | Four corners | [`Message::four_corner`](crate::as4::Message::four_corner) (E §4.1.2) |
     /// | Inbound senders | configured partners with pinned certificates only (the Dynamic Receiver, E §4.3, is not selected) |
     /// | Test service | answered, never delivered (E §3.2.4, §3.4.3) |
     /// | Revocation | CRL-DP, then OCSP from the AIA; a revoked status from either refuses; a pinned certificate publishing neither is accepted and recorded (`reason=no_source`) |
     #[cfg(feature = "as4")]
-    pub fn edelivery_1_15() -> Profile {
-        Self::preset(ProfileId::Edelivery115)
+    pub fn edelivery() -> Profile {
+        Self::preset(ProfileId::Edelivery1)
     }
 
     /// **ENTSOG AS4 Usage Profile 3.6** (cited through ENTSOG AS4 FAQ 2025
@@ -282,6 +291,11 @@ impl Profile {
     /// | Signature | `rsa-sha256` (3.6 RSA, G-FAQ §2.4 on §2.2.6.2); RSA >= 2048 |
     /// | Encryption | RSA-OAEP, `aes128-gcm` (G-FAQ §2.4 on §2.2.6.3) |
     /// | Decryption keys | a renewal (two certificates over one key) acts as one key |
+    /// | Party id | an EIC; fixed type `http://www.entsoe.eu/eic-codes/eic-party-codes-x` (G4 §2.3.1.1) |
+    /// | Service / Action | caller-set from the ENTSOG AS4 Mapping Table (G4 §2.3.1.2.4); a service that is no URI, such as `A06`, gets type `http://edigas.org/service` (G4 §2.3.1.2.1) |
+    /// | Roles | caller-set from the same table with [`Message::roles`](crate::as4::Message::roles), such as `ZSH` and `ZSO`; by default initiator / responder, fixed for a ping (G4 §2.3.1.2.3) |
+    /// | ConversationId, RefToMessageId | always empty; never sent (G4 §2.3.1.3) |
+    /// | AgreementRef | required for each partner: [`Partner::agreement`](crate::Partner::agreement) (G4 §2.3.2) |
     /// | Inbound senders | configured partners with pinned certificates only |
     /// | Revocation | CRL-DP, then OCSP from the AIA; a pinned certificate publishing neither is accepted and recorded |
     /// | Not implemented | ebCore Agreement Update; the 3.6 primary text |
@@ -359,7 +373,7 @@ impl Profile {
         match self.id {
             ProfileId::Bdew12 => "bdew-1.2",
             ProfileId::Peppol203 => "peppol-2.0.3",
-            ProfileId::Edelivery115 => "edelivery-1.15",
+            ProfileId::Edelivery1 => "edelivery-1.16",
             ProfileId::Entsog36 => "entsog-3.6",
             ProfileId::As2 => "as2",
             ProfileId::BdewAs2 => "bdew-as2-1.11",
@@ -371,7 +385,7 @@ impl Profile {
         match self.id {
             ProfileId::Bdew12 => "BDEW AS4-Profil 1.2",
             ProfileId::Peppol203 => "Peppol AS4 Profile 2.0.3",
-            ProfileId::Edelivery115 => "eDelivery AS4 1.15",
+            ProfileId::Edelivery1 => "eDelivery AS4 1.16",
             ProfileId::Entsog36 => "ENTSOG AS4 Usage Profile 3.6",
             ProfileId::As2 => "RFC 4130",
             ProfileId::BdewAs2 => "RzÜ 1.11",
@@ -381,7 +395,7 @@ impl Profile {
     /// A section of the profile's document, in that document's own
     /// numbering: the BDEW AS4-Profil numbers chapters as „Kapitel"
     /// („BDEW AS4-Profil 1.2 Kap. 2.3.4.4"); the English-language profiles
-    /// and RFC 4130 use „§" („eDelivery AS4 1.15 §3.2.6"). Every refusal
+    /// and RFC 4130 use „§" („eDelivery AS4 1.16 §3.2.6"). Every refusal
     /// that cites the profile renders its citation here.
     pub(crate) fn cite(&self, section: &str) -> String {
         match self.id {
@@ -526,7 +540,7 @@ impl Profile {
     /// How an outbound `xenc:EncryptedKey` names the recipient: the Subject
     /// Key Identifier for BDEW (B Kap. 2.2.6.2.2 "x509SKI"; phase4
     /// `Phase4BDEWSender` `X509_SKI_KEY_IDENTIFIER`), a BST reference elsewhere
-    /// (eDelivery 1.15 §3.2.6 "most widely implemented"; Peppol §4.7).
+    /// (eDelivery 1.16 §3.2.6 "most widely implemented"; Peppol §4.7).
     #[cfg(feature = "as4")]
     pub(crate) fn recipient_form(&self) -> crate::crypto::wssec::xmlenc::RecipientForm {
         use crate::crypto::wssec::xmlenc::RecipientForm;
@@ -539,7 +553,7 @@ impl Profile {
     /// The encryption suite an inbound message must use, as identifiers:
     /// ECDH-ES + ConcatKDF (SHA-256) + `kw-aes128`, `aes128-gcm` for BDEW
     /// (B Kap. 2.2.6.2.2; BSI TR-03116-3 §9.2); RSA-OAEP (`xmlenc11#rsa-oaep`),
-    /// `aes128-gcm` elsewhere (eDelivery 1.15 §3.2.6; `rsa-oaep-mgf1p` is
+    /// `aes128-gcm` elsewhere (eDelivery 1.16 §3.2.6; `rsa-oaep-mgf1p` is
     /// refused).
     #[cfg(feature = "as4")]
     pub(crate) fn encryption_suite(&self) -> crate::crypto::wssec::xmlenc::Suite {
@@ -580,9 +594,26 @@ impl Profile {
 
     /// The most payload parts one business message may carry: one under
     /// BDEW (RzÜ AS4 2.6 Kap. 7.2 "Es wird genau eine Übertragungsdatei
-    /// übermittelt").
+    /// übermittelt") and Peppol (the envelope, AS4 2.0.3 §4.9).
     pub(crate) fn max_payloads(&self) -> Option<usize> {
-        (self.id == ProfileId::Bdew12).then_some(1)
+        matches!(self.id, ProfileId::Bdew12 | ProfileId::Peppol203).then_some(1)
+    }
+
+    /// Where [`max_payloads`](Self::max_payloads) comes from.
+    #[cfg_attr(not(feature = "as4"), allow(dead_code))]
+    pub(crate) fn max_payloads_clause(&self) -> &'static str {
+        match self.id {
+            ProfileId::Bdew12 => {
+                "RzÜ AS4 2.6 Kap. 7.2: \"Es wird genau eine Übertragungsdatei übermittelt\""
+            }
+            _ => "the payload is one Business Message Envelope",
+        }
+    }
+
+    /// Business messages are Peppol envelopes between the four corners.
+    #[cfg_attr(not(feature = "as4"), allow(dead_code))]
+    pub(crate) fn four_corner(&self) -> bool {
+        self.id == ProfileId::Peppol203
     }
 
     /// Whether an unsigned message is answered `EBMS:0101`
@@ -622,8 +653,44 @@ impl Profile {
         self.id == ProfileId::Bdew12
     }
 
+    /// BDEW Kap. 2.3.1.2.4 and ENTSOG §2.3.1.3: the element is always empty.
     pub(crate) fn conversation_id_allowed(&self) -> bool {
-        self.id != ProfileId::Bdew12
+        !matches!(self.id, ProfileId::Bdew12 | ProfileId::Entsog36)
+    }
+
+    /// Where the profile allows One-Way exchanges only, the section saying
+    /// so: a message then has no `eb:RefToMessageId`.
+    #[cfg_attr(not(feature = "as4"), allow(dead_code))]
+    pub(crate) fn one_way_only(&self) -> Option<&'static str> {
+        match self.id {
+            ProfileId::Bdew12 => Some("2.3.1.2.4"),
+            ProfileId::Peppol203 => Some("4.1"),
+            ProfileId::Entsog36 => Some("2.3.1.3"),
+            _ => None,
+        }
+    }
+
+    /// Where the profile fixes both roles, the section doing so.
+    #[cfg_attr(not(feature = "as4"), allow(dead_code))]
+    pub(crate) fn fixed_roles(&self) -> Option<&'static str> {
+        match self.id {
+            ProfileId::Bdew12 => Some("2.3.1.2.3"),
+            ProfileId::Peppol203 => Some("4.5"),
+            _ => None,
+        }
+    }
+
+    /// The `eb:Service/@type` the profile gives `service` when the caller
+    /// names none: EDIG@S process codes such as `A06` are the ENTSOG services
+    /// that are no URI (ENTSOG §2.3.1.2.1).
+    #[cfg_attr(not(feature = "as4"), allow(dead_code))]
+    pub(crate) fn default_service_type(&self, service: &str) -> Option<&'static str> {
+        (self.id == ProfileId::Entsog36 && !service.contains(':')).then_some(EDIGAS_SERVICE_TYPE)
+    }
+
+    /// Whether every partner needs an agreement of its own (ENTSOG §2.3.2).
+    pub(crate) fn agreement_required(&self) -> bool {
+        self.id == ProfileId::Entsog36
     }
 
     pub(crate) fn agreement_ref(&self) -> Option<&'static str> {
@@ -637,7 +704,8 @@ impl Profile {
     pub(crate) fn party_types(&self) -> PartyTypeRule {
         match self.id {
             ProfileId::Bdew12 => PartyTypeRule::OneOf(BDEW_PARTY_TYPES),
-            ProfileId::Peppol203 => PartyTypeRule::Fixed(PEPPOL_PARTY_TYPE),
+            ProfileId::Peppol203 => PartyTypeRule::Fixed(PEPPOL_PARTY_TYPE, "4.5"),
+            ProfileId::Entsog36 => PartyTypeRule::Fixed(EIC_PARTY_TYPE, "2.3.1.1"),
             _ => PartyTypeRule::CallerSet,
         }
     }
@@ -688,6 +756,8 @@ pub(crate) struct PartnerPolicy {
     pub(crate) partner: Option<Partner>,
     pub(crate) pins: Vec<crate::crypto::CertFingerprint>,
     pub(crate) encryption_cert: Option<crate::keys::Certificate>,
+    /// From `encryption_cert` (first) to its trust anchor.
+    pub(crate) encryption_path: Vec<crate::keys::Certificate>,
     pub(crate) endpoint: Option<String>,
     pub(crate) quirks: Vec<Quirk>,
     /// The client's clock: every time decision for this partner reads it
@@ -695,7 +765,8 @@ pub(crate) struct PartnerPolicy {
     pub(crate) clock: crate::clock::SharedClock,
 }
 
-/// Resolve `partner` under `profile`, read against `clock`.
+/// Resolve `partner` under `profile`, read against `clock`. The certification
+/// path is `crate::builder::resolve_partner`'s.
 pub(crate) fn resolve(
     profile: &Profile,
     partner: &Partner,
@@ -711,6 +782,7 @@ pub(crate) fn resolve(
             .map(|c| c.fingerprint().clone())
             .collect(),
         encryption_cert: partner.encryption_certificate().cloned(),
+        encryption_path: Vec::new(),
         endpoint: partner.endpoint_url().map(str::to_owned).or_else(|| {
             // BDEW: the endpoint is the one its encryption certificate names
             // (RzÜ AS4 2.6 Kap. 2: "muss … entnommen werden").
@@ -732,9 +804,13 @@ pub(crate) struct SendHeader {
     pub(crate) to_party: String,
     pub(crate) to_type: Option<String>,
     pub(crate) service: String,
-    pub(crate) service_type: String,
     pub(crate) action: String,
     pub(crate) conversation_id: Option<String>,
+    pub(crate) service_type: Option<String>,
+    /// From and To.
+    pub(crate) roles: (String, String),
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) properties: Vec<crate::as4::Property>,
     /// No payload part (a path switch, a payload-less ping): signed only.
     pub(crate) payload_less: bool,
 }
@@ -742,6 +818,17 @@ pub(crate) struct SendHeader {
 impl PartnerPolicy {
     pub(crate) fn has_quirk(&self, quirk: Quirk) -> bool {
         self.quirks.contains(&quirk)
+    }
+
+    /// The agreements an inbound message may name; the last one is sent.
+    /// Empty: none was made and none is checked.
+    #[cfg(feature = "as4")]
+    pub(crate) fn agreements(&self) -> Vec<String> {
+        match (self.profile.agreement_ref(), &self.partner) {
+            (Some(fixed), _) => vec![fixed.to_string()],
+            (None, Some(partner)) => partner.agreements().to_vec(),
+            (None, None) => Vec::new(),
+        }
     }
 
     /// The AS4 send policy view.
@@ -765,23 +852,18 @@ impl PartnerPolicy {
             compress: self.profile.compress() && !payload_less,
             action: header.action.clone(),
             service: header.service.clone(),
-            service_type: header.service_type.clone(),
+            service_type: header.service_type.clone().unwrap_or_default(),
             from_party_id: Some(header.from_party.clone()),
             to_party_id: Some(header.to_party.clone()),
             from_party_id_type: header.from_type.clone(),
             to_party_id_type: header.to_type.clone(),
-            from_role: INITIATOR_ROLE.to_string(),
-            to_role: RESPONDER_ROLE.to_string(),
-            agreement_ref: self.profile.agreement_ref().map(str::to_owned),
+            from_role: header.roles.0.clone(),
+            to_role: header.roles.1.clone(),
+            agreement_ref: self.agreements().last().cloned(),
             agreement_ref_type: None,
-            ref_to_message_id: None,
-            // The four-corner properties are the Peppol envelope's.
-            original_sender: None,
-            final_recipient: None,
-            tracking_identifier: None,
+            ref_to_message_id: header.in_reply_to.clone(),
+            properties: header.properties.clone(),
             conversation_id: header.conversation_id.clone(),
-            ws_addressing: None,
-            sbdh_header: None,
         };
         probe::record("as4.send", &view);
         view
@@ -811,7 +893,13 @@ pub(crate) fn receive_view(profile: &Profile) -> crate::as4::As4PushPolicy {
             }),
             max_decompressed_bytes: profile.max_bytes(),
             max_payloads: profile.max_payloads(),
-            x509v3_signer_token: profile.id == ProfileId::Peppol203,
+            unsigned: if profile.unsigned_fails_authentication() {
+                crate::as4::Ebms::FailedAuthentication
+            } else {
+                crate::as4::Ebms::PolicyNoncompliance
+            },
+            x509v3_signer_token: profile.four_corner(),
+            require_four_corner: profile.four_corner(),
         };
         probe::record("as4.receive", &view);
         view
@@ -916,7 +1004,7 @@ mod tests {
                 true,
             ),
             (
-                Profile::edelivery_1_15(),
+                Profile::edelivery(),
                 SenderRule::RegisteredOnly,
                 RsaSha256,
                 TokenRef::X509v3,
@@ -937,7 +1025,7 @@ mod tests {
                 true,
                 None,
                 None,
-                true,
+                false,
             ),
             (
                 Profile::as2(),
@@ -982,7 +1070,14 @@ mod tests {
         );
         assert_eq!(
             Profile::peppol().party_types(),
-            PartyTypeRule::Fixed("urn:fdc:peppol.eu:2017:identifiers:ap")
+            PartyTypeRule::Fixed("urn:fdc:peppol.eu:2017:identifiers:ap", "4.5")
+        );
+        assert_eq!(
+            Profile::entsog().party_types(),
+            PartyTypeRule::Fixed(
+                "http://www.entsoe.eu/eic-codes/eic-party-codes-x",
+                "2.3.1.1"
+            )
         );
         assert_eq!(
             Profile::bdew().fixed_part_type(),
@@ -993,8 +1088,8 @@ mod tests {
             "BDEW AS4-Profil 1.2 Kap. 2.3.4.4"
         );
         assert_eq!(
-            Profile::edelivery_1_15().cite("3.2.6"),
-            "eDelivery AS4 1.15 §3.2.6"
+            Profile::edelivery().cite("3.2.6"),
+            "eDelivery AS4 1.16 §3.2.6"
         );
         assert_eq!(Profile::as2().cite("6.2"), "RFC 4130 §6.2");
         assert_eq!(Profile::bdew_as2().cite("5.3"), "RzÜ 1.11 Kap. 5.3");
@@ -1020,7 +1115,7 @@ mod tests {
                     MissingSource::Refuse,
                 ),
                 (
-                    Profile::edelivery_1_15(),
+                    Profile::edelivery(),
                     Sources::CrlThenOcsp,
                     false,
                     None,
@@ -1054,7 +1149,7 @@ mod tests {
         for (p, switch) in [
             (Profile::bdew(), true),
             (Profile::peppol(), false),
-            (Profile::edelivery_1_15(), false),
+            (Profile::edelivery(), false),
             (Profile::entsog(), false),
             (Profile::as2(), false),
         ] {
@@ -1094,7 +1189,10 @@ mod tests {
             to_party: "9900000000002".into(),
             to_type: None,
             service: service.into(),
-            service_type: String::new(),
+            service_type: None,
+            roles: (INITIATOR_ROLE.into(), RESPONDER_ROLE.into()),
+            in_reply_to: None,
+            properties: Vec::new(),
             action: action.into(),
             conversation_id: Some(String::new()),
             payload_less,
@@ -1142,7 +1240,10 @@ mod tests {
             to_party: "9900000000002".into(),
             to_type: Some(BDEW_PARTY_TYPES[1].into()),
             service: BDEW_SERVICES[0].into(),
-            service_type: String::new(),
+            service_type: None,
+            roles: (INITIATOR_ROLE.into(), RESPONDER_ROLE.into()),
+            in_reply_to: None,
+            properties: Vec::new(),
             action: DEFAULT_ACTION.into(),
             conversation_id: None,
             payload_less: false,

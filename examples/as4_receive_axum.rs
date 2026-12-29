@@ -6,7 +6,9 @@ use std::fs::read;
 
 #[rustfmt::skip]
 async fn deliver(msg: Verified<UserMessage>) -> Result<(), Reject> {
-    for (i, p) in msg.payloads().iter().enumerate() { tokio::fs::write(format!("inbox/{}-{i}", msg.message_id()), p.bytes()).await?; }
+    for (i, p) in msg.payloads().iter().enumerate() {
+        tokio::fs::write(format!("inbox/{}-{i}", msg.dedup_key()), p.bytes()).await?; // the same name on a redelivery
+    }
     Ok(()) // -> signed receipt; Err -> EBMS:0202; duplicates are answered (and recorded) without calling this
 }
 
@@ -20,8 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .tls_identity(KeyPair::from_pem(&read("tls.crt")?, &read("tls.key")?)?)) // the SM-PKI triple (RzÜ AS4 2.6 Kap. 1.3)
         .trust_anchor(Certificate::from_pem(&read("sm-pki-root.crt")?)?)
         .partner(Partner::new("9900000000002").party_type("urn:oasis:names:tc:ebcore:partyid-type:unregistered:BDEW")
-            .signing_cert(Certificate::from_pem(&read("partner-sig.crt")?)?)
-            .encryption_cert(Certificate::from_pem(&read("partner-enc.crt")?)?))
+            .signing_cert(Certificate::from_pem(&read("partner-sig.crt")?)?))
         .build()?;
     let app = axum::Router::new().route_service("/as4", as4.inbound(MemoryDedup::default(), deliver));
     axum::serve(tokio::net::TcpListener::bind("0.0.0.0:8443").await?, app).await?; // terminate TLS in front

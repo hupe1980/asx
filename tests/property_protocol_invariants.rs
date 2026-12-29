@@ -1,6 +1,6 @@
 #![cfg(all(feature = "as2", feature = "as4"))]
-use asx::__fuzz::generate_mdn;
-use asx::__fuzz::generate_receipt;
+use asx::__fuzz::generate_receipt_with_nri;
+use asx::__fuzz::mdn_report;
 
 use asx::__fuzz::SessionContext;
 use proptest::prelude::*;
@@ -15,11 +15,12 @@ proptest! {
         message_id in "[A-Za-z0-9<>@._-]{1,40}",
         disposition in "[A-Za-z0-9/;:_-]{1,64}"
     ) {
-        let mdn = generate_mdn(
-            &session(),
+        let mdn = mdn_report(
+            "partner-a",
             &message_id,
             &disposition,
             Some("mic-value, sha-256"),
+            "Received.",
         ).expect("mdn");
 
         let text = String::from_utf8(mdn).expect("utf8");
@@ -34,7 +35,7 @@ proptest! {
         message_id in "[A-Za-z0-9._:-]{1,48}",
     ) {
         let receipt_id = format!("receipt-{}", message_id);
-        let receipt = generate_receipt(&session(), &receipt_id, &message_id).expect("receipt");
+        let receipt = generate_receipt_with_nri(&session(), &receipt_id, &message_id, &[]).expect("receipt");
         let xml = String::from_utf8(receipt).expect("utf8");
 
         prop_assert!(xml.contains("<eb:RefToMessageId>"));

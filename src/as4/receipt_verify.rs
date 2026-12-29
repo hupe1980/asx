@@ -1,6 +1,6 @@
 //! Verification of the counterparty's synchronous AS4 response signal.
 //!
-//! In the AS4 One-Way/Push MEP with Reception Awareness (eDelivery AS4 v1.15
+//! In the AS4 One-Way/Push MEP with Reception Awareness (eDelivery AS4 v1.16
 //! §5.1, BDEW AS4-Profil Kap. 4.6.3) the receiving MSH answers the same HTTP
 //! connection with either
 //!
@@ -43,9 +43,8 @@
 //! 8. **Non-repudiation (NRR digest check)** — every `ds:Reference` of the
 //!    *sent* message's own signature must be echoed by a
 //!    `MessagePartNRInformation` entry, with a matching digest algorithm and
-//!    digest value. This is the step that makes the receipt evidence rather
-//!    than decoration: it proves the counterparty signed a statement about the
-//!    exact bytes that were sent.
+//!    digest value: the counterparty signed a statement about the exact bytes
+//!    that were sent.
 //! 9. **Freshness** — the receipt `eb:Timestamp` must be inside the configured
 //!    replay window. A receipt with no timestamp is rejected while a window is
 //!    configured, so the guard cannot be bypassed by dropping the element.
@@ -93,7 +92,7 @@ pub(crate) struct As4ReceiptPolicy {
     /// Reject a receipt that echoes a `MessagePartNRInformation` entry for a
     /// URI the sent message never signed.
     ///
-    /// eDelivery AS4 v1.15 §5.1.8 defines the receipt as echoing the original
+    /// eDelivery AS4 v1.16 §5.1.8 defines the receipt as echoing the original
     /// `ds:Reference` set, so an extra entry is non-conformant.  When `false`
     /// the entry is logged as a `tracing` event instead of failing the
     /// verification — the digests that *do* correspond to sent
@@ -123,8 +122,7 @@ pub(crate) struct As4ReceiptPolicy {
     pub expected_signer_fingerprint_sha256: Option<String>,
     /// Replay window applied to the receipt's `eb:Timestamp`.
     ///
-    /// `None` disables the check.  Defaults to 5 minutes per eDelivery AS4
-    /// v1.15 §5.1.3.
+    /// `None` disables the check.  Defaults to 5 minutes.
     pub timestamp_freshness_window: Option<std::time::Duration>,
     /// Maximum accepted response body size.  Defaults to
     /// [`DEFAULT_MAX_RECEIPT_BYTES`].
@@ -1050,7 +1048,8 @@ fn reject(
 mod tests {
     use super::*;
     use crate::as4::signals::{generate_receipt_with_nri, generate_signed_receipt_with_nri};
-    use crate::as4::{As4ErrorCode, As4ErrorSeverity, As4ReceiptCredentials, SoapEnvelope};
+    use crate::as4::types::Ebms;
+    use crate::as4::{As4ReceiptCredentials, SoapEnvelope};
     use crate::test_support::views;
 
     /// A test entry point over [`verify_with_evidence`].
@@ -1291,7 +1290,7 @@ mod tests {
             http_content_type: "application/soap+xml".into(),
             soap_envelope: SoapEnvelope {
                 action: "urn:test:action".into(),
-                body: Arc::from(signed.into_bytes()),
+                body: signed.into_bytes().into(),
             },
             ref_to_message_id: None,
         }
@@ -1577,6 +1576,7 @@ mod tests {
         let mut refs = sent_nri(&sent);
         refs.push(As4NriReference {
             uri: "cid:not-sent@example".into(),
+            transforms: Vec::new(),
             digest_method_uri: refs[0].digest_method_uri.clone(),
             digest_value_b64: refs[0].digest_value_b64.clone(),
         });
@@ -1670,8 +1670,7 @@ mod tests {
             &session,
             "error-1@partner",
             &sent.message_id,
-            As4ErrorCode::InvalidReceipt,
-            As4ErrorSeverity::Failure,
+            Ebms::DeliveryFailure,
             "receipt could not be produced",
         )
         .expect("error signal");
@@ -1685,17 +1684,8 @@ mod tests {
             Some(&*sent.message_id)
         );
         assert_eq!(received.errors.len(), 1);
-        assert_eq!(
-            As4ErrorCode::from_ebms_code(&received.errors[0].error_code),
-            Some(As4ErrorCode::InvalidReceipt)
-        );
-        assert_eq!(
-            received.errors[0]
-                .severity
-                .as_deref()
-                .and_then(As4ErrorSeverity::from_ebms_severity),
-            Some(As4ErrorSeverity::Failure)
-        );
+        assert_eq!(received.errors[0].error_code, "EBMS:0202");
+        assert_eq!(received.errors[0].severity.as_deref(), Some("failure"));
         assert!(
             received.errors[0]
                 .description
@@ -1789,29 +1779,6 @@ mod tests {
             .expect_err("stale timestamp must fail");
         assert_eq!(err.code, ErrorCode::SecurityVerificationFailed);
         assert!(err.message.contains("freshness window"));
-    }
-
-    // ── Error-code mapping ────────────────────────────────────────────────
-
-    #[test]
-    fn ebms_error_codes_round_trip() {
-        for code in [
-            As4ErrorCode::ValueNotRecognized,
-            As4ErrorCode::FeatureNotSupported,
-            As4ErrorCode::ValueInconsistent,
-            As4ErrorCode::Other,
-            As4ErrorCode::MissingReceipt,
-            As4ErrorCode::InvalidReceipt,
-            As4ErrorCode::DecompressionFailure,
-        ] {
-            assert_eq!(As4ErrorCode::from_ebms_code(code.ebms_code()), Some(code));
-        }
-        assert_eq!(
-            As4ErrorCode::from_ebms_code("ebms:0004"),
-            Some(As4ErrorCode::Other)
-        );
-        assert_eq!(As4ErrorCode::from_ebms_code("EBMS:0201"), None);
-        assert_eq!(As4ErrorCode::from_ebms_code("garbage"), None);
     }
 
     /// The wrapping guard above catches a *duplicated* `eb:Messaging`.  This
@@ -1928,8 +1895,7 @@ xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
             &session,
             "error-foreign@partner",
             "someone-elses-message@example",
-            As4ErrorCode::Other,
-            As4ErrorSeverity::Failure,
+            Ebms::Other,
             "rejected",
         )
         .expect("error signal");

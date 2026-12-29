@@ -17,30 +17,29 @@ test *args:
 # Format the workspace.
 fmt:
     cargo fmt --all
+    cargo fmt --manifest-path fuzz/Cargo.toml
 
 # fmt check, clippy, rustdoc and the docs rules.
 lint:
     cargo fmt --all -- --check
+    cargo fmt --manifest-path fuzz/Cargo.toml -- --check
     cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
     RUSTDOCFLAGS='-D warnings' cargo doc --locked --all-features --no-deps
     bash scripts/check-docs.sh
     bash scripts/concepts-check.sh
 
 # No default features, each feature alone, all features (needs cargo-hack).
-# The second pass drops the dev-dependencies: they enable `test-util` (and with
-# it as2, as4, http-client) on every `--tests` build, which hides a missing gate
-# in library code. cargo-hack edits Cargo.toml while it runs: run no other cargo
-# command meanwhile. `--locked` does not apply to the trimmed manifest.
+# The second pass checks the library without its dev-dependencies, on a copy.
 features:
     RUSTFLAGS='-D warnings' CARGO_TARGET_DIR=target/features cargo hack check --locked -p asx --each-feature --lib --tests
-    RUSTFLAGS='-D warnings' CARGO_TARGET_DIR=target/features cargo hack check -p asx --each-feature --no-dev-deps --lib
+    bash scripts/features-no-dev-deps.sh
 
 # Build on the MSRV floor (Cargo.toml rust-version).
 msrv:
     cargo +1.88 check --locked --workspace --all-features
 
 # Build the crate as crates.io ships it (the .crate file, outside the
-# workspace) with every feature: catches files left out of the package.
+# workspace) with every feature, and link an application against it.
 package:
     bash scripts/package-check.sh
 
@@ -59,13 +58,18 @@ interop:
     set -euo pipefail
     export ASX_PHASE4_IMAGE="${ASX_PHASE4_IMAGE:-$(docker build -q --provenance=false tests/fixtures/phase4)}"
     for t in interop_openssl_smime_oracle interop_openssl_tls_oracle interop_xmlsec_oracle interop_redis_storage_conformance \
-             interop_phase4_counterparty interop_phase4_encryption interop_phase4_path_switch interop_phase4_connectivity; do
+             interop_phase4_counterparty interop_phase4_encryption interop_phase4_path_switch interop_phase4_connectivity interop_phase4_networks; do
         echo "── $t"
         cargo test --locked --all-features --test "$t" -- --ignored --test-threads=1
     done
 
+# Crashes land in fuzz/artifacts/; see scripts/fuzz.sh.
+[doc('Coverage-guided fuzzing: `just fuzz [seconds] [target…]`, 60 s for each parser by default (nightly, cargo-fuzz, libxml2)')]
+fuzz *args:
+    bash scripts/fuzz.sh {{ args }}
+
 # `bash scripts/public-api-check.sh --update` rewrites tests/public-api.txt.
-[doc('Public-API gate: snapshot, at most 205 items, no deleted name (nightly + cargo-public-api)')]
+[doc('Public-API gate: snapshot, at most 237 items, no deleted name (nightly + cargo-public-api)')]
 public-api:
     bash scripts/public-api-check.sh
 

@@ -9,7 +9,7 @@
 use asx::as4::As4;
 use asx::testkit::loopback::Loopback;
 use asx::testkit::pki::{
-    BDEW_PARTY_TYPE, Eku, IssueOptions, KeyAlg, KeyPair as TestKeyPair, Nid, TestCa, TestParty,
+    BDEW_PARTY_TYPE, Eku, IssueOptions, KeyAlg, Nid, TestCa, TestKey, TestParty,
 };
 use asx::{
     Certificate, ErrorKind, LocalParty, Partner, Profile, Quirk, SignatureAlgorithm, Signer,
@@ -76,7 +76,7 @@ impl Bdew {
 /// with the BDEW subject and URI SAN of `mp_id` at `url`: a conformant
 /// certificate whose only defect is the key it certifies. `tls` adds the
 /// DNS SAN and the serverAuth/clientAuth usages of a TLS certificate.
-fn recertify(ca: &TestCa, key: &TestKeyPair, mp_id: &str, url: &str, tls: bool) -> TestKeyPair {
+fn recertify(ca: &TestCa, key: &TestKey, mp_id: &str, url: &str, tls: bool) -> TestKey {
     let host = url
         .trim_start_matches("https://")
         .split('/')
@@ -104,7 +104,7 @@ fn recertify(ca: &TestCa, key: &TestKeyPair, mp_id: &str, url: &str, tls: bool) 
     )
 }
 
-/// An RSA party (eDelivery 1.15 / ENTSOG) builder with partner `b`.
+/// An RSA party (eDelivery 1.16 / ENTSOG) builder with partner `b`.
 fn rsa_builder(profile: Profile, ca: &TestCa, a: &TestParty) -> asx::Builder<As4> {
     As4::builder(profile)
         .local(a.local())
@@ -223,7 +223,7 @@ fn peppol_anchors_are_g3_access_point_cas_of_one_network() {
         &["Builder::trust_anchor", "one network"],
     );
     // The rule is Peppol's: another profile takes any anchor.
-    rsa_builder(Profile::edelivery_1_15(), &ca, &ca.rsa_party("edelivery-a"))
+    rsa_builder(Profile::edelivery(), &ca, &ca.rsa_party("edelivery-a"))
         .trust_anchor(pem(include_bytes!(
             "fixtures/smp/peppol_root_ca_g3.cert.pem"
         )))
@@ -236,7 +236,7 @@ fn edelivery_valid_configuration_builds() {
     let ca = rsa_ca();
     let a = ca.rsa_party("party-a");
     let b = ca.rsa_party("party-b");
-    rsa_builder(Profile::edelivery_1_15(), &ca, &a)
+    rsa_builder(Profile::edelivery(), &ca, &a)
         .partner(b.partner(B_URL))
         .build()
         .expect("valid edelivery configuration");
@@ -245,8 +245,8 @@ fn edelivery_valid_configuration_builds() {
 #[test]
 fn entsog_valid_configuration_builds() {
     let ca = rsa_ca();
-    let a = ca.rsa_party("party-a");
-    let b = ca.rsa_party("party-b");
+    let a = ca.entsog_party("21X-EU-A-X0A0Y-Z");
+    let b = ca.entsog_party("21X-EU-B-P0Q0R-S");
     rsa_builder(Profile::entsog(), &ca, &a)
         .partner(b.partner(B_URL))
         .build()
@@ -512,8 +512,8 @@ fn bdew_recertified_triple_with_distinct_keys_builds() {
 #[test]
 fn a_renewal_builds_outside_bdew() {
     let ca = rsa_ca();
-    let a = ca.rsa_party("party-a");
-    let b = ca.rsa_party("party-b");
+    let a = ca.entsog_party("party-a");
+    let b = ca.entsog_party("party-b");
     let renewed = ca.issue_with_options(
         "party-a",
         KeyAlg::Rsa2048,
@@ -525,7 +525,7 @@ fn a_renewal_builds_outside_bdew() {
     assert_ne!(renewed.certificate(), a.encryption.certificate());
     assert!(renewed.certificate().same_key(&a.encryption.certificate()));
     let local = a.local().decrypter(renewed.key_pair());
-    for profile in [Profile::edelivery_1_15(), Profile::entsog()] {
+    for profile in [Profile::edelivery(), Profile::entsog()] {
         As4::builder(profile)
             .local(local.clone())
             .trust_anchor(ca.anchor())
@@ -541,8 +541,8 @@ fn a_renewal_builds_outside_bdew() {
 #[test]
 fn two_decrypters_different_keys_one_ski() {
     let ca = rsa_ca();
-    let a = ca.rsa_party("party-a");
-    let b = ca.rsa_party("party-b");
+    let a = ca.entsog_party("party-a");
+    let b = ca.entsog_party("party-b");
     let issue = |cn: &str| {
         ca.issue_with_options(
             cn,
@@ -559,7 +559,7 @@ fn two_decrypters_different_keys_one_ski() {
         .local()
         .decrypter(first.key_pair())
         .decrypter(second.key_pair());
-    for profile in [Profile::edelivery_1_15(), Profile::entsog()] {
+    for profile in [Profile::edelivery(), Profile::entsog()] {
         assert_refused(
             As4::builder(profile)
                 .local(local.clone())
@@ -627,7 +627,7 @@ fn bdew_rotation_with_a_new_key_builds() {
 }
 
 /// The serial of `pair`'s certificate as the refusals print it.
-fn hex_serial(pair: &TestKeyPair) -> String {
+fn hex_serial(pair: &TestKey) -> String {
     let text = format!("{:?}", pair.certificate());
     let start = text.find("serial: \"").expect("Debug prints the serial") + 9;
     text[start..].split('"').next().unwrap().to_string()
@@ -638,14 +638,13 @@ fn hex_serial(pair: &TestKeyPair) -> String {
 #[test]
 fn edelivery_accepts_one_key_in_every_role() {
     let ca = rsa_ca();
-    let a = ca.rsa_party("party-a");
-    let b = ca.rsa_party("party-b");
+    let a = ca.entsog_party("party-a");
+    let b = ca.entsog_party("party-b");
     let local = LocalParty::new("party-a")
-        .party_type(asx::testkit::pki::UNREGISTERED_PARTY_TYPE)
         .signer(a.signing.key_pair())
         .decrypter(a.signing.key_pair())
         .tls_identity(a.signing.key_pair());
-    for profile in [Profile::edelivery_1_15(), Profile::entsog()] {
+    for profile in [Profile::edelivery(), Profile::entsog()] {
         As4::builder(profile)
             .local(local.clone())
             .trust_anchor(ca.anchor())
@@ -767,9 +766,9 @@ fn partner_endpoint_invalid() {
 #[test]
 fn partner_endpoint_without_encryption_cert() {
     let ca = rsa_ca();
-    let a = ca.rsa_party("party-a");
-    let b = ca.rsa_party("party-b");
-    for profile in [Profile::edelivery_1_15(), Profile::entsog()] {
+    let a = ca.entsog_party("party-a");
+    let b = ca.entsog_party("party-b");
+    for profile in [Profile::edelivery(), Profile::entsog()] {
         let partner = Partner::new("party-b")
             .endpoint(B_URL)
             .signing_cert(b.signing.certificate());
@@ -796,13 +795,13 @@ fn bdew_partner_without_encryption_cert_builds_for_path_switch() {
 #[test]
 fn registered_partner_without_signing_cert() {
     let ca = rsa_ca();
-    let a = ca.rsa_party("party-a");
-    let b = ca.rsa_party("party-b");
+    let a = ca.entsog_party("party-a");
+    let b = ca.entsog_party("party-b");
     let partner = Partner::new("party-b")
-        .party_type(b.party_type.clone().expect("rsa party type"))
+        .agreement(asx::testkit::pki::ENTSOG_AGREEMENT)
         .endpoint(B_URL)
         .encryption_cert(b.encryption.certificate());
-    for profile in [Profile::edelivery_1_15(), Profile::entsog()] {
+    for profile in [Profile::edelivery(), Profile::entsog()] {
         assert_refused(
             rsa_builder(profile, &ca, &a)
                 .partner(partner.clone())
@@ -883,7 +882,7 @@ fn partner_certificate_expired() {
         .signing_cert(expired_certificate("party-b sig"))
         .encryption_cert(b.encryption.certificate());
     assert_refused(
-        rsa_builder(Profile::edelivery_1_15(), &ca, &a)
+        rsa_builder(Profile::edelivery(), &ca, &a)
             .partner(signing)
             .build(),
         &["Partner(party-b)::signing_cert", "expired"],
@@ -894,7 +893,7 @@ fn partner_certificate_expired() {
         .signing_cert(b.signing.certificate())
         .encryption_cert(expired_certificate("party-b enc"));
     assert_refused(
-        rsa_builder(Profile::edelivery_1_15(), &ca, &a)
+        rsa_builder(Profile::edelivery(), &ca, &a)
             .partner(encryption)
             .build(),
         &["Partner(party-b)::encryption_cert", "expired"],
@@ -958,7 +957,7 @@ fn edelivery_partner_with_one_key_builds() {
         .endpoint(B_URL)
         .signing_cert(b.signing.certificate())
         .encryption_cert(b.signing.certificate());
-    rsa_builder(Profile::edelivery_1_15(), &ca, &a)
+    rsa_builder(Profile::edelivery(), &ca, &a)
         .partner(partner)
         .build()
         .expect("one partner key under eDelivery");
@@ -1246,7 +1245,7 @@ fn pins_are_unique_hosts_and_need_the_builtin_client() {
 }
 
 /// A certificate of `mp_id` with `ou` and `uris`.
-fn triple_cert(pki: &Bdew, ou: &str, uris: &[&str]) -> asx::testkit::pki::KeyPair {
+fn triple_cert(pki: &Bdew, ou: &str, uris: &[&str]) -> asx::testkit::pki::TestKey {
     pki.ca.issue_with_options(
         "cert",
         KeyAlg::EcBrainpoolP256r1,

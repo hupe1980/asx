@@ -34,26 +34,37 @@ pub(crate) async fn spawn_crypto<T: Send + 'static>(
     session: &SessionContext,
     f: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let permit = crypto_semaphore()
-        .acquire_owned()
-        .await
-        .expect("the process-wide crypto semaphore is never closed");
-    // The work keeps its place in the caller's trace: the current span is its
-    // parent and the caller's subscriber (thread-local or global) sees it.
-    let span = tracing::Span::current();
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        tracing::dispatcher::with_default(&dispatch, || span.in_scope(f))
-    })
-    .await
-    .map_err(|err| {
+    blocking(f).await.map_err(|err| {
         AsxError::new(
             ErrorCode::TransportFailure,
             format!("blocking task failed: {err}"),
             ErrorContext::for_session(stage, session),
         )
     })?
+}
+
+/// [`spawn_crypto`] for work without a session. Runs `f` in place when there
+/// is no Tokio runtime.
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::result::Result<T, tokio::task::JoinError> {
+    let permit = crypto_semaphore()
+        .acquire_owned()
+        .await
+        .expect("the process-wide crypto semaphore is never closed");
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Ok(f());
+    };
+    // The work keeps its place in the caller's trace: the current span is its
+    // parent and the caller's subscriber (thread-local or global) sees it.
+    let span = tracing::Span::current();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    runtime
+        .spawn_blocking(move || {
+            let _permit = permit;
+            tracing::dispatcher::with_default(&dispatch, || span.in_scope(f))
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -71,6 +82,24 @@ mod tests {
         let session = SessionContext::new("s", "p", "strict").expect("session");
         let value = spawn_crypto("runtime_test", &session, || Ok(7)).await;
         assert_eq!(value.expect("ok"), 7);
+    }
+
+    #[tokio::test]
+    async fn blocking_leaves_the_async_thread() {
+        let ran_on = blocking(|| std::thread::current().id()).await;
+        assert_ne!(ran_on.expect("ran"), std::thread::current().id());
+    }
+
+    #[test]
+    fn blocking_runs_in_place_without_a_runtime() {
+        let mut future = std::pin::pin!(blocking(|| std::thread::current().id()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(id) => {
+                assert_eq!(id.expect("ran"), std::thread::current().id());
+            }
+            std::task::Poll::Pending => panic!("pending without a runtime"),
+        }
     }
 
     #[tokio::test]

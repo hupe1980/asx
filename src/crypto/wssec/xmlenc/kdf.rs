@@ -12,6 +12,7 @@
 //! KEK no conformant ECDH-ES peer (BDEW / BSI TR-03116-3 / eDelivery) could
 //! reproduce.
 
+use crate::xml::NodeExt as _;
 use zeroize::Zeroizing;
 
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result};
@@ -33,7 +34,7 @@ impl ConcatKdfParams {
     /// Read all five attributes off a `ConcatKDFParams` element.
     pub(crate) fn from_node(node: roxmltree::Node<'_, '_>) -> Result<Self> {
         let read = |name: &str| -> Result<Vec<u8>> {
-            node.attribute(name).map_or(Ok(Vec::new()), |raw| {
+            node.plain(name).map_or(Ok(Vec::new()), |raw| {
                 decode_concat_kdf_param_bits(raw.as_bytes())
             })
         };

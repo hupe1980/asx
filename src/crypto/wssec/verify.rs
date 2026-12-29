@@ -1,5 +1,4 @@
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use crate::xml::NodeExt as _;
 use openssl::sign::Verifier as OsslVerifier;
 use roxmltree::Document;
 use std::borrow::Cow;
@@ -19,12 +18,12 @@ use super::x509::{
     validate_x509_certificate,
 };
 use super::{
-    ChainPolicy, WsSecCanonicalizationKind, WsSecCanonicalizationProfile, WsSecDigestMethod,
-    WsSecSignatureReference,
+    ChainPolicy, DeclaredTransform, WsSecCanonicalizationKind, WsSecCanonicalizationProfile,
+    WsSecDigestMethod, WsSecSignatureReference,
 };
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result};
+use crate::crypto::alg::SignatureAlgorithm;
 use crate::crypto::alg::{KeyFamily, TransformAlg};
-use crate::crypto::signing::SignatureAlgorithm;
 
 const WSSE_NS: &str =
     "http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd";
@@ -39,11 +38,12 @@ struct WsSecSignatureReferenceBorrowed<'a> {
     uri: &'a str,
     parsed_uri: ParsedReferenceUri<'a>,
     digest_method: WsSecDigestMethod,
-    digest_value_base64: &'a str,
+    digest_value_base64: Cow<'a, str>,
     /// Whether this reference's `<ds:Transform>` specifies Inclusive or Exclusive C14N.
     c14n_kind: WsSecCanonicalizationKind,
     /// Inclusive namespace prefixes (only applicable when `c14n_kind == Exclusive`).
     inclusive_ns_prefixes: Cow<'a, [String]>,
+    transforms: Cow<'a, [DeclaredTransform]>,
 }
 
 struct ParsedWsSecSignatureMaterialBorrowed<'a> {
@@ -154,6 +154,7 @@ fn parse_signature_references_from_doc_optional(
                     digest_value_base64: reference.digest_value_base64.to_string(),
                     c14n_kind: reference.c14n_kind,
                     inclusive_ns_prefixes: reference.inclusive_ns_prefixes.into_owned(),
+                    transforms: reference.transforms.into_owned(),
                 })
                 .collect()
         })
@@ -181,9 +182,7 @@ fn parse_signature_references_from_doc_optional_borrowed<'a>(
     signature
         .children()
         .find(|n| n.is_element() && is_ds_element(*n, "SignatureValue"))
-        .and_then(|n| n.text())
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
+        .and_then(|n| n.value())
         .ok_or_else(|| {
             AsxError::new(
                 ErrorCode::SecurityVerificationFailed,
@@ -269,7 +268,7 @@ fn parse_signature_references_from_signed_info_borrowed<'a>(
         .descendants()
         .filter(|n| n.is_element() && is_ds_element(*n, "Reference"))
     {
-        let uri = node.attribute("URI").ok_or_else(|| {
+        let uri = node.plain("URI").ok_or_else(|| {
             AsxError::new(
                 ErrorCode::ParseFailed,
                 "Reference is missing required URI attribute",
@@ -294,7 +293,7 @@ fn parse_signature_references_from_signed_info_borrowed<'a>(
         let digest_method_uri = node
             .children()
             .find(|n| n.is_element() && is_ds_element(*n, "DigestMethod"))
-            .and_then(|n| n.attribute("Algorithm"))
+            .and_then(|n| n.plain("Algorithm"))
             .ok_or_else(|| {
                 AsxError::new(
                     ErrorCode::ParseFailed,
@@ -306,9 +305,7 @@ fn parse_signature_references_from_signed_info_borrowed<'a>(
         let digest_value = node
             .children()
             .find(|n| n.is_element() && is_ds_element(*n, "DigestValue"))
-            .and_then(|n| n.text())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .and_then(|n| n.value())
             .ok_or_else(|| {
                 AsxError::new(
                     ErrorCode::ParseFailed,
@@ -321,9 +318,10 @@ fn parse_signature_references_from_signed_info_borrowed<'a>(
             uri,
             parsed_uri,
             digest_method: WsSecDigestMethod::from_algorithm_uri(digest_method_uri)?,
-            digest_value_base64: digest_value,
+            digest_value_base64: Cow::Owned(digest_value),
             c14n_kind,
             inclusive_ns_prefixes: Cow::Owned(inclusive_ns_prefixes),
+            transforms: Cow::Owned(declared_transforms(node)?),
         });
     }
 
@@ -383,63 +381,25 @@ fn enforce_transform_cap(reference: roxmltree::Node<'_, '_>, uri: &str) -> Resul
     Ok(())
 }
 
-/// Return the single relevant `ds:Signature` node for WS-Security verification.
-///
-/// Resolution rules (fail-closed — an ambiguous document is rejected rather
-/// than resolved by document order):
-///
-/// 1. Exactly one `ds:Signature` anywhere in the document → use it.
-/// 2. Multiple `ds:Signature` elements, of which **exactly one** is a direct
-///    child of a `wsse:Security` element → use that one (the AS4/WS-Security
-///    primary signature).  This tolerates gateways that add an
-///    application-layer counter-signature elsewhere in the document; the
-///    counter-signature is not verified.
-/// 3. Multiple `ds:Signature` elements directly inside `wsse:Security`, or
-///    multiple signatures with none inside `wsse:Security` → error.  Silently
-///    picking one by document order would let an attacker prepend a
-///    signature-shaped element and steer which signature gets verified.
-///
-/// Returns `Ok(None)` when no `ds:Signature` is present at all.
+/// The one `ds:Signature` of the document, `None` without any. A second one,
+/// wherever it is, is refused: document order must never decide which
+/// signature is verified.
 fn find_single_signature_node<'a>(
     doc: &'a Document<'a>,
     stage: &'static str,
 ) -> Result<Option<roxmltree::Node<'a, 'a>>> {
-    let all: Vec<_> = doc
+    let mut all = doc
         .descendants()
-        .filter(|n| n.is_element() && is_ds_element(*n, "Signature"))
-        .collect();
-
-    match all.len() {
-        0 => Ok(None),
-        1 => Ok(Some(all[0])),
-        _ => {
-            let mut security_children = all.iter().filter(|sig| {
-                sig.parent().is_some_and(|p| {
-                    p.is_element()
-                        && p.tag_name().name() == "Security"
-                        && p.tag_name().namespace() == Some(WSSE_NS)
-                })
-            });
-            match (security_children.next(), security_children.next()) {
-                (Some(primary), None) => Ok(Some(*primary)),
-                (Some(_), Some(_)) => Err(AsxError::new(
-                    ErrorCode::InteropViolation,
-                    "multiple ds:Signature elements inside wsse:Security; refusing to choose \
-                     one — a document must carry exactly one WS-Security primary signature",
-                    ErrorContext::new(stage),
-                )),
-                (None, _) => Err(AsxError::new(
-                    ErrorCode::InteropViolation,
-                    format!(
-                        "{} ds:Signature elements found and none is a direct child of \
-                         wsse:Security; refusing to resolve the ambiguity by document order",
-                        all.len()
-                    ),
-                    ErrorContext::new(stage),
-                )),
-            }
-        }
+        .filter(|n| n.is_element() && is_ds_element(*n, "Signature"));
+    let first = all.next();
+    if all.next().is_some() {
+        return Err(AsxError::new(
+            ErrorCode::InteropViolation,
+            "the document carries more than one ds:Signature",
+            ErrorContext::new(stage),
+        ));
     }
+    Ok(first)
 }
 
 /// The canonicalization a reference uses when it declares none.
@@ -485,6 +445,52 @@ const SWA_ATTACHMENT_COMPLETE_TRANSFORM_SUFFIX: &str = "#Attachment-Complete-Sig
 ///
 /// Returns the inclusive prefix list (empty for Inclusive C14N which has no such
 /// concept, and the common case of Exclusive C14N without an InclusiveNamespaces element).
+/// `InclusiveNamespaces/@PrefixList`, without repetitions and capped: it is
+/// looked up on every element of a canonicalization that runs before the
+/// signature value is checked. WSS4J lists the prefixes in scope, a handful.
+fn prefix_list(node: roxmltree::Node<'_, '_>) -> Result<Vec<String>> {
+    const MAX_PREFIXES: usize = 32;
+    let mut prefixes: Vec<String> = Vec::new();
+    for prefix in node
+        .plain("PrefixList")
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+    {
+        if prefixes.iter().any(|p| p == prefix) {
+            continue;
+        }
+        if prefixes.len() == MAX_PREFIXES {
+            return Err(AsxError::new(
+                ErrorCode::SecurityVerificationFailed,
+                format!("an InclusiveNamespaces PrefixList has more than {MAX_PREFIXES} prefixes"),
+                ErrorContext::new("wssec_parse_references"),
+            ));
+        }
+        prefixes.push(prefix.to_string());
+    }
+    Ok(prefixes)
+}
+
+/// The `ds:Transform`s of a reference whose algorithms
+/// [`parse_reference_transform_profile`] accepted.
+fn declared_transforms(reference: roxmltree::Node<'_, '_>) -> Result<Vec<DeclaredTransform>> {
+    reference
+        .children()
+        .filter(|n| is_ds_element(*n, "Transforms"))
+        .flat_map(|n| n.children())
+        .filter(|n| is_ds_element(*n, "Transform"))
+        .map(|transform| {
+            let prefixes = transform
+                .children()
+                .find(|n| n.has_tag_name((EXC_C14N_NS, "InclusiveNamespaces")));
+            Ok(DeclaredTransform {
+                algorithm: transform.plain("Algorithm").unwrap_or_default().into(),
+                inclusive_ns_prefixes: prefixes.map(prefix_list).transpose()?.unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 fn parse_reference_transform_profile(
     reference: roxmltree::Node<'_, '_>,
     uri: &str,
@@ -510,7 +516,7 @@ fn parse_reference_transform_profile(
             .children()
             .filter(|n| n.is_element() && is_ds_element(*n, "Transform"))
         {
-            let alg = transform.attribute("Algorithm").unwrap_or("");
+            let alg = transform.plain("Algorithm").unwrap_or("");
             if matches!(
                 TransformAlg::from_uri(alg),
                 Ok(TransformAlg::AttachmentContent)
@@ -541,7 +547,7 @@ fn parse_reference_transform_profile(
         .children()
         .filter(|n| n.is_element() && is_ds_element(*n, "Transform"))
     {
-        let alg = transform.attribute("Algorithm").unwrap_or("");
+        let alg = transform.plain("Algorithm").unwrap_or("");
         match TransformAlg::from_uri(alg) {
             Ok(TransformAlg::C14n(WsSecCanonicalizationKind::Inclusive)) => {
                 // Inclusive C14N has no InclusiveNamespaces child — the entire
@@ -574,11 +580,7 @@ fn parse_reference_transform_profile(
             let child_ns = child.tag_name().namespace().unwrap_or("");
             let child_local = child.tag_name().name();
             if child_ns == EXC_C14N_NS && child_local == INCLUSIVE_NS_LOCAL {
-                if let Some(prefix_list) = child.attribute("PrefixList") {
-                    for tok in prefix_list.split_ascii_whitespace() {
-                        inclusive_prefixes.push(tok.to_string());
-                    }
-                }
+                inclusive_prefixes = prefix_list(child)?;
             } else {
                 return Err(AsxError::new(
                     ErrorCode::InteropViolation,
@@ -744,7 +746,7 @@ pub fn verify_enveloped_signature(xml: &str, opts: WsSecVerifyOptions<'_>) -> Re
 /// The AS4 receive layer uses this twice:
 ///
 /// - **XML Signature Wrapping** — it requires that the `eb:Messaging` element
-///   it consumes is one of [`Self::signed_same_document_ids`], so an attacker
+///   it consumes is [covered](Self::covers), so an attacker
 ///   cannot relocate the signed element and feed the parser an unsigned,
 ///   injected one.
 /// - **Attachment coverage** — it requires that the payload attachment it
@@ -755,8 +757,9 @@ pub fn verify_enveloped_signature(xml: &str, opts: WsSecVerifyOptions<'_>) -> Re
 #[cfg(feature = "as4")]
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedSignatureCoverage {
-    /// `Id` values of same-document (`#...`) references that verified.
-    pub signed_same_document_ids: Vec<String>,
+    /// The elements the verified same-document (`#...`) references resolved
+    /// to.
+    pub signed_nodes: Vec<roxmltree::NodeId>,
     /// Normalized Content-IDs of `cid:` references that verified (no `cid:`
     /// scheme prefix, no angle brackets).
     pub signed_cid_references: Vec<String>,
@@ -771,6 +774,17 @@ pub(crate) struct VerifiedSignatureCoverage {
     /// (empty without chain validation): what the caller checks for
     /// revocation.
     pub(crate) signer_path: Vec<openssl::x509::X509>,
+}
+
+#[cfg(feature = "as4")]
+impl VerifiedSignatureCoverage {
+    /// Whether the signature covers `node`: it, or an element around it, is
+    /// one a verified reference digested. Compared by node, never by id
+    /// value, which an unsigned element can copy.
+    pub(crate) fn covers(&self, node: roxmltree::Node<'_, '_>) -> bool {
+        node.ancestors()
+            .any(|n| self.signed_nodes.contains(&n.id()))
+    }
 }
 
 /// The verification step left open by
@@ -834,12 +848,7 @@ pub(crate) fn verify_cid_references(
             reference.digest_method,
             &reference.digest_value_base64,
         )?;
-        verify_reference_digest_matches(
-            &reference.uri,
-            &expected,
-            &reference.digest_value_base64,
-            &computed,
-        )?;
+        verify_reference_digest_matches(&reference.uri, &expected, &computed)?;
     }
     Ok(())
 }
@@ -883,18 +892,22 @@ pub(crate) fn verify_enveloped_signature_optional_with_doc(
 
     // Collect the reference targets *before* consuming `parsed`; these are only
     // trustworthy once verification below succeeds.
-    let mut signed_same_document_ids = Vec::new();
+    let mut signed_ids = Vec::new();
     let mut signed_cid_references = Vec::new();
     for reference in &parsed.references {
         match reference.parsed_uri {
             ParsedReferenceUri::SameDocument { target_id } => {
-                signed_same_document_ids.push(target_id.to_string());
+                signed_ids.push(target_id);
             }
             ParsedReferenceUri::Cid { normalized } => {
                 signed_cid_references.push(normalized.to_string());
             }
         }
     }
+
+    let signed_nodes =
+        SameDocumentReferenceIndex::build_for_targets(doc, signed_ids.iter().copied())
+            .unique_nodes();
 
     let signer_certificate_der = parsed
         .signature_material
@@ -912,7 +925,7 @@ pub(crate) fn verify_enveloped_signature_optional_with_doc(
             (
                 r.uri.to_owned(),
                 r.digest_method.algorithm_uri().to_owned(),
-                r.digest_value_base64.to_owned(),
+                r.digest_value_base64.to_string(),
             )
         })
         .collect();
@@ -926,7 +939,7 @@ pub(crate) fn verify_enveloped_signature_optional_with_doc(
                     uri: r.uri.to_owned(),
                     cid: normalized.to_owned(),
                     digest_method: r.digest_method,
-                    digest_value_base64: r.digest_value_base64.to_owned(),
+                    digest_value_base64: r.digest_value_base64.to_string(),
                 }),
                 ParsedReferenceUri::SameDocument { .. } => None,
             })
@@ -941,7 +954,7 @@ pub(crate) fn verify_enveloped_signature_optional_with_doc(
     crate::telemetry::child_outcome(&span, &verified);
     let chain = verified?;
     Ok(Some(VerifiedSignatureCoverage {
-        signed_same_document_ids,
+        signed_nodes,
         signed_cid_references,
         signer_certificate_der,
         references,
@@ -987,6 +1000,7 @@ fn verify_enveloped_signature_with_parsed_signature_borrowed(
         opts.expected_cert_fingerprints,
         opts.signer_check,
         &opts.chain_policy,
+        opts.now,
     )?;
 
     let references: Vec<WsSecSignatureReferenceBorrowed<'_>> = if opts.defer_attachments {
@@ -1058,10 +1072,10 @@ fn check_wsu_timestamp(
         if values.next().is_some() {
             return Err(reject(format!("more than one wsu:{local}")));
         }
-        let text = node.text().unwrap_or("").trim();
+        let text = node.value().unwrap_or_default();
         let secs = text
             .ends_with('Z')
-            .then(|| crate::time_utils::parse_rfc3339_to_unix_secs(text))
+            .then(|| crate::time_utils::parse_rfc3339_to_unix_secs(&text))
             .flatten()
             .ok_or_else(|| reject(format!("wsu:{local} '{text}' is not a UTC xsd:dateTime")))?;
         Ok(Some(secs))
@@ -1131,9 +1145,10 @@ fn verify_signature_references_with_profile(
                 uri: r.uri.as_str(),
                 parsed_uri: parse_reference_uri(&r.uri, "wssec_verify_references")?,
                 digest_method: r.digest_method,
-                digest_value_base64: r.digest_value_base64.as_str(),
+                digest_value_base64: Cow::Borrowed(&r.digest_value_base64),
                 c14n_kind: r.c14n_kind,
                 inclusive_ns_prefixes: Cow::Borrowed(&r.inclusive_ns_prefixes),
+                transforms: Cow::Borrowed(&r.transforms),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1227,14 +1242,9 @@ fn verify_signature_references_borrowed_with_profile(
         let expected_digest = decode_reference_digest_value(
             reference.uri,
             reference.digest_method,
-            reference.digest_value_base64,
+            &reference.digest_value_base64,
         )?;
-        verify_reference_digest_matches(
-            reference.uri,
-            &expected_digest,
-            reference.digest_value_base64,
-            &computed_digest,
-        )?;
+        verify_reference_digest_matches(reference.uri, &expected_digest, &computed_digest)?;
     }
 
     Ok(())
@@ -1410,23 +1420,16 @@ fn decode_reference_digest_value(
     Ok(decoded)
 }
 
-fn verify_reference_digest_matches(
-    uri: &str,
-    expected: &[u8],
-    expected_b64: &str,
-    computed: &[u8],
-) -> Result<()> {
+fn verify_reference_digest_matches(uri: &str, expected: &[u8], computed: &[u8]) -> Result<()> {
     if secure_eq(computed, expected) {
         return Ok(());
     }
 
-    let computed_b64 = BASE64_STANDARD.encode(computed);
-
+    // Never the computed digest: it is of the decrypted part, and this text
+    // may leave the process.
     Err(AsxError::new(
         ErrorCode::SecurityVerificationFailed,
-        format!(
-            "digest mismatch for reference {uri} (expected {expected_b64}, computed {computed_b64})"
-        ),
+        format!("digest mismatch for reference {uri}"),
         ErrorContext::new("wssec_verify_references").with_message_id(uri.to_string()),
     ))
 }
@@ -1547,6 +1550,7 @@ fn verify_signature_value_with_components(
     expected_cert_fingerprints: &[crate::crypto::CertFingerprint],
     signer_check: Option<&SignerCheck>,
     chain_policy: &ChainPolicy<'_>,
+    now: std::time::SystemTime,
 ) -> Result<Option<ValidatedChain>> {
     let ParsedWsSecSignatureMaterialBorrowed {
         signed_info,
@@ -1600,7 +1604,7 @@ fn verify_signature_value_with_components(
             )
         })?;
 
-    validate_x509_certificate(signer_cert_der)?;
+    validate_x509_certificate(signer_cert_der, now)?;
 
     if !expected_cert_fingerprints.is_empty() {
         let actual = crate::crypto::CertFingerprint::from_cert_der(signer_cert_der);
@@ -1817,10 +1821,8 @@ fn parse_signature_material_components_from_signature<'a>(
 ///
 /// Verification canonicalizes `SignedInfo` with the exclusive profile, which
 /// every AS4 profile (PEPPOL, CEF eDelivery, BDEW) mandates. The declared
-/// algorithm is checked so a signature declaring Inclusive C14N is rejected at
-/// the place that can name the mismatch, instead of failing later with an
-/// opaque "signature value mismatch" that sends the operator hunting for a key
-/// problem that does not exist.
+/// algorithm is checked, so a signature declaring Inclusive C14N is refused by
+/// name and not as a signature value mismatch.
 ///
 /// The `InclusiveNamespaces/@PrefixList` child is **honored**, not ignored:
 /// Exc-C14N §2.1 requires the listed prefixes to be rendered on the canonical
@@ -1848,7 +1850,7 @@ fn parse_signed_info_canonicalization_method(
         })?;
 
     let algorithm = method
-        .attribute("Algorithm")
+        .plain("Algorithm")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
@@ -1896,11 +1898,7 @@ fn parse_signed_info_canonicalization_method(
         let child_ns = child.tag_name().namespace().unwrap_or("");
         let child_local = child.tag_name().name();
         if child_ns == EXC_C14N_NS && child_local == "InclusiveNamespaces" {
-            if let Some(prefix_list) = child.attribute("PrefixList") {
-                for tok in prefix_list.split_ascii_whitespace() {
-                    inclusive_prefixes.push(tok.to_string());
-                }
-            }
+            inclusive_prefixes = prefix_list(child)?;
         } else {
             return Err(AsxError::new(
                 ErrorCode::InteropViolation,
@@ -1940,7 +1938,7 @@ fn parse_signature_material_components_from_signature_with_signed_info<'a>(
     let signature_method_algorithm = signed_info
         .children()
         .find(|n| n.is_element() && is_ds_element(*n, "SignatureMethod"))
-        .and_then(|n| n.attribute("Algorithm"))
+        .and_then(|n| n.plain("Algorithm"))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
@@ -1954,9 +1952,7 @@ fn parse_signature_material_components_from_signature_with_signed_info<'a>(
     let signature_value_b64 = signature
         .children()
         .find(|n| n.is_element() && is_ds_element(*n, "SignatureValue"))
-        .and_then(|n| n.text())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(|n| n.value())
         .ok_or_else(|| {
             AsxError::new(
                 ErrorCode::ParseFailed,
@@ -1980,42 +1976,32 @@ fn parse_signature_material_components_from_signature_with_signed_info<'a>(
         .descendants()
         .find(|n| n.is_element() && is_ds_element(*n, "RSAKeyValue"));
 
-    let modulus_b64 = key_value
-        .and_then(|n| {
-            n.children()
-                .find(|c| c.is_element() && is_ds_element(*c, "Modulus"))
-                .and_then(|c| c.text())
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let modulus_b64 = key_value.and_then(|n| {
+        n.children()
+            .find(|c| c.is_element() && is_ds_element(*c, "Modulus"))
+            .and_then(|c| c.value())
+    });
 
-    let exponent_b64 = key_value
-        .and_then(|n| {
-            n.children()
-                .find(|c| c.is_element() && is_ds_element(*c, "Exponent"))
-                .and_then(|c| c.text())
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let exponent_b64 = key_value.and_then(|n| {
+        n.children()
+            .find(|c| c.is_element() && is_ds_element(*c, "Exponent"))
+            .and_then(|c| c.value())
+    });
 
     let mut x509_certificates_der = Vec::new();
     for node in key_info
         .descendants()
         .filter(|n| n.is_element() && is_ds_element(*n, "X509Certificate"))
     {
-        let b64 = node
-            .text()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AsxError::new(
-                    ErrorCode::ParseFailed,
-                    "ds:X509Certificate must not be empty when present",
-                    ErrorContext::new("wssec_signature_material"),
-                )
-            })?;
+        let b64 = node.value().ok_or_else(|| {
+            AsxError::new(
+                ErrorCode::ParseFailed,
+                "ds:X509Certificate must not be empty when present",
+                ErrorContext::new("wssec_signature_material"),
+            )
+        })?;
         let der =
-            crate::core::decode_xml_base64(b64, "X509Certificate", "wssec_signature_material")?;
+            crate::core::decode_xml_base64(&b64, "X509Certificate", "wssec_signature_material")?;
         x509_certificates_der.push(der);
     }
 
@@ -2027,13 +2013,13 @@ fn parse_signature_material_components_from_signature_with_signed_info<'a>(
     }
 
     let signature_value = crate::core::decode_xml_base64(
-        signature_value_b64,
+        &signature_value_b64,
         "SignatureValue",
         "wssec_signature_material",
     )?;
     let rsa_modulus = match (modulus_b64, key_value) {
         (Some(v), _) => Some(crate::core::decode_xml_base64(
-            v,
+            &v,
             "RSA modulus",
             "wssec_signature_material",
         )?),
@@ -2049,7 +2035,7 @@ fn parse_signature_material_components_from_signature_with_signed_info<'a>(
 
     let rsa_exponent = match (exponent_b64, key_value) {
         (Some(v), _) => Some(crate::core::decode_xml_base64(
-            v,
+            &v,
             "RSA exponent",
             "wssec_signature_material",
         )?),
@@ -2117,7 +2103,7 @@ fn extract_x509_certificates_from_security_token_reference(
             )
         })?;
 
-    let uri = token_ptr.attribute("URI").ok_or_else(|| {
+    let uri = token_ptr.plain("URI").ok_or_else(|| {
         AsxError::new(
             ErrorCode::ParseFailed,
             "wsse:Reference is missing required URI attribute",
@@ -2125,7 +2111,7 @@ fn extract_x509_certificates_from_security_token_reference(
         )
     })?;
 
-    let referenced_value_type = token_ptr.attribute("ValueType").unwrap_or("");
+    let referenced_value_type = token_ptr.plain("ValueType").unwrap_or("");
     if !referenced_value_type.is_empty()
         && !referenced_value_type.ends_with(WSSE_X509_PKIPATHV1_VALUE_TYPE_SUFFIX)
         && !referenced_value_type.ends_with(WSSE_X509_V3_VALUE_TYPE_SUFFIX)
@@ -2164,9 +2150,7 @@ fn extract_x509_certificates_from_security_token_reference(
             {
                 return false;
             }
-            node.attribute((WSU_NS, "Id"))
-                .or_else(|| node.attribute("Id"))
-                == Some(token_id)
+            node.attribute((WSU_NS, "Id")).or_else(|| node.plain("Id")) == Some(token_id)
         })
         .ok_or_else(|| {
             AsxError::new(
@@ -2176,7 +2160,7 @@ fn extract_x509_certificates_from_security_token_reference(
             )
         })?;
 
-    let token_value_type = binary_token.attribute("ValueType").unwrap_or("");
+    let token_value_type = binary_token.plain("ValueType").unwrap_or("");
     let token_is_pkipath = token_value_type.ends_with(WSSE_X509_PKIPATHV1_VALUE_TYPE_SUFFIX);
     let token_is_x509v3 = token_value_type.ends_with(WSSE_X509_V3_VALUE_TYPE_SUFFIX);
     if !token_is_pkipath && !token_is_x509v3 {
@@ -2190,20 +2174,16 @@ fn extract_x509_certificates_from_security_token_reference(
         ));
     }
 
-    let token_b64 = binary_token
-        .text()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            AsxError::new(
-                ErrorCode::ParseFailed,
-                "wsse:BinarySecurityToken must not be empty",
-                ErrorContext::new("wssec_signature_material"),
-            )
-        })?;
+    let token_b64 = binary_token.value().ok_or_else(|| {
+        AsxError::new(
+            ErrorCode::ParseFailed,
+            "wsse:BinarySecurityToken must not be empty",
+            ErrorContext::new("wssec_signature_material"),
+        )
+    })?;
 
     let token_der = crate::core::decode_xml_base64(
-        token_b64,
+        &token_b64,
         "wsse:BinarySecurityToken",
         "wssec_signature_material",
     )?;
@@ -2424,6 +2404,7 @@ pub fn verify_enveloped_document_signature(
     xml: &str,
     expected_cert_fingerprints: &[crate::crypto::CertFingerprint],
     chain_policy: &ChainPolicy<'_>,
+    now: std::time::SystemTime,
 ) -> Result<VerifiedEnvelopedSignature> {
     let doc = parse_wssec_document(
         xml,
@@ -2431,7 +2412,12 @@ pub fn verify_enveloped_document_signature(
         "wssec_verify_enveloped",
         "failed to parse XML for enveloped signature verification",
     )?;
-    verify_enveloped_document_signature_with_doc(&doc, expected_cert_fingerprints, chain_policy)
+    verify_enveloped_document_signature_with_doc(
+        &doc,
+        expected_cert_fingerprints,
+        chain_policy,
+        now,
+    )
 }
 
 /// [`verify_enveloped_document_signature`] on a document already parsed with
@@ -2440,10 +2426,16 @@ pub(crate) fn verify_enveloped_document_signature_with_doc(
     doc: &Document<'_>,
     expected_cert_fingerprints: &[crate::crypto::CertFingerprint],
     chain_policy: &ChainPolicy<'_>,
+    now: std::time::SystemTime,
 ) -> Result<VerifiedEnvelopedSignature> {
     let span = crate::telemetry::verify_span("xmldsig-enveloped-document", None);
     let result = span.in_scope(|| {
-        verify_enveloped_document_signature_inner(doc, expected_cert_fingerprints, chain_policy)
+        verify_enveloped_document_signature_inner(
+            doc,
+            expected_cert_fingerprints,
+            chain_policy,
+            now,
+        )
     });
     if let Ok(verified) = &result {
         span.record(
@@ -2459,6 +2451,7 @@ fn verify_enveloped_document_signature_inner(
     doc: &Document<'_>,
     expected_cert_fingerprints: &[crate::crypto::CertFingerprint],
     chain_policy: &ChainPolicy<'_>,
+    now: std::time::SystemTime,
 ) -> Result<VerifiedEnvelopedSignature> {
     let signature =
         find_single_signature_node(doc, "wssec_verify_enveloped")?.ok_or_else(|| {
@@ -2497,7 +2490,7 @@ fn verify_enveloped_document_signature_inner(
     let references = references
         .into_iter()
         .map(|reference| {
-            enforce_transform_cap(reference, reference.attribute("URI").unwrap_or(""))?;
+            enforce_transform_cap(reference, reference.plain("URI").unwrap_or(""))?;
             parse_enveloped_reference(reference)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2528,6 +2521,7 @@ fn verify_enveloped_document_signature_inner(
         expected_cert_fingerprints,
         None,
         chain_policy,
+        now,
     )?;
 
     // Step 4: the whole-document digest, only for an authenticated signer.
@@ -2546,16 +2540,14 @@ fn verify_enveloped_document_signature_inner(
 /// A structurally valid `URI=""` + enveloped-signature reference: its
 /// canonicalization and declared digest. Decided from the document alone
 /// (verification step 1), before the signer is trusted.
-struct EnvelopedReference<'a> {
+struct EnvelopedReference {
     c14n_kind: WsSecCanonicalizationKind,
-    expected_digest: &'a str,
+    expected_digest: String,
 }
 
 /// Check one `URI=""` + enveloped-signature reference's shape.
-fn parse_enveloped_reference<'a>(
-    reference: roxmltree::Node<'a, '_>,
-) -> Result<EnvelopedReference<'a>> {
-    let uri = reference.attribute("URI").unwrap_or("");
+fn parse_enveloped_reference(reference: roxmltree::Node<'_, '_>) -> Result<EnvelopedReference> {
+    let uri = reference.plain("URI").unwrap_or("");
     if !uri.is_empty() {
         return Err(AsxError::new(
             ErrorCode::InteropViolation,
@@ -2580,7 +2572,7 @@ fn parse_enveloped_reference<'a>(
             .children()
             .filter(|n| n.is_element() && is_ds_element(*n, "Transform"))
         {
-            let algorithm = transform.attribute("Algorithm").unwrap_or("");
+            let algorithm = transform.plain("Algorithm").unwrap_or("");
             match TransformAlg::from_uri(algorithm) {
                 Ok(TransformAlg::EnvelopedSignature) => saw_enveloped = true,
                 Ok(TransformAlg::C14n(kind)) => c14n_kind = kind,
@@ -2610,8 +2602,7 @@ fn parse_enveloped_reference<'a>(
     let expected_digest = reference
         .children()
         .find(|n| n.is_element() && is_ds_element(*n, "DigestValue"))
-        .and_then(|n| n.text())
-        .map(str::trim)
+        .and_then(|n| n.value())
         .unwrap_or_default();
     Ok(EnvelopedReference {
         c14n_kind,
@@ -2624,11 +2615,11 @@ fn parse_enveloped_reference<'a>(
 fn digest_enveloped_reference(
     doc: &Document<'_>,
     signature: roxmltree::Node<'_, '_>,
-    reference: &EnvelopedReference<'_>,
+    reference: &EnvelopedReference,
 ) -> Result<()> {
     #[cfg(test)]
     order_probe::digested();
-    let expected = reference.expected_digest;
+    let expected = &reference.expected_digest;
     let profile = WsSecCanonicalizationProfile {
         kind: reference.c14n_kind,
         ..WsSecCanonicalizationProfile::default()
@@ -2697,7 +2688,7 @@ pub(crate) fn signer_is_x509v3_token(soap_xml: &str) -> bool {
                 return false;
             };
             let Some(id) = reference
-                .attribute("URI")
+                .plain("URI")
                 .and_then(|u| u.strip_prefix('#'))
                 .filter(|id| is_wsse(&reference, "Reference") && !id.is_empty())
             else {
@@ -2707,15 +2698,14 @@ pub(crate) fn signer_is_x509v3_token(soap_xml: &str) -> bool {
                 .descendants()
                 .filter(|n| {
                     n.is_element()
-                        && (n.attribute((WSU_NS, "Id")) == Some(id)
-                            || n.attribute("Id") == Some(id))
+                        && (n.attribute((WSU_NS, "Id")) == Some(id) || n.plain("Id") == Some(id))
                 })
                 .collect();
             matches!(tokens.as_slice(), [token]
                 if is_wsse(token, "BinarySecurityToken")
                     && token.parent() == Some(security)
                     && token
-                        .attribute("ValueType")
+                        .plain("ValueType")
                         .is_some_and(|v| v.ends_with(WSSE_X509_V3_VALUE_TYPE_SUFFIX)))
         })
 }

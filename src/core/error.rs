@@ -10,6 +10,10 @@ pub struct ErrorContext {
     pub message_id: Option<String>,
     pub partner_id: Option<String>,
     pub session_id: Option<String>,
+    /// The `eb:Error` an inbound message is answered with, where `code`
+    /// does not say it; set where the refusal is decided.
+    #[cfg(feature = "as4")]
+    pub ebms: Option<crate::as4::Ebms>,
 }
 
 impl ErrorContext {
@@ -20,6 +24,8 @@ impl ErrorContext {
             message_id: None,
             partner_id: None,
             session_id: None,
+            #[cfg(feature = "as4")]
+            ebms: None,
         }
     }
 
@@ -224,6 +230,29 @@ impl AsxError {
             code,
             message: message.into(),
             context: Box::new(context),
+        }
+    }
+
+    /// Answer the refused message with `error`.
+    #[cfg(feature = "as4")]
+    #[must_use]
+    pub fn answered(mut self, error: crate::as4::Ebms) -> Self {
+        self.context.ebms = Some(error);
+        self
+    }
+
+    /// Answer with `error` if this only says "malformed": a more specific
+    /// answer or code stands.
+    #[cfg(feature = "as4")]
+    #[must_use]
+    pub fn malformed(self, error: crate::as4::Ebms) -> Self {
+        match self.code {
+            ErrorCode::ParseFailed | ErrorCode::InteropViolation | ErrorCode::InvalidInput
+                if self.context.ebms.is_none() =>
+            {
+                self.answered(error)
+            }
+            _ => self,
         }
     }
 

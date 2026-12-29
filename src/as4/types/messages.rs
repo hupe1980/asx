@@ -1,11 +1,45 @@
 //! Send output, receive request/output, parsed messages and receive outcomes.
 
-use super::*;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SoapEnvelope {
     pub action: String,
-    pub body: Arc<[u8]>,
+    pub body: bytes::Bytes,
+}
+
+/// eDelivery AS4 1.16 §4.1.2: corner 1.
+pub(crate) const ORIGINAL_SENDER: &str = "originalSender";
+/// eDelivery AS4 1.16 §4.1.2: corner 4.
+pub(crate) const FINAL_RECIPIENT: &str = "finalRecipient";
+
+/// One `eb:MessageProperties/eb:Property`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Property {
+    pub name: String,
+    pub property_type: Option<String>,
+    pub value: String,
+}
+
+impl Property {
+    /// A participant from its `type::value` notation.
+    pub(crate) fn participant(name: &str, id: &str) -> Property {
+        let (property_type, value) = match id.split_once("::") {
+            Some((t, value)) => (Some(t.to_string()), value),
+            None => (None, id),
+        };
+        Property {
+            name: name.to_string(),
+            property_type,
+            value: value.to_string(),
+        }
+    }
+
+    /// `type::value`, or the bare value without a type.
+    pub(crate) fn as_participant(&self) -> String {
+        match &self.property_type {
+            Some(t) => format!("{t}::{}", self.value),
+            None => self.value.clone(),
+        }
+    }
 }
 
 /// Output from AS4 message sending
@@ -23,33 +57,6 @@ pub(crate) struct As4SendOutput {
     /// Mirrors [`As4SendPolicy::ref_to_message_id`].  Callers can use this to
     /// confirm which correlation ID was embedded in the sent message.
     pub ref_to_message_id: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// WS-Addressing receive-path types
-// ---------------------------------------------------------------------------
-
-/// WS-Addressing headers extracted from an inbound AS4 SOAP envelope.
-///
-/// These are read from the `http://www.w3.org/2005/08/addressing` namespace
-/// elements in the SOAP Header.  Fields are `None` when the corresponding
-/// element was absent.
-///
-/// # Conformance note
-///
-/// For CEF eDelivery AS4 v1.15 strict mode, `message_id` and `action` are
-/// mandatory.  `to` is strongly recommended.  Missing `message_id` or `action`
-/// in strict mode triggers an `InteropPolicyViolation` error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedWsAddressingHeaders {
-    /// `wsa:MessageID` — unique URI identifying this message instance.
-    pub message_id: Option<String>,
-    /// `wsa:Action` — SOAP action URI; should match `<eb:Action>`.
-    pub action: Option<String>,
-    /// `wsa:To` — intended recipient endpoint URI.
-    pub to: Option<String>,
-    /// `wsa:ReplyTo/wsa:Address` — reply-to endpoint, if present.
-    pub reply_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,12 +92,17 @@ pub(crate) struct ParsedAs4UserMessage {
     /// Non-`None` indicates the sender is using the **Two-Way/Push-and-Push MEP**
     /// and this message is a response correlated to the original request message.
     pub ref_to_message_id: Option<String>,
-    /// Four Corner topology `originalSender` MessageProperty value.
-    pub original_sender: Option<String>,
-    /// Four Corner topology `finalRecipient` MessageProperty value.
-    pub final_recipient: Option<String>,
-    /// Four Corner topology `trackingIdentifier` MessageProperty value.
-    pub tracking_identifier: Option<String>,
+    /// The `type` of `eb:Service`.
+    pub service_type: Option<String>,
+    /// `eb:From/eb:Role`.
+    pub from_role: Option<String>,
+    /// `eb:To/eb:Role`.
+    pub to_role: Option<String>,
+    /// `eb:AgreementRef`.
+    pub agreement: Option<String>,
+    /// The message properties in document order; `originalSender` and
+    /// `finalRecipient` at most once each.
+    pub properties: Vec<Property>,
     /// `<eb:Timestamp>` from `<eb:MessageInfo>` in RFC 3339 / ISO 8601 format.
     ///
     /// Present on virtually all conformant AS4 messages.  When `Some`, callers
@@ -98,17 +110,14 @@ pub(crate) struct ParsedAs4UserMessage {
     /// before processing the payload.  A missing timestamp is allowed (the field is
     /// optional in ebMS3) but signals an older or non-conformant sender implementation.
     pub timestamp: Option<String>,
-    /// WS-Addressing headers extracted from the inbound SOAP envelope, if present.
-    ///
-    /// `None` when the inbound message carries no `wsa:*` elements in the SOAP
-    /// Header.  Non-`None` when at least one WS-Addressing element was present;
-    /// individual fields may still be `None` if omitted by the sender.
-    ///
-    /// CEF strict conformance requires `wsa:MessageID` and `wsa:Action`.
-    pub wsa_headers: Option<ParsedWsAddressingHeaders>,
 }
 
 impl ParsedAs4UserMessage {
+    /// The first message property `name`.
+    pub(crate) fn property(&self, name: &str) -> Option<&Property> {
+        self.properties.iter().find(|p| p.name == name)
+    }
+
     /// Returns the primary sender party identifier (first `<eb:From>/<eb:PartyId>`).
     ///
     /// For peers that advertise only a single `<eb:PartyId>` this is equivalent
@@ -129,8 +138,7 @@ impl ParsedAs4UserMessage {
     /// Validate that the `<eb:Timestamp>` is within the allowed freshness window.
     ///
     /// Judge `eb:Timestamp` against `window` at `now` (asymmetric): more
-    /// than `window.future` ahead is refused (clock skew, eDelivery AS4 1.15
-    /// §5.1.3), and more than `window.past` behind (the dedup retention: a
+    /// than `window.future` ahead is refused (clock skew), and more than `window.past` behind (the dedup retention: a
     /// replay inside it is recognised as a duplicate, one outside it is not).
     /// A retry that reuses the first attempt's timestamp is therefore
     /// accepted for as long as the receiver remembers the message.

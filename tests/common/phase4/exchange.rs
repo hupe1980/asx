@@ -76,6 +76,8 @@ pub struct SentEvidence {
     pub audit: Value,
     /// Request bodies as forwarded to phase4.
     pub sent: Vec<Vec<u8>>,
+    /// phase4's inbox entry; `None` for a ping its profile keeps to itself.
+    pub inbox: Option<Value>,
 }
 
 /// phase4's evidence for one push to the crate.
@@ -117,10 +119,20 @@ pub fn crate_client(
 
 fn message(pki: &RunPki, variant: &ProfileVariant, case: &Case, message_id: &str) -> Message {
     let partner = pki.phase4_partner(variant);
+    if let (ProfileVariant::Peppol, Case::Payloads(payloads)) = (variant, case) {
+        return asx::peppol::Envelope::parse(payloads[0].bytes.clone())
+            .expect("a Peppol case carries an envelope")
+            .message_to(&partner)
+            .message_id(message_id);
+    }
     let mut msg = match case {
         Case::Ping => Message::ping(&partner),
         Case::Payloads(_) => Message::to(&partner).service(variant.collaboration().service),
     };
+    // phase4's `cef` validator wants both corners on every message.
+    if *variant == ProfileVariant::Cef {
+        msg = msg.four_corner(CORNER_1, CORNER_4);
+    }
     msg = msg.message_id(message_id);
     let bdew = matches!(variant, ProfileVariant::Bdew);
     let payloads = case.payloads();
@@ -176,6 +188,23 @@ async fn wait_inbox(
     }
 }
 
+/// The corners of every `cef` case.
+pub const CORNER_1: &str = "urn:oasis:names:tc:ebcore:partyid-type:unregistered::corner-1";
+pub const CORNER_4: &str = "urn:oasis:names:tc:ebcore:partyid-type:unregistered::corner-4";
+
+/// The header phase4 sends under `cef`; `bdew` and `peppol` ignore it.
+pub fn cef_header() -> Value {
+    let c = ProfileVariant::Cef.collaboration();
+    serde_json::json!({
+        "service": c.service,
+        "serviceType": "urn:asx:test:services",
+        "action": c.action,
+        "agreement": c.agreement,
+        "originalSender": CORNER_1,
+        "finalRecipient": CORNER_4,
+    })
+}
+
 /// crate → phase4: `As4::send` through `PeerHttp`; asserts `Ok(Verified<Receipt>)`
 /// signed by phase4's pinned signing certificate, one `delivered` audit
 /// record whose signed signal's NRR digests equal the references the crate
@@ -188,20 +217,30 @@ pub async fn crate_to_phase4(
     variant: &ProfileVariant,
     case_: &Case,
 ) -> Result<SentEvidence, HarnessError> {
+    let message = message(pki, variant, case_, &fresh_message_id());
+    send_to_phase4(peer, pki, variant, message, case_).await
+}
+
+/// [`crate_to_phase4`] for a message the caller built; `case_` says what
+/// phase4 must have delivered.
+pub async fn send_to_phase4(
+    peer: &Phase4Peer,
+    pki: &RunPki,
+    variant: &ProfileVariant,
+    message: Message,
+    case_: &Case,
+) -> Result<SentEvidence, HarnessError> {
     let http = peer.http_client();
     let audit = MemoryAuditSink::new();
     let as4 = crate_client(pki, variant, http.clone(), audit.clone())?;
-    let message_id = fresh_message_id();
-    let receipt = as4
-        .send(message(pki, variant, case_, &message_id))
-        .await
-        .map_err(|e| {
-            case(format!(
-                "As4::send to phase4 failed: kind {:?}, ebms {:?}: {e}",
-                e.kind(),
-                e.ebms_code()
-            ))
-        })?;
+    let message_id = message.id().to_string();
+    let receipt = as4.send(message).await.map_err(|e| {
+        case(format!(
+            "As4::send to phase4 failed: kind {:?}, ebms {:?}: {e}",
+            e.kind(),
+            e.ebms_code()
+        ))
+    })?;
 
     let phase4_sign = pki.phase4_side.sign.fingerprint();
     if sha256_hex(receipt.signer().der()) != phase4_sign {
@@ -240,6 +279,21 @@ pub async fn crate_to_phase4(
 
     // phase4's BDEW profile passes pings to its application too
     // (`AS4Profile#isInvokeSPIForPingMessage`), so every case is delivered.
+    // `cef` and `peppol` keep it to themselves.
+    if case_.is_ping() && *variant != ProfileVariant::Bdew {
+        if wait_inbox(peer, &message_id, Duration::from_millis(500))
+            .await?
+            .is_some()
+        {
+            return Err(case("phase4 delivered a ping to its application"));
+        }
+        return Ok(SentEvidence {
+            message_id,
+            audit: record,
+            sent: http.sent(),
+            inbox: None,
+        });
+    }
     let inbox = wait_inbox(peer, &message_id, Duration::from_secs(10)).await?;
     let Some(entry) = inbox else {
         return Err(case("phase4 receipted but did not deliver the message"));
@@ -269,6 +323,7 @@ pub async fn crate_to_phase4(
         message_id,
         audit: record,
         sent: http.sent(),
+        inbox: Some(entry.raw),
     })
 }
 
@@ -305,6 +360,19 @@ pub async fn phase4_to_crate(
     case_: &Case,
     encrypt: bool,
 ) -> Result<ReceivedEvidence, HarnessError> {
+    phase4_to_crate_with(peer, pki, inbound, variant, case_, encrypt, cef_header()).await
+}
+
+/// [`phase4_to_crate`] with a `cef` header of the caller's.
+pub async fn phase4_to_crate_with(
+    peer: &Phase4Peer,
+    pki: &RunPki,
+    inbound: &CrateInbound,
+    variant: &ProfileVariant,
+    case_: &Case,
+    encrypt: bool,
+    header: Value,
+) -> Result<ReceivedEvidence, HarnessError> {
     let before = inbound.handler_calls();
     let message_id = fresh_message_id();
     let result = peer
@@ -315,6 +383,7 @@ pub async fn phase4_to_crate(
             ping: case_.is_ping(),
             payloads: case_.payloads(),
             encrypt,
+            header,
         })
         .await?;
     if result.phase4_result != "SUCCESS" {
@@ -326,6 +395,13 @@ pub async fn phase4_to_crate(
         return Err(case(format!(
             "phase4 reports {} (error {:?}); the crate answered:\n{body}",
             result.phase4_result, result.error
+        )));
+    }
+    // phase4 still answers SUCCESS when the receipt's references do not match.
+    if result.receipt_check != ["ok"] {
+        return Err(case(format!(
+            "phase4 compared the receipt with what it signed: {:?}",
+            result.receipt_check
         )));
     }
     let receipt = result
@@ -395,10 +471,18 @@ pub async fn refused_phase4_to_crate(
             ping: case_.is_ping(),
             payloads: case_.payloads(),
             encrypt,
+            header: cef_header(),
         })
         .await?;
     if result.phase4_result == "SUCCESS" {
         return Err(case("the crate receipted a message it must refuse"));
+    }
+    // phase4 reads the ebMS error out of a response with HTTP status 400.
+    if result.phase4_result != "AS4_ERROR_MESSAGE_RECEIVED" {
+        return Err(case(format!(
+            "phase4 did not recognise the refusal: {} ({:?})",
+            result.phase4_result, result.error
+        )));
     }
     if inbound.handler_calls() != before {
         return Err(case("the handler was called for a refused message"));
@@ -500,6 +584,7 @@ pub async fn tampered_phase4_to_crate(
             ping: case_.is_ping(),
             payloads: case_.payloads(),
             encrypt,
+            header: cef_header(),
         })
         .await?;
     let original = inbound

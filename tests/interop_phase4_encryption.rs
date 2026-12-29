@@ -11,11 +11,12 @@
 //! ASX_PHASE4_IMAGE=$(docker build -q tests/fixtures/phase4) cargo test --all-features --test interop_phase4_encryption -- --ignored --nocapture
 //! ```
 //!
-//! The RSA-OAEP cases (`cef` vs `edelivery_1_15()`) are not covered here.
+//! The RSA-OAEP cases (`edelivery()`, `peppol()`) are in
+//! `interop_phase4_networks.rs`.
 //!
 //! # phase4 → crate encrypted
 //!
-//! `Phase4BDEWSender` (phase4 4.8.1) on its own sets `ECDH_ES_KEYWRAP_AES_128`
+//! `Phase4BDEWSender` (phase4 4.9.3) on its own sets `ECDH_ES_KEYWRAP_AES_128`
 //! as a *key transport* algorithm with `setEncryptSymmetricSessionKey(false)`
 //! and no WSS4J key-agreement method (`AS4Encryptor` configures ECDH-ES only
 //! when `AS4CryptParams#hasKeyAgreementMethod()`), which yields an
@@ -237,6 +238,7 @@ async fn capture(
             ping: false,
             payloads: case.payloads(),
             encrypt: true,
+            header: serde_json::Value::Null,
         })
         .await
         .unwrap_or_else(|e| panic!("{e}"));

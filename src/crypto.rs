@@ -9,9 +9,6 @@ pub(crate) mod cms_alg;
 #[cfg(any(feature = "as2", feature = "as4"))]
 pub mod compression;
 pub mod fingerprint;
-/// Signing key abstraction — `SigningKeyProvider` trait + `PemSigningKeyProvider` default.
-#[cfg(any(feature = "as2", feature = "as4"))]
-pub mod signing;
 #[cfg(feature = "as4")]
 pub mod soap_builder;
 #[cfg(any(feature = "as2", feature = "as4"))]

@@ -4,7 +4,7 @@
 //!
 //! - RSA `ds:Signature` bytes are compared **exactly**: PKCS #1 v1.5 is
 //!   deterministic, so any byte that moves is a change partners would see.
-//! - Envelopes, signals and the SBDH are compared by **infoset**
+//! - Envelopes and signals are compared by **infoset**
 //!   (`common/infoset.rs`): their meaning is pinned, not their bytes.
 //!   Clock-derived values are masked.
 
@@ -12,18 +12,12 @@
 mod infoset;
 
 use asx::__fuzz::SessionContext;
-use asx::__fuzz::sbdh::{
-    SbdhDocumentIdentification, SbdhHeader, SbdhParty, SbdhScope, StandardBusinessDocument,
-};
-use asx::__fuzz::soap_builder::{SoapEnvelopeBuilder, WsAddressingHeaders};
+use asx::__fuzz::soap_builder::SoapEnvelopeBuilder;
 use asx::__fuzz::wssec::{
     WsSecOutboundKeyInfoProfile, generate_xmlsig_signature,
     generate_xmlsig_signature_with_external_references,
 };
-use asx::__fuzz::{
-    As4ErrorCode, As4ErrorSeverity, As4NriReference, generate_error_signal, generate_receipt,
-    generate_receipt_with_nri,
-};
+use asx::__fuzz::{As4NriReference, Ebms, generate_error_signal, generate_receipt_with_nri};
 use infoset::{assert_golden_text, assert_same_infoset};
 
 const RSA_KEY: &[u8] = include_bytes!("fixtures/pki/receipt_signing.key.pem");
@@ -90,10 +84,15 @@ fn soap_envelope_infoset_golden() {
         format!("agreement-{TRICKY}"),
         Some(format!("pmode-{TRICKY}")),
     )
-    .with_four_corner_properties(
+    .with_message_property(
+        "originalSender",
+        Some(&format!("c1t-{TRICKY}")),
         format!("c1-{TRICKY}"),
+    )
+    .with_message_property(
+        "finalRecipient",
+        Some(&format!("c4t-{TRICKY}")),
         format!("c4-{TRICKY}"),
-        format!("track-{TRICKY}"),
     )
     .with_detached_payload_reference()
     .with_payload_content_id(format!("payload-{TRICKY}@asx.test"))
@@ -105,11 +104,6 @@ fn soap_envelope_infoset_golden() {
         None,
         Vec::new(),
     )])
-    .with_ws_addressing(WsAddressingHeaders::new(
-        format!("urn:uuid:{TRICKY}"),
-        format!("urn:wsa:{TRICKY}"),
-        format!("https://partner.test/as4?{TRICKY}"),
-    ))
     .build()
     .expect("envelope");
     let xml = String::from_utf8(envelope).expect("utf8");
@@ -121,10 +115,11 @@ fn signals_infoset_golden() {
     let session = session();
     let masked = ["Timestamp"];
 
-    let receipt = generate_receipt(
+    let receipt = generate_receipt_with_nri(
         &session,
         &format!("rcpt-{TRICKY}"),
         &format!("ref-{TRICKY}"),
+        &[],
     )
     .expect("receipt");
     assert_same_infoset(
@@ -135,6 +130,7 @@ fn signals_infoset_golden() {
 
     let nri = [As4NriReference {
         uri: format!("cid:{TRICKY}"),
+        transforms: Vec::new(),
         digest_method_uri: "http://www.w3.org/2001/04/xmlenc#sha256".to_string(),
         digest_value_b64: "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string(),
     }];
@@ -151,8 +147,7 @@ fn signals_infoset_golden() {
         &session,
         &format!("err-{TRICKY}"),
         &format!("ref-{TRICKY}"),
-        As4ErrorCode::ValueInconsistent,
-        As4ErrorSeverity::Failure,
+        Ebms::ValueInconsistent,
         &format!("description {TRICKY}"),
     )
     .expect("error signal");
@@ -161,36 +156,4 @@ fn signals_infoset_golden() {
         &String::from_utf8(error).expect("utf8"),
         &masked,
     );
-}
-
-#[test]
-fn sbdh_infoset_golden() {
-    let document = StandardBusinessDocument {
-        header: SbdhHeader {
-            header_version: "1.0".to_string(),
-            sender: SbdhParty {
-                identifier: format!("0088:{TRICKY}"),
-                authority: format!("auth-{TRICKY}"),
-            },
-            receiver: SbdhParty {
-                identifier: "0088:receiver".to_string(),
-                authority: "iso6523-actorid-upis".to_string(),
-            },
-            document_identification: SbdhDocumentIdentification {
-                standard: format!("urn:standard:{TRICKY}"),
-                type_version: "2.1".to_string(),
-                instance_identifier: format!("instance-{TRICKY}"),
-                r#type: "Invoice".to_string(),
-                multiple_type: false,
-                creation_date_and_time: "2026-10-16T12:00:00Z".to_string(),
-            },
-            business_scope: vec![
-                SbdhScope::with_scheme("DOCUMENTID", format!("doc-{TRICKY}"), "busdox-docid-qns"),
-                SbdhScope::indicator("MLS_TYPE"),
-            ],
-        },
-        payload: br#"<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"><ID>1 &amp; 2</ID></Invoice>"#.to_vec(),
-    };
-    let xml = String::from_utf8(document.wrap().expect("wrap")).expect("utf8");
-    assert_same_infoset("sbdh.infoset", &xml, &[]);
 }

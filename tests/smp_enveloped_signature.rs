@@ -52,7 +52,13 @@ fn anchors() -> OwnedChainPolicy {
 
 fn verify(xml: &str) -> asx::__fuzz::Result<()> {
     let owned = anchors();
-    verify_enveloped_document_signature(xml, &[], &ChainPolicy::from(&owned)).map(|_| ())
+    verify_enveloped_document_signature(
+        xml,
+        &[],
+        &ChainPolicy::from(&owned),
+        std::time::SystemTime::now(),
+    )
+    .map(|_| ())
 }
 
 /// A reference that is not whole-document is rejected by name rather than

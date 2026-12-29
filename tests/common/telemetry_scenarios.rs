@@ -138,13 +138,14 @@ pub(crate) async fn run_scenarios() {
     // An SMP lookup (refused: the SMP host is a private address).
     #[cfg(feature = "peppol")]
     {
-        use asx::__fuzz::smp::{SmpClient, SmpConfig, SmpLookupRequest};
-        SmpClient::with_config(SmpConfig::with_static_smp("https://127.0.0.1"))
-            .lookup_endpoint(SmpLookupRequest::new(
-                "0088:contract",
-                "urn:contract:doc",
-                "urn:contract:process",
-            ))
+        asx::peppol::Smp::new(asx::peppol::Network::Test)
+            .expect("smp")
+            .__with_static_smp("https://127.0.0.1")
+            .lookup(
+                "iso6523-actorid-upis::0088:contract",
+                "busdox-docid-qns::urn:contract:doc",
+                "cenbii-procid-ubl::urn:contract:process",
+            )
             .await
             .expect_err("private SMP host");
     }
@@ -161,7 +162,7 @@ pub(crate) async fn run_scenarios() {
                 .unwrap()
         };
         asx::__fuzz::revocation::decide(
-            &asx::Profile::edelivery_1_15(),
+            &asx::Profile::edelivery(),
             &[der(&leaf.cert_pem), der(ca.cert_pem())],
             &[],
             vec![(

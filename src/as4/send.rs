@@ -8,8 +8,8 @@ use crate::as4::mime_packaging::{
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result, SessionContext};
 #[cfg(feature = "as4")]
 use crate::crypto::soap_builder::SoapEnvelopeBuilder;
-use crate::sbdh::StandardBusinessDocument;
 use crate::send_pipeline as pipeline;
+use bytes::Bytes;
 
 const SOAP12_HTTP_CONTENT_TYPE: &str = "application/soap+xml";
 /// The HTTP `Content-Type` of a message without payload parts: one plain
@@ -22,7 +22,7 @@ const SOAP12_PLAIN_CONTENT_TYPE: &str = "application/soap+xml; charset=UTF-8";
 /// conformance payload profiles exercise up to four.
 #[derive(Clone, Debug)]
 pub(crate) struct As4AdditionalPayload {
-    pub bytes: Vec<u8>,
+    pub bytes: Bytes,
     /// `eb:PartInfo` MimeType — the media type *before* compression/encryption.
     pub mime_type: String,
     /// Explicit Content-ID (bare, no `cid:` prefix); derived from the content
@@ -35,7 +35,7 @@ pub(crate) struct As4AdditionalPayload {
 }
 
 impl As4AdditionalPayload {
-    pub(crate) fn new(bytes: Vec<u8>, mime_type: impl Into<String>) -> Self {
+    pub(crate) fn new(bytes: Bytes, mime_type: impl Into<String>) -> Self {
         Self {
             bytes,
             mime_type: mime_type.into(),
@@ -79,7 +79,7 @@ pub(crate) struct PrimaryPartOverrides {
 struct OutboundExtraPart {
     content_id: String,
     mime_type: String,
-    bytes: Vec<u8>,
+    bytes: Bytes,
     filename: Option<PayloadFilename>,
     properties: Vec<(String, String)>,
 }
@@ -112,7 +112,7 @@ pub(crate) struct DraftInputs {
     pub(crate) message_id: String,
     /// The primary payload part. `None`: a message without payload parts (a
     /// BDEW path switch), sent as a plain SOAP envelope.
-    pub(crate) payload: Option<Vec<u8>>,
+    pub(crate) payload: Option<Bytes>,
     pub(crate) policy: As4SendPolicy,
     pub(crate) payload_filename: Option<PayloadFilename>,
     pub(crate) primary_overrides: PrimaryPartOverrides,
@@ -135,7 +135,7 @@ pub(crate) struct SendDraft {
     message_id: String,
     policy: As4SendPolicy,
     envelope: DraftEnvelope,
-    payload_to_send: Option<Vec<u8>>,
+    payload_to_send: Option<Bytes>,
     payload_content_id: String,
     payload_mime_type: String,
     payload_filename: Option<PayloadFilename>,
@@ -220,17 +220,17 @@ pub(crate) fn draft_send(
 
     enforce_strict_as4_send_runtime_policy_consistency(session, "as4_send_validate", &policy)?;
 
-    if payload.as_ref().is_some_and(Vec::is_empty) {
+    if payload.as_ref().is_some_and(Bytes::is_empty) {
         return Err(AsxError::new(
             ErrorCode::InvalidInput,
             "AS4 payload must not be empty",
             ErrorContext::for_session("as4_send_validate", session),
         ));
     }
-    if payload.is_none() && (!additional_payloads.is_empty() || policy.sbdh_header.is_some()) {
+    if payload.is_none() && !additional_payloads.is_empty() {
         return Err(AsxError::new(
             ErrorCode::InvalidInput,
-            "an AS4 message without a primary payload carries no other part and no SBDH",
+            "an AS4 message without a primary payload carries no other part",
             ErrorContext::for_session("as4_send_validate", session),
         ));
     }
@@ -252,26 +252,8 @@ pub(crate) fn draft_send(
         session,
     )?;
 
-    let payload = match (policy.sbdh_header.as_ref(), payload) {
-        (Some(header), Some(payload)) => Some(
-            StandardBusinessDocument {
-                header: header.clone(),
-                payload,
-            }
-            .wrap()
-            .map_err(|err| {
-                AsxError::new(
-                    err.code,
-                    format!("failed to wrap AS4 payload with SBDH: {}", err.message),
-                    ErrorContext::for_session("as4_send_sbdh_wrap", session),
-                )
-            })?,
-        ),
-        (_, payload) => payload,
-    };
-
     if policy.encrypt && !policy.sign {
-        // Sign, then encrypt (eDelivery AS4 1.15 §3.2.6, ebMS3 §7.6): the
+        // Sign, then encrypt (eDelivery AS4 1.16 §3.2.6, ebMS3 §7.6): the
         // envelope lives in the signed message's `wsse:Security` header.
         return Err(AsxError::new(
             ErrorCode::PolicyViolation,
@@ -284,7 +266,7 @@ pub(crate) fn draft_send(
     // WSS SwA §5.5).
     let mut payload_to_send = match payload {
         Some(payload) if policy.compress => {
-            Some(crate::crypto::compression::compress_gzip(&payload, 6)?)
+            Some(crate::crypto::compression::compress_gzip(&payload, 6)?.into())
         }
         payload => payload,
     };
@@ -319,7 +301,7 @@ pub(crate) fn draft_send(
     for (index, part) in additional_payloads.into_iter().enumerate() {
         let mut bytes = part.bytes;
         if policy.compress {
-            bytes = crate::crypto::compression::compress_gzip(&bytes, 6)?;
+            bytes = crate::crypto::compression::compress_gzip(&bytes, 6)?.into();
         }
         let content_id = part
             .content_id
@@ -349,18 +331,6 @@ pub(crate) fn draft_send(
             }
         }
     }
-    let original_sender = policy
-        .original_sender
-        .clone()
-        .unwrap_or_else(|| session.session_id().to_string());
-    let final_recipient = policy
-        .final_recipient
-        .clone()
-        .unwrap_or_else(|| session.partner_id().to_string());
-    let tracking_identifier = policy
-        .tracking_identifier
-        .clone()
-        .unwrap_or_else(|| message_id.clone());
     let conversation_id = policy.conversation_id.clone();
 
     // Party identifiers: explicit policy values win; the session ids are a
@@ -379,10 +349,6 @@ pub(crate) fn draft_send(
     // a retry's NRR digests equal to the original's.
     let message_timestamp = timestamp
         .unwrap_or_else(|| crate::time_utils::format_rfc3339_millis(session.clock().now()));
-    let four_corner = policy.original_sender.is_some()
-        || policy.final_recipient.is_some()
-        || policy.tracking_identifier.is_some()
-        || policy.sbdh_header.is_some();
     let envelope_builder = || -> SoapEnvelopeBuilder {
         let extra_part_infos: Vec<crate::crypto::soap_builder::ExtraPartInfo> = extra_parts
             .iter()
@@ -407,6 +373,9 @@ pub(crate) fn draft_send(
             .with_action(&policy.action)
             .with_service(&policy.service, &policy.service_type)
             .with_payload(Vec::new());
+        for p in &policy.properties {
+            builder = builder.with_message_property(&p.name, p.property_type.as_deref(), &p.value);
+        }
         // No primary part: no `eb:PayloadInfo` at all.
         if has_primary {
             builder = builder
@@ -415,15 +384,6 @@ pub(crate) fn draft_send(
                 .with_payload_properties(primary_properties.clone())
                 .with_detached_payload_reference();
         }
-        builder = if four_corner || !session_is_profile_built(session) {
-            builder.with_four_corner_properties(
-                &original_sender,
-                &final_recipient,
-                &tracking_identifier,
-            )
-        } else {
-            builder.without_message_properties()
-        };
         if let Some(compression_type) = payload_compression_type {
             builder = builder.with_payload_compression_type(compression_type);
         }
@@ -435,9 +395,6 @@ pub(crate) fn draft_send(
         }
         if let Some(agreement) = &policy.agreement_ref {
             builder = builder.with_agreement_ref(agreement, policy.agreement_ref_type.clone());
-        }
-        if let Some(wsa) = &policy.ws_addressing {
-            builder = builder.with_ws_addressing(wsa.clone());
         }
         builder.with_message_timestamp(message_timestamp.clone())
     };
@@ -590,10 +547,10 @@ pub(crate) fn draft_send(
             Some(envelope) => {
                 let mut bodies = envelope.bodies.into_iter();
                 if payload_to_send.is_some() {
-                    payload_to_send = bodies.next();
+                    payload_to_send = bodies.next().map(Bytes::from);
                 }
                 for (part, body) in extra_parts.iter_mut().zip(bodies) {
-                    part.bytes = body;
+                    part.bytes = body.into();
                 }
                 Some(envelope.header)
             }
@@ -627,12 +584,6 @@ fn envelope_id_seed(message_id: &str) -> String {
         .take(8)
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-/// Whether this session was built from a `Profile` (the four-corner
-/// properties are then the Peppol envelope's, never a session fallback).
-fn session_is_profile_built(session: &SessionContext) -> bool {
-    session.metadata().profile_built
 }
 
 /// Assemble the signed envelope and the MIME package. `raw_signature` is the

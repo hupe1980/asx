@@ -130,13 +130,13 @@ fn multipart_payload_with_cid(soap_xml: &[u8], payload_cid: &str, payload: &[u8]
 #[tokio::test]
 async fn rejects_completely_malformed_xml() {
     let answer = refused(b"not xml at all <<< >>>", "must reject").await;
-    answer.assert_refused_because("EBMS:0004", "XML is not well-formed");
+    answer.assert_refused_because("EBMS:0009", "XML is not well-formed");
 }
 
 #[tokio::test]
 async fn rejects_empty_xml_document() {
     let answer = refused(b"", "empty must reject").await;
-    answer.assert_refused_because("EBMS:0004", "XML is not well-formed");
+    answer.assert_refused_because("EBMS:0009", "XML is not well-formed");
 }
 
 #[tokio::test]
@@ -151,7 +151,7 @@ async fn rejects_soap_envelope_without_header() {
     "no Header must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Envelope missing Header");
+    answer.assert_refused_because("EBMS:0009", "AS4 SOAP Envelope missing Header");
 }
 
 #[tokio::test]
@@ -177,7 +177,7 @@ async fn rejects_soap_envelope_without_body() {
     "no Body must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Envelope missing Body");
+    answer.assert_refused_because("EBMS:0009", "AS4 SOAP Envelope missing Body");
 }
 
 #[tokio::test]
@@ -193,7 +193,7 @@ async fn rejects_soap_envelope_without_messaging_element() {
     "no eb:Messaging must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Header missing eb:Messaging");
+    answer.assert_refused_because("EBMS:0009", "AS4 SOAP Header missing eb:Messaging");
 }
 
 #[tokio::test]
@@ -216,7 +216,7 @@ async fn rejects_messaging_without_user_message() {
     "no UserMessage must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 eb:Messaging missing UserMessage");
+    answer.assert_refused_because("EBMS:0008", "only user messages are received here");
 }
 
 // ── Required field validation ────────────────────────────────────────────────
@@ -244,7 +244,7 @@ async fn rejects_user_message_without_message_id() {
     "missing MessageId must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage missing MessageId");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage missing MessageId");
 }
 
 #[tokio::test]
@@ -271,7 +271,7 @@ async fn rejects_user_message_without_action() {
     "missing Action must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage missing Action");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage missing Action");
 }
 
 #[tokio::test]
@@ -297,7 +297,7 @@ async fn rejects_user_message_without_from_party_id() {
     "missing From/PartyId must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage missing From/PartyId");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage missing From/PartyId");
 }
 
 #[tokio::test]
@@ -323,7 +323,7 @@ async fn rejects_user_message_without_to_party_id() {
     "missing To/PartyId must reject",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage missing To/PartyId");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage missing To/PartyId");
 }
 
 // ── Encoding / injection resilience ─────────────────────────────────────────
@@ -336,7 +336,7 @@ async fn rejects_non_utf8_payload() {
     payload.push(0xFF);
     payload.extend_from_slice(b"</S12:Envelope>");
     let answer = refused(&payload, "non-UTF-8 must reject").await;
-    answer.assert_refused_because("EBMS:0004", "as4_receive_push: payload is not valid UTF-8");
+    answer.assert_refused_because("EBMS:0009", "as4_receive_push: payload is not valid UTF-8");
 }
 
 #[tokio::test]
@@ -366,7 +366,7 @@ async fn rejects_duplicate_message_id_in_strict_mode() {
     "strict mode must reject duplicate MessageId",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage contains duplicate MessageId");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage contains duplicate MessageId");
 }
 
 #[tokio::test]
@@ -392,7 +392,7 @@ async fn rejects_receipt_without_ref_to_message_id() {
     </S12:Envelope>"#;
 
     let answer = refused(payload, "receipt without RefToMessageId must reject").await;
-    answer.assert_refused_because("EBMS:0004", "AS4 eb:Messaging missing UserMessage");
+    answer.assert_refused_because("EBMS:0008", "only user messages are received here");
 }
 
 #[tokio::test]
@@ -422,7 +422,7 @@ async fn rejects_duplicate_action_in_strict_mode() {
     "strict mode must reject duplicate Action",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage contains duplicate Action");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage contains duplicate Action");
 }
 
 /// An `eb:Messaging` header with `mustUnderstand="false"` is refused.
@@ -451,7 +451,7 @@ async fn rejects_messaging_must_understand_false_in_strict_mode() {
     )
     .await;
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 eb:Messaging must set SOAP mustUnderstand=true",
     );
 }
@@ -492,7 +492,7 @@ async fn rejects_duplicate_top_level_messaging_headers_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 SOAP Header contains duplicate eb:Messaging blocks",
     );
 }
@@ -524,7 +524,7 @@ async fn rejects_duplicate_top_level_security_headers_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 SOAP Header contains duplicate receiver-targeted wsse:Security blocks",
     );
 }
@@ -555,7 +555,7 @@ async fn rejects_messaging_with_soap12_next_role_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 eb:Messaging SOAP targeting must resolve to receiver role",
     );
 }
@@ -588,7 +588,7 @@ async fn rejects_non_targeted_security_header_with_soap12_next_role_in_strict_mo
         b"security-next-role-payload",
     ), "strict mode must reject when wsse:Security is not targeted to this receiver").await;
 
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Header missing wsse:Security");
+    answer.assert_refused_because("EBMS:0103", "no wsse:Security header is addressed");
 }
 
 #[tokio::test]
@@ -616,7 +616,7 @@ async fn rejects_non_targeted_security_header_with_custom_soap12_role_in_strict_
     )
     .await;
 
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Header missing wsse:Security");
+    answer.assert_refused_because("EBMS:0103", "no wsse:Security header is addressed");
 }
 
 #[tokio::test]
@@ -645,7 +645,7 @@ async fn rejects_non_targeted_security_header_with_soap11_next_actor_in_strict_m
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -676,7 +676,7 @@ async fn rejects_non_targeted_security_header_with_custom_soap11_actor_in_strict
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -711,7 +711,7 @@ async fn rejects_soap11_mixed_security_targets_in_strict_mode() {
     ), "strict mode must reject SOAP 1.1 envelopes").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -742,7 +742,7 @@ async fn rejects_messaging_with_soap11_actor_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -775,7 +775,7 @@ async fn rejects_unknown_mandatory_top_level_header_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -811,7 +811,7 @@ async fn rejects_soap11_unknown_mandatory_header_targeted_to_next_actor_in_stric
     ), "strict mode must reject SOAP 1.1 envelopes").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -849,7 +849,7 @@ async fn rejects_soap11_unknown_mandatory_header_targeted_to_custom_actor_in_str
     ), "strict mode must reject SOAP 1.1 envelopes").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -884,7 +884,7 @@ async fn rejects_unknown_mandatory_header_targeted_to_soap12_ultimate_receiver_i
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -919,7 +919,7 @@ async fn rejects_unknown_mandatory_header_with_empty_soap11_actor_in_strict_mode
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -952,7 +952,7 @@ async fn rejects_unknown_mandatory_header_after_messaging_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -983,7 +983,7 @@ async fn rejects_messaging_with_invalid_must_understand_token_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 eb:Messaging has invalid SOAP mustUnderstand token",
     );
 }
@@ -1016,7 +1016,7 @@ async fn rejects_unknown_header_with_invalid_must_understand_token_in_strict_mod
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 SOAP Header block has invalid SOAP mustUnderstand token",
     );
 }
@@ -1047,7 +1047,7 @@ async fn rejects_messaging_with_unqualified_must_understand_in_strict_mode() {
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 eb:Messaging must set SOAP mustUnderstand=true",
     );
 }
@@ -1078,7 +1078,7 @@ async fn rejects_security_header_with_invalid_must_understand_token_in_strict_mo
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 SOAP Header block has invalid SOAP mustUnderstand token",
     );
 }
@@ -1113,7 +1113,7 @@ async fn rejects_unknown_mandatory_receiver_header_among_multi_hop_extensions_in
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -1152,7 +1152,7 @@ async fn rejects_receiver_targeted_partner_extension_even_with_valid_mixed_wsse_
     ), "strict mode must reject receiver-targeted mandatory unknown extension headers even when wsse targeting is otherwise valid").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -1190,7 +1190,7 @@ async fn rejects_soap11_composite_intermediary_extensions_in_strict_mode() {
     ), "strict mode must reject SOAP 1.1 envelopes").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1221,7 +1221,7 @@ async fn rejects_messaging_with_element_local_shadowed_soap_prefix_in_strict_mod
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 eb:Messaging must set SOAP mustUnderstand=true",
     );
 }
@@ -1256,7 +1256,7 @@ async fn rejects_peppol_profile_mandatory_receiver_extension_header_in_strict_mo
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -1289,7 +1289,7 @@ async fn rejects_edelivery_profile_mandatory_receiver_extension_header_in_strict
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -1325,7 +1325,7 @@ async fn rejects_peppol_profile_mandatory_soap11_next_actor_extension_header_in_
     ), "strict mode must reject SOAP 1.1 envelopes").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1358,7 +1358,7 @@ async fn rejects_peppol_profile_mandatory_soap11_empty_actor_extension_header_in
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1391,7 +1391,7 @@ async fn rejects_edelivery_profile_mandatory_soap11_empty_actor_extension_header
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1427,7 +1427,7 @@ async fn rejects_soap11_unknown_mandatory_header_with_header_scoped_prefix_in_st
     ), "strict mode must reject SOAP 1.1 envelopes").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1461,7 +1461,7 @@ async fn rejects_unknown_mandatory_header_targeted_to_soap11_receiver_with_heade
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1492,7 +1492,7 @@ async fn rejects_messaging_with_shadowed_soap11_prefix_must_understand_in_strict
     .await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1526,7 +1526,7 @@ async fn rejects_soap11_envelope_wire_shape() {
     ), "SOAP 1.1 envelope wire-shape must be rejected").await;
 
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0009",
         "AS4 policy requires SOAP 1.2 envelope namespace",
     );
 }
@@ -1553,7 +1553,7 @@ async fn rejects_unsigned_receipt_when_signed_receipt_required() {
     </S12:Envelope>"#;
 
     let answer = refused(payload, "unsigned receipt must reject").await;
-    answer.assert_refused_because("EBMS:0004", "AS4 eb:Messaging missing UserMessage");
+    answer.assert_refused_because("EBMS:0008", "only user messages are received here");
 }
 
 #[tokio::test]
@@ -1581,7 +1581,7 @@ async fn rejects_security_element_outside_soap_header() {
     "security in body must not satisfy strict header requirement",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Header missing wsse:Security");
+    answer.assert_refused_because("EBMS:0103", "no wsse:Security header is addressed");
 }
 
 #[tokio::test]
@@ -1609,7 +1609,7 @@ async fn rejects_messaging_usermessage_outside_soap_header() {
     "messaging in body must not satisfy required header structure",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Header missing eb:Messaging");
+    answer.assert_refused_because("EBMS:0009", "AS4 SOAP Header missing eb:Messaging");
 }
 
 #[tokio::test]
@@ -1637,7 +1637,7 @@ async fn rejects_fake_namespace_messaging_in_soap_header() {
     )
     .await;
     answer.assert_refused_because(
-        "EBMS:0004",
+        "EBMS:0008",
         "AS4 SOAP Header contains unknown mandatory receiver-targeted block",
     );
 }
@@ -1666,7 +1666,7 @@ async fn rejects_fake_namespace_security_header() {
     "fake namespace security header must not satisfy wsse requirement",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 SOAP Header missing wsse:Security");
+    answer.assert_refused_because("EBMS:0103", "no wsse:Security header is addressed");
 }
 
 #[tokio::test]
@@ -1693,7 +1693,7 @@ async fn rejects_usermessage_with_mpc_missing_uri_scheme() {
     "strict mode must reject mpc without URI scheme",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage mpc must be a valid URI");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage mpc must be a valid URI");
 }
 
 #[tokio::test]
@@ -1720,7 +1720,7 @@ async fn rejects_usermessage_with_mpc_containing_whitespace() {
     "strict mode must reject mpc with whitespace",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "AS4 UserMessage mpc must be a valid URI");
+    answer.assert_refused_because("EBMS:0009", "AS4 UserMessage mpc must be a valid URI");
 }
 
 #[tokio::test]
@@ -1755,7 +1755,7 @@ async fn rejects_push_with_tampered_ds_signature_structure() {
         "tampered ds:Signature structure must fail cryptographic verification",
     )
     .await;
-    answer.assert_refused_because("EBMS:0004", "ds:Signature missing ds:SignedInfo");
+    answer.assert_refused_because("EBMS:0101", "ds:Signature missing ds:SignedInfo");
 }
 
 // ── Control: the structural verdicts above are about structure ──────────────
@@ -2071,7 +2071,7 @@ async fn duplicate_messaging_after_the_signed_one_is_refused() {
                 let end = s.find("</ebms:Messaging>").unwrap() + "</ebms:Messaging>".len();
                 format!("{}{forged}{}", &s[..end], &s[end..])
             }),
-            "EBMS:0004",
+            "EBMS:0009",
         )
         .await;
     assert!(
@@ -2086,7 +2086,7 @@ async fn duplicate_messaging_before_the_signed_one_is_refused() {
     let (g, r) = edelivery().await;
     r.refused(
         g.mutated(|s| header_first(&s, &forged_messaging(&s, false))),
-        "EBMS:0004",
+        "EBMS:0009",
     )
     .await;
 }
@@ -2134,7 +2134,7 @@ async fn duplicate_wsu_id_is_refused() {
             )
         }))
         .await;
-    answer.assert_refused_because("EBMS:0004", "multiple elements share ID as4-messaging");
+    answer.assert_refused_because("EBMS:0101", "multiple elements share ID as4-messaging");
     r.assert_not_delivered();
 }
 
@@ -2150,7 +2150,7 @@ async fn body_reusing_the_messaging_id_is_refused() {
             )
         }))
         .await;
-    answer.assert_refused_because("EBMS:0004", "multiple elements share ID as4-messaging");
+    answer.assert_refused_because("EBMS:0101", "multiple elements share ID as4-messaging");
     r.assert_not_delivered();
 }
 
@@ -2166,7 +2166,7 @@ async fn multiple_signatures_are_refused() {
             format!("{}{signature}{}", &s[..end], &s[end..])
         }))
         .await;
-    answer.assert_refused_because("EBMS:0004", "multiple ds:Signature elements");
+    answer.assert_refused_because("EBMS:0101", "more than one ds:Signature");
     r.assert_not_delivered();
 }
 
@@ -2184,7 +2184,7 @@ async fn security_header_targeted_at_another_role_is_refused() {
             )
         }))
         .await;
-    answer.assert_refused_because("EBMS:0004", "missing wsse:Security");
+    answer.assert_refused_because("EBMS:0103", "no wsse:Security header is addressed");
     r.assert_not_delivered();
 }
 
@@ -2244,7 +2244,7 @@ async fn fragment_message_is_refused() {
     body.extend_from_slice(b"fragment-data");
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     let answer = refused(&body, "a fragment is refused").await;
-    answer.assert_refused("EBMS:0004");
+    answer.assert_refused_because("EBMS:0008", "fragment");
 }
 
 // ── Repeated headers (constitution III: ambiguity is refused) ───────────────

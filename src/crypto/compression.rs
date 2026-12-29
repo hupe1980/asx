@@ -15,7 +15,7 @@
 //! decompress can only talk to itself.
 
 use flate2::Compression;
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
 use std::io::{Read, Write};
 
@@ -58,9 +58,13 @@ pub fn compress_gzip(payload: &[u8], compression_level: u32) -> Result<Vec<u8>> 
 /// Decompress an AS4 gzip payload attachment, refusing more than `limit`
 /// output bytes (a compression bomb): the receiver passes what is left of
 /// the profile's `max_message_bytes` for the whole message.
+///
+/// Every member of the stream is read (RFC 1952 §2.2) and bytes after the last
+/// one are an error: the receipt vouches for the whole part, so the handler
+/// must see all of it.
 pub fn decompress_gzip(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
     read_bounded(
-        GzDecoder::new(compressed),
+        MultiGzDecoder::new(compressed),
         limit,
         "decompression_gzip",
         "failed to decompress gzip payload",
@@ -71,7 +75,7 @@ pub fn decompress_gzip(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
 
 // DER object identifiers (RFC 3274 §1, RFC 5652 §4).
 /// `id-ct-compressedData` — 1.2.840.113549.1.9.16.1.9
-const OID_CT_COMPRESSED_DATA: &[u8] = &[
+pub(crate) const OID_CT_COMPRESSED_DATA: &[u8] = &[
     0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x09,
 ];
 /// `id-alg-zlibCompress` — 1.2.840.113549.1.9.16.3.8
@@ -178,13 +182,6 @@ pub fn decompress_cms_zlib(der: &[u8], limit: usize) -> Result<Vec<u8>> {
         stage,
         "failed to decompress AS2 CMS CompressedData payload",
     )
-}
-
-/// Whether an entity's `Content-Type` marks it as RFC 5402 compressed.
-pub fn is_as2_compressed_content_type(content_type: &str) -> bool {
-    let lower = content_type.to_ascii_lowercase();
-    (lower.contains("application/pkcs7-mime") || lower.contains("application/x-pkcs7-mime"))
-        && lower.contains("compressed-data")
 }
 
 // ── shared helpers ──────────────────────────────────────────────────────────
@@ -364,18 +361,6 @@ mod tests {
                 "truncated CMS at {cut} bytes must not decode"
             );
         }
-    }
-
-    #[test]
-    fn compressed_content_type_detection() {
-        assert!(is_as2_compressed_content_type(AS2_COMPRESSED_CONTENT_TYPE));
-        assert!(is_as2_compressed_content_type(
-            "Application/PKCS7-Mime; smime-type=Compressed-Data"
-        ));
-        assert!(!is_as2_compressed_content_type(
-            "application/pkcs7-mime; smime-type=enveloped-data"
-        ));
-        assert!(!is_as2_compressed_content_type("application/edi-x12"));
     }
 
     /// Lengths ≥ 128 use DER long form; a payload that crosses the boundary

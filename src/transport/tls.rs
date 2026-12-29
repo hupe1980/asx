@@ -259,7 +259,7 @@ mod tests {
         );
     }
 
-    /// SR-006: the TR-03116-4 client completes a handshake only with
+    /// The TR-03116-4 client completes a handshake only with
     /// TLS ≥ 1.2 and an ECDHE AES-GCM suite.
     #[test]
     fn tr03116_4_negotiates_only_ecdhe_aes_gcm_from_tls_1_2() {

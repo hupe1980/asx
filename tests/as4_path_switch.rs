@@ -472,7 +472,7 @@ async fn root_only_multipart_is_the_same_message() {
         root("root2@asx")
     );
     let answer = board.post(request_multipart(boundary, body)).await;
-    board.assert_refused(&answer, "EBMS:0004", "not declared by eb:PartInfo");
+    board.assert_refused(&answer, "EBMS:0007", "not declared by eb:PartInfo");
 }
 
 fn request_multipart(boundary: &str, body: String) -> http::Request<Bytes> {
@@ -515,11 +515,7 @@ async fn non_pair_payload_less_messages_are_refused() {
         );
         let soap = resigned_with(&board.pair, &soap, service, action);
         let answer = board.post(plain(&soap)).await;
-        board.assert_refused(
-            &answer,
-            "EBMS:0103",
-            "must be multipart/related with a detached payload attachment",
-        );
+        board.assert_refused(&answer, "EBMS:0008", "declares no payload part");
     }
 }
 
@@ -618,7 +614,7 @@ async fn non_empty_body_is_refused() {
     );
     let soap = resign(&soap, &[], &board.pair.a.signing);
     let answer = board.post(plain(&soap)).await;
-    board.assert_refused(&answer, "EBMS:0004", "empty SOAP Body");
+    board.assert_refused(&answer, "EBMS:0008", "empty SOAP Body");
 }
 
 /// A switch with a payload part gets the full payload rules
@@ -659,11 +655,7 @@ async fn other_profiles_refuse_a_payload_less_switch() {
         let soap = set_text(&soap, "ebms:MessageId", "switch@asx");
         let soap = resigned_with(&board.pair, &soap, SERVICE, REQUEST);
         let answer = board.post(plain(&soap)).await;
-        board.assert_refused(
-            &answer,
-            "EBMS:0103",
-            "must be multipart/related with a detached payload attachment",
-        );
+        board.assert_refused(&answer, "EBMS:0008", "declares no payload part");
     }
 }
 
@@ -711,7 +703,7 @@ fn reference_uris(soap: &str) -> Vec<String> {
 /// The Fahrplan connectivity test, both ways in-process: payload-less,
 /// signed only, FP + the ebMS3 test action on the wire; receipted with NRR;
 /// recorded as a test on both sides; never delivered, never claimed, no key
-/// used (US3, US4; SR-001, SR-004).
+/// used.
 #[tokio::test]
 async fn the_fahrplan_test_is_payload_less_receipted_and_never_delivered() {
     let board = Switchboard::new(Preset::Bdew);
@@ -808,9 +800,10 @@ async fn a_payload_less_ebms3_ping_is_receipted_under_every_profile() {
 
 /// A partner's Fahrplan test that carries an encrypted payload (4ÜNB §4.3.1:
 /// „wird dieser nicht weiterverarbeitet") is receipted and recorded as a
-/// test; the payload is never decrypted and never delivered (SR-001).
+/// test and never delivered. The payload is opened once: the receipt vouches
+/// for its digest.
 #[tokio::test]
-async fn a_fahrplan_test_with_a_payload_is_not_opened() {
+async fn a_fahrplan_test_with_a_payload_is_checked_and_not_delivered() {
     let g = genuine(Preset::Bdew).await;
     let request = g.resigned(|soap| {
         set_text(
@@ -823,7 +816,7 @@ async fn a_fahrplan_test_with_a_payload_is_not_opened() {
     let answer = board.post(request).await;
     assert!(answer.is_receipt(), "{answer:?}");
     assert!(board.seen().is_empty(), "never delivered");
-    assert_eq!(board.keys.decrypts(), 0, "the payload is never decrypted");
+    assert_eq!(board.keys.decrypts(), 1, "checked against the signature");
     let records = board.audit.records();
     assert_eq!(records.len(), 1);
     assert!(records[0].is_test());
@@ -831,7 +824,7 @@ async fn a_fahrplan_test_with_a_payload_is_not_opened() {
 }
 
 /// A Fahrplan test is answered only after authentication: unsigned, it is
-/// refused and leaves no record (SR-006).
+/// refused and leaves no record.
 #[tokio::test]
 async fn an_unsigned_fahrplan_test_is_refused_unrecorded() {
     let board = Switchboard::new(Preset::Bdew);
@@ -859,7 +852,7 @@ async fn an_unsigned_fahrplan_test_is_refused_unrecorded() {
 }
 
 /// A payload-less test with an encryption structure is refused like a
-/// payload-less path switch (D85): nothing to encrypt (SR-007).
+/// payload-less path switch: nothing to encrypt.
 #[tokio::test]
 async fn a_payload_less_test_with_xenc_is_refused() {
     let board = Switchboard::new(Preset::Bdew);
@@ -883,7 +876,7 @@ async fn a_payload_less_test_with_xenc_is_refused() {
 }
 
 /// `send` refuses before any I/O what it would otherwise ignore or what the
-/// source forbids (SR-008).
+/// source forbids.
 #[tokio::test]
 async fn refused_ping_shapes_never_reach_the_wire() {
     let board = Switchboard::new(Preset::Bdew);

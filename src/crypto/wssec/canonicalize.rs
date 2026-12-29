@@ -45,15 +45,7 @@ pub fn canonicalize_enveloped_document(
     signature: Node<'_, '_>,
 ) -> Result<WsSecCanonicalizedReference> {
     let mut out = String::new();
-    try_serialize_node_omitting(
-        doc.root(),
-        &mut out,
-        profile,
-        &EMPTY_NS_MAP,
-        None,
-        Some(signature),
-    )
-    .map_err(|_err| {
+    serialize_root_node(doc, &mut out, profile, Some(signature)).map_err(|_err| {
         AsxError::new(
             ErrorCode::SecurityVerificationFailed,
             "failed to canonicalize enveloped document",
@@ -312,6 +304,18 @@ impl<'a> SameDocumentReferenceIndex<'a> {
 
         Self { entries }
     }
+
+    /// The elements an unambiguous id resolved to.
+    #[cfg(feature = "as4")]
+    pub(crate) fn unique_nodes(&self) -> Vec<roxmltree::NodeId> {
+        self.entries
+            .values()
+            .filter_map(|entry| match entry {
+                SameDocumentReferenceEntry::Unique(node) => Some(node.id()),
+                SameDocumentReferenceEntry::Ambiguous => None,
+            })
+            .collect()
+    }
 }
 
 pub(crate) fn normalize_same_document_uri(uri: &str) -> Result<&str> {
@@ -514,7 +518,7 @@ pub(crate) fn swa_attachment_digest_input<'a>(
             inclusive_ns_prefixes: Vec::new(),
         };
         let mut out = String::new();
-        try_serialize_node(doc.root(), &mut out, &profile, &EMPTY_NS_MAP).map_err(|_| {
+        serialize_root_node(&doc, &mut out, &profile, None).map_err(|_| {
             AsxError::new(
                 ErrorCode::SecurityVerificationFailed,
                 "failed to canonicalize XML attachment content",
@@ -573,28 +577,50 @@ pub fn canonical_vector_diff(expected: &str, actual: &str) -> String {
     }
 }
 
-/// Canonicalize an entire well-formed XML document (the root node and all its
-/// descendants).  This is the operation described in W3C Canonical XML 1.0
-/// §2.3 when the input is an octet stream (not a document subset).
-///
-/// PI and comment children of the root node receive leading/trailing `\n`
-/// per C14N §2.3.
-#[cfg(test)]
+/// Canonicalize an entire XML document (W3C Canonical XML 1.0 §2.3 when the
+/// input is an octet stream, not a document subset). Only the C14N vectors
+/// and the fuzz target start from a document; a signature names a subset or
+/// omits itself.
+#[cfg(any(test, all(feature = "as2", feature = "peppol")))]
 pub(crate) fn canonicalize_document(
     xml: &str,
     profile: &WsSecCanonicalizationProfile,
 ) -> Result<String> {
-    let doc = Document::parse(xml).map_err(|e| {
-        AsxError::new(
-            ErrorCode::ParseFailed,
-            format!("failed to parse XML for whole-document canonicalization: {e}"),
-            ErrorContext::new("wssec_canonicalize_document"),
-        )
-    })?;
-
+    let stage = "wssec_canonicalize_document";
+    let doc = crate::xml::parse(xml, crate::xml::XmlLimits::ENVELOPE, stage)?;
     let mut out = String::new();
-    serialize_root_node(&doc, &mut out, profile)?;
+    serialize_root_node(&doc, &mut out, profile, None).expect("writing to a String");
     Ok(out)
+}
+
+/// A processing instruction, its data verbatim (C14N 1.0 §2.3); only the
+/// separating space depends on there being any.
+fn write_pi(pi: roxmltree::PI<'_>, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    out.write_str("<?")?;
+    out.write_str(pi.target)?;
+    if let Some(data) = pi.value.filter(|data| !data.is_empty()) {
+        out.write_char(' ')?;
+        write_with_line_feeds(data, out)?;
+    }
+    out.write_str("?>")
+}
+
+fn write_comment(node: Node<'_, '_>, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    out.write_str("<!--")?;
+    write_with_line_feeds(node.text().unwrap_or_default(), out)?;
+    out.write_str("-->")
+}
+
+/// Every CR LF and lone CR as LF (XML 1.0 §2.11). `roxmltree` does that in
+/// text and attributes, but not in processing instructions and comments.
+fn write_with_line_feeds(text: &str, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+    let mut pieces = text.split('\r');
+    out.write_str(pieces.next().unwrap_or_default())?;
+    for piece in pieces {
+        out.write_char('\n')?;
+        out.write_str(piece.strip_prefix('\n').unwrap_or(piece))?;
+    }
+    Ok(())
 }
 
 /// Serialize the root node of a document for whole-document canonicalization.
@@ -602,12 +628,12 @@ pub(crate) fn canonicalize_document(
 /// Per W3C Canonical XML 1.0 §2.3, PI and comment children of the root node
 /// receive a leading `\n` (if they come after the document element) or a
 /// trailing `\n` (if they come before the document element).
-#[cfg(test)]
 fn serialize_root_node(
     doc: &Document<'_>,
     out: &mut String,
     profile: &WsSecCanonicalizationProfile,
-) -> Result<()> {
+    omit: Option<Node<'_, '_>>,
+) -> std::fmt::Result {
     use roxmltree::NodeType as NT;
     let root = doc.root();
 
@@ -624,14 +650,7 @@ fn serialize_root_node(
 
         match child.node_type() {
             NT::Element => {
-                try_serialize_node_with_inclusive_ns(child, out, profile, &EMPTY_NS_MAP, None)
-                    .map_err(|_| {
-                        AsxError::new(
-                            ErrorCode::SecurityVerificationFailed,
-                            "failed to canonicalize document element",
-                            ErrorContext::new("wssec_canonicalize_document"),
-                        )
-                    })?;
+                try_serialize_node_omitting(child, out, profile, &EMPTY_NS_MAP, None, omit)?;
             }
             NT::PI => {
                 if let Some(pi) = child.pi() {
@@ -640,19 +659,7 @@ fn serialize_root_node(
                     if is_after_doc_elem {
                         out.push('\n');
                     }
-                    out.push_str("<?");
-                    out.push_str(pi.target);
-                    // C14N 1.0 §2.3 emits the PI data verbatim; only the
-                    // separating space is conditional on the data being
-                    // non-empty. Trimming it changes the octets a conformant
-                    // implementation digests.
-                    if let Some(data) = pi.value
-                        && !data.is_empty()
-                    {
-                        out.push(' ');
-                        out.push_str(data);
-                    }
-                    out.push_str("?>");
+                    write_pi(pi, out)?;
                     if is_before_doc_elem {
                         out.push('\n');
                     }
@@ -662,9 +669,7 @@ fn serialize_root_node(
                 if is_after_doc_elem {
                     out.push('\n');
                 }
-                out.push_str("<!--");
-                out.push_str(child.text().unwrap_or_default());
-                out.push_str("-->");
+                write_comment(child, out)?;
                 if is_before_doc_elem {
                     out.push('\n');
                 }
@@ -790,9 +795,7 @@ fn serialize_subtree(
         }
         NodeType::Comment => {
             if profile.include_comments {
-                out.write_str("<!--")?;
-                out.write_str(node.text().unwrap_or_default())?;
-                out.write_str("-->")?;
+                write_comment(node, out)?;
             }
             Ok(())
         }
@@ -802,16 +805,7 @@ fn serialize_subtree(
         // roxmltree exposes PI data via `node.pi()` → PI { target, value }.
         NodeType::PI => {
             if let Some(pi) = node.pi() {
-                out.write_str("<?")?;
-                out.write_str(pi.target)?;
-                // Verbatim data, per C14N 1.0 §2.3 — see `serialize_root_node`.
-                if let Some(data) = pi.value
-                    && !data.is_empty()
-                {
-                    out.write_char(' ')?;
-                    out.write_str(data)?;
-                }
-                out.write_str("?>")?;
+                write_pi(pi, out)?;
             }
             Ok(())
         }
@@ -2001,6 +1995,16 @@ mod w3c_c14n_vectors {
         )
         .expect("serialize");
         assert_eq!(out, "<r><?target data  ?></r>");
+    }
+
+    /// XML 1.0 §2.11, as libxml2 does it.
+    #[test]
+    fn line_ends_in_instructions_and_comments_are_line_feeds() {
+        let xml = "<?a b\r\nc?><r><?d e\rf?><!--g\r\n\rh--></r><!--i\r-->";
+        assert_eq!(
+            canonicalize_document(xml, &inc_with_comments()).expect("c14n"),
+            "<?a b\nc?>\n<r><?d e\nf?><!--g\n\nh--></r>\n<!--i\n-->"
+        );
     }
 
     #[test]

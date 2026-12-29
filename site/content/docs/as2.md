@@ -1,10 +1,13 @@
 +++
 title = "AS2"
-description = "Send AS2 with a verified synchronous or asynchronous MDN, and receive with MDN dispositions."
+description = "Send AS2 (RFC 4130) messages from Rust with a verified synchronous or asynchronous MDN, and receive with MDN dispositions."
+
+[extra]
+seo_title = "AS2 (RFC 4130) in Rust: send, receive, verify MDNs"
 +++
 
-AS2 (RFC 4130) is S/MIME over HTTP with a Message Disposition Notification
-(MDN) as receipt. `Profile::as2()` fixes the security settings for classic
+AS2 (RFC 4130) exchanges business documents as S/MIME over HTTP, answered by a
+signed Message Disposition Notification (MDN) as receipt. `Profile::as2()` fixes the security settings for classic
 trading partners, `Profile::bdew_as2()` those of the German energy market
 (RzÜ 1.11: RSASSA-PSS, AES-128-GCM, RSAES-OAEP, the MP-ID as AS2-ID); see
 [profiles](@/docs/profiles.md#as2).
@@ -42,8 +45,9 @@ the sent id in `Original-Message-ID`, echoes the MIC over the signed entity
 `mdn_disposition()`. An MDN that fails any check is `ErrorKind::Indeterminate`:
 resend with the same message id.
 
-`message_id` takes an RFC 2822 `id-left@id-right` value (sent as `<id>`);
-without it a fresh one is generated. `Payload::named` is refused.
+A `Message` has its id from the start: `msg.id()` returns it, and sending a
+clone again is a retry. `message_id` replaces it with your own RFC 2822
+`id-left@id-right` value (sent as `<id>`). `Payload::named` is refused.
 
 ## Asynchronous MDNs
 
@@ -69,9 +73,10 @@ async fn on_mdn(as2: &As2, request: http::Request<Bytes>, load: impl Fn(&str) ->
 }
 ```
 
-A request that is not an MDN for `pending` is `ErrorKind::Rejected`; one that
-fails verification is `ErrorKind::Indeterminate`. The audit record is written
-when the MDN is verified.
+`lookup_key` returns `None` for a body over 256 KiB. A request that is not an
+MDN for `pending` is `ErrorKind::Rejected`; one that fails verification is
+`ErrorKind::Indeterminate`. The audit record is written when the MDN is
+verified.
 
 ## Receiving
 
@@ -83,7 +88,9 @@ use asx::{as2::{As2, Received}, MemoryDedup, Reject, Verified};
 
 async fn deliver(msg: Verified<Received>) -> Result<(), Reject> {
     let p = msg.payload();
-    println!("{} from {}: {} bytes of {}", msg.message_id(), msg.from(), p.bytes().len(), p.mime_type());
+    // The same name on every redelivery, and safe in a path.
+    tokio::fs::write(format!("inbox/{}", msg.dedup_key()), p.bytes()).await?;
+    println!("{} from {}: {}", msg.message_id(), msg.from(), p.mime_type());
     Ok(())
 }
 
@@ -92,9 +99,11 @@ fn router(as2: &As2) -> axum::Router {
 }
 ```
 
-The payload is decrypted, verified and, if compressed (RFC 5402),
-decompressed. `mime_type()` is the signed entity's `Content-Type`; for a
-compressed entity, that of the MIME entity inside the CompressedData.
+The payload is decrypted, verified and, if it was compressed before or after
+signing (RFC 5402; not both), decompressed. Encrypted bodies may be binary or
+base64; the signature is checked over the exact octets the partner signed.
+`mime_type()` is the signed entity's `Content-Type`; for a compressed entity,
+that of the MIME entity inside the CompressedData.
 `AS2-From` must be a configured partner whose pinned certificate signed.
 
 ### MDN dispositions
@@ -103,22 +112,34 @@ compressed entity, that of the MIME entity inside the CompressedData.
 |---|---|---|---|
 | Body above `max_message_bytes` | HTTP 413 | no | — |
 | A receiver header (`Message-ID`, `AS2-From`, `AS2-To`, `Content-Type`, …) repeated | HTTP 400, no MDN | no | — |
-| Unparseable | HTTP 400, with an MDN `processed/error: unexpected-processing-error` when one can be addressed | no | — |
-| Unknown sender, bad signature or unpinned signer | MDN `processed/error: authentication-failed` | no | — |
+| Unparseable, or an `AS2-Version` other than 1.0 to 1.9 (absent is accepted) | HTTP 400, with an MDN `processed/error: unexpected-processing-error` when one can be addressed | no | — |
+| Unknown sender | MDN `processed/error: authentication-failed` | no | — |
 | `AS2-To` is not the local party | MDN `processed/error: unexpected-processing-error` | no | — |
-| Unsigned or unencrypted | MDN `processed/error: insufficient-message-security` | no | — |
+| Unencrypted | MDN `processed/error: insufficient-message-security` | no | — |
 | Decryption failed (one answer for every cause) | MDN `processed/error: decryption-failed` | no | — |
+| Unsigned, or signed with a refused algorithm: under AES-GCM | MDN `processed/error: insufficient-message-security` | no | — |
+| Bad signature or unpinned signer: under AES-GCM | MDN `processed/error: authentication-failed` | no | — |
+| Any of the two: under AES-CBC | MDN `processed/error: decryption-failed` | no | — |
+| Revoked signer | MDN `processed/error: authentication-failed` | no | — |
 | Decompression failed, or the compressed content is not a MIME entity | MDN `processed/error: decompression-failed` | no | — |
+| The key store is unavailable (`DecryptError::Unavailable`) | HTTP 500, no MDN | no | — |
 | Duplicate `(AS2-From, Message-ID)` | MDN `processed/warning: duplicate-document` (recorded, `duplicate`) | no | unchanged |
 | In flight | HTTP 503 | no | unchanged |
 | `claim` failed | HTTP 500, no MDN | no | — |
 | Handler `Ok`, audit record and `accept` succeed | signed MDN `processed` with the MIC | yes | accepted |
 | Handler `Err`, or a panic | MDN `processed/error: unexpected-processing-error` | yes | abandoned |
-| Handler `Ok`, then the audit record or `accept` fails | HTTP 500, no MDN | yes | abandoned |
+| Handler `Ok`, then the audit record fails | HTTP 500, no MDN | yes | abandoned |
+| Handler `Ok`, then `accept` fails | HTTP 500, no MDN | yes | held until its lease expires |
 
 Every MDN is signed and returned synchronously, even when the sender asked
 for an asynchronous one. An unknown sender never causes a private-key
-operation.
+operation. AS2 cannot tell the partner "do not retry": `Reject::permanent` is
+answered like `Reject::new`.
+
+AES-CBC does not protect the ciphertext, so an answer that told a bad
+signature from bad padding would let anyone who can post to the endpoint
+decrypt a captured message. Your log has the real cause: the `error` field of
+the `message rejected` event.
 
 ## Not supported
 

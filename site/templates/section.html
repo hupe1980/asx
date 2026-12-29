@@ -11,19 +11,6 @@
     <div class="doc-body">
       {{ section.content | safe }}
     </div>
-
-    <div class="grid grid-2 doc-index">
-      {% for group in config.extra.nav %}
-      <section class="card">
-        <h2>{{ group.title }}</h2>
-        <ul>
-          {% for item in group.items %}
-          <li><a href="{{ get_url(path=item.path) | safe }}">{{ item.title }}</a></li>
-          {% endfor %}
-        </ul>
-      </section>
-      {% endfor %}
-    </div>
   </article>
 </div>
 {% endblock content %}

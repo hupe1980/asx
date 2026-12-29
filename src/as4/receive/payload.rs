@@ -3,8 +3,10 @@
 //! MIME parts, type restoration and decompression.
 
 use super::super::stream::{InboundAttachment, MAX_INBOUND_PAYLOADS, MultipartAs4Payload};
+use super::super::types::Ebms;
 use crate::core::{AsxError, ErrorCode, ErrorContext, Result, SessionContext};
 use crate::crypto::wssec::xmlenc::normalize_cid;
+use crate::xml::NodeExt as _;
 use crate::xml::ns::EBMS3;
 
 fn is_eb(n: &roxmltree::Node<'_, '_>, local: &str) -> bool {
@@ -52,7 +54,7 @@ pub(super) fn declared_parts(
         .filter(|n| is_eb(n, "PartInfo"))
         .filter(|n| n.parent().is_some_and(|p| is_eb(&p, "PayloadInfo")))
     {
-        let href = part_info.attribute("href").unwrap_or_default();
+        let href = part_info.plain("href").unwrap_or_default();
         if !href
             .trim()
             .get(..4)
@@ -61,7 +63,8 @@ pub(super) fn declared_parts(
             return Err(refuse(format!(
                 "eb:PartInfo href {href:?} does not name a MIME attachment: inline SOAP body \
                  payloads are not supported (PEPPOL/CEF/BDEW require SwA attachment packaging)"
-            )));
+            ))
+            .answered(Ebms::ExternalPayloadError));
         }
         let cid = normalize_cid(href).to_string();
         if cid.is_empty() || declared.contains(&cid) {
@@ -118,7 +121,8 @@ pub(super) fn check_payload_less(
                 part.content_id
             ),
             context(),
-        ));
+        )
+        .answered(Ebms::MimeInconsistency));
     }
     let body_is_empty = doc
         .root_element()
@@ -138,7 +142,8 @@ pub(super) fn check_payload_less(
             ErrorCode::InteropViolation,
             "a message without eb:PartInfo must have an empty SOAP Body",
             context(),
-        ));
+        )
+        .answered(Ebms::FeatureNotSupported));
     }
     Ok(())
 }
@@ -157,23 +162,24 @@ pub(super) fn match_parts<'a>(
             detail,
             ErrorContext::for_session_with_message("as4_receive_push", session, message_id),
         )
+        .answered(Ebms::MimeInconsistency)
     };
+    if declared.is_empty() {
+        return Err(refuse(
+            "the message declares no payload part (eb:PartInfo). A payload in the SOAP Body is \
+             not supported: send it as a MIME attachment (SwA)"
+                .to_string(),
+        )
+        .answered(Ebms::FeatureNotSupported));
+    }
     let Some(multipart) = multipart else {
         return Err(AsxError::new(
             ErrorCode::PolicyViolation,
             "AS4 inbound payload must be multipart/related with a detached payload attachment",
             ErrorContext::for_session_with_message("as4_receive_push", session, message_id),
-        ));
+        )
+        .answered(Ebms::MimeInconsistency));
     };
-    if declared.is_empty() {
-        return Err(refuse(
-            "AS4 message declares no payload part: inline SOAP body payloads are not \
-             supported. PEPPOL/CEF require MIME multipart/related attachment packaging. If \
-             the sending partner uses inline body mode, reconfigure their AS4 gateway to use \
-             SwA MIME attachment packaging."
-                .to_string(),
-        ));
-    }
     for (i, part) in multipart.payloads.iter().enumerate() {
         if !declared.iter().any(|d| d == part.content_id) {
             return Err(refuse(format!(
@@ -203,6 +209,7 @@ pub(super) fn match_parts<'a>(
                     refuse(format!(
                         "eb:PartInfo declares cid:{cid} but no MIME part carries it"
                     ))
+                    .answered(Ebms::ExternalPayloadError)
                 })
         })
         .collect()
@@ -245,7 +252,7 @@ pub(super) fn part_properties(
 
     let mut out = PartProperties::default();
     for part_info in messaging.descendants().filter(|n| is_eb(n, "PartInfo")) {
-        let Some(href) = part_info.attribute("href") else {
+        let Some(href) = part_info.plain("href") else {
             continue;
         };
         let cid = normalize_cid(href);
@@ -262,7 +269,7 @@ pub(super) fn part_properties(
                         .to_string(),
                 ));
             }
-            let name = property.attribute("name");
+            let name = property.plain("name");
             let slot = match name {
                 Some("CompressionType") => &mut compression,
                 Some("MimeType") => &mut mime_type,
@@ -337,7 +344,8 @@ pub(super) fn restored_type(
                         }
                     ),
                     ErrorContext::for_session_with_message("as4_receive_push", session, message_id),
-                ));
+                )
+                .answered(Ebms::ValueInconsistent));
             }
             Ok(Some(declared.to_string()))
         }
@@ -367,7 +375,8 @@ pub(super) fn decompress_payload_if_declared(
                 crate::crypto::compression::AS4_COMPRESSION_TYPE
             ),
             ErrorContext::for_session("as4_receive_decompress", session),
-        ));
+        )
+        .answered(Ebms::DecompressionFailure));
     }
 
     crate::crypto::compression::decompress_gzip(&payload, limit).map_err(|err| {
@@ -379,5 +388,6 @@ pub(super) fn decompress_payload_if_declared(
             ),
             ErrorContext::for_session("as4_receive_decompress", session),
         )
+        .answered(Ebms::DecompressionFailure)
     })
 }

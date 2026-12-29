@@ -10,7 +10,7 @@ mod send;
 mod send_mime;
 mod services;
 pub(crate) mod signals;
-mod stream;
+pub(crate) mod stream;
 
 pub(crate) mod types;
 pub(crate) use types::*;
@@ -20,7 +20,7 @@ pub(crate) use receipt_verify::{As4NonRepudiation, As4ReceiptPolicy, DEFAULT_MAX
 pub(crate) use send::As4AdditionalPayload;
 
 pub(crate) mod mime_packaging;
-mod parser;
+pub(crate) mod parser;
 
 #[cfg(all(test, feature = "test-util"))]
 mod midnight_tests;

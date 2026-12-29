@@ -93,6 +93,12 @@ impl LocalParty {
     }
 }
 
+/// A header value that arrives as it was written: not empty, no white space
+/// around it, no control character. A receiver trims the rest or folds it.
+pub(crate) fn is_header_text(value: &str) -> bool {
+    !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+}
+
 /// A trading partner. Cheap to clone.
 #[derive(Debug, Clone)]
 pub struct Partner(Arc<PartnerInner>);
@@ -101,6 +107,7 @@ pub struct Partner(Arc<PartnerInner>);
 struct PartnerInner {
     id: String,
     party_type: Option<String>,
+    agreements: Vec<String>,
     endpoint: Option<String>,
     signing: Vec<Certificate>,
     encryption: Option<Certificate>,
@@ -128,6 +135,18 @@ impl Partner {
         self.with(|p| p.party_type = Some(party_type))
     }
 
+    /// The agreement with this partner, `eb:AgreementRef` (AS4). Required by
+    /// `Profile::entsog()`, fixed by `bdew()` and `peppol()`.
+    ///
+    /// An inbound message must name it, else it is refused with `EBMS:0010`.
+    /// Repeat it when an agreement replaces another (ENTSOG §2.3.2: each
+    /// change of certificates is a new agreement): the last one is sent,
+    /// each is accepted.
+    pub fn agreement(self, agreement: impl Into<String>) -> Partner {
+        let agreement = agreement.into();
+        self.with(|p| p.agreements.push(agreement))
+    }
+
     /// HTTPS only; validated at `build()` (or at `send` for an unregistered
     /// partner). Under `Profile::bdew()` optional: the endpoint is the URI
     /// its encryption certificate names, and another one is refused
@@ -143,7 +162,12 @@ impl Partner {
         self.with(|p| p.signing.push(certificate))
     }
 
-    /// The certificate we encrypt to.
+    /// The certificate we encrypt to. It must chain to a
+    /// [`trust_anchor`](crate::Builder::trust_anchor), its issuing CA
+    /// included; `build()` checks that. `send` checks its revocation before
+    /// anything is signed: revoked is
+    /// [`ErrorKind::Config`](crate::ErrorKind::Config), a status that cannot
+    /// be obtained [`ErrorKind::Transport`](crate::ErrorKind::Transport).
     pub fn encryption_cert(self, certificate: Certificate) -> Partner {
         self.with(|p| p.encryption = Some(certificate))
     }
@@ -165,6 +189,10 @@ impl Partner {
 
     pub(crate) fn type_ref(&self) -> Option<&str> {
         self.0.party_type.as_deref()
+    }
+
+    pub(crate) fn agreements(&self) -> &[String] {
+        &self.0.agreements
     }
 
     pub(crate) fn endpoint_url(&self) -> Option<&str> {

@@ -1,0 +1,30 @@
+# Coverage-guided fuzzing (`just fuzz`); outside the workspace and the package.
+[package]
+name = "asx-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+asx = { path = "..", features = ["test-util", "peppol"] }
+flate2 = "1"
+libfuzzer-sys = "0.4"
+libxml = "0.3"
+mailparse = "0.16"
+openssl = "0.10"
+
+# One binary: ASX_FUZZ_TARGET names the target.
+[[bin]]
+name = "parsers"
+path = "parsers.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1

@@ -48,11 +48,9 @@ impl CertFingerprint {
     /// [`ErrorCode::InvalidInput`] when the input is not a parseable X.509
     /// certificate. A PEM **bundle** is not accepted: the fingerprint of "the
     /// first certificate in a file" is a guess, and pinning the wrong one of a
-    /// chain is the mistake this type exists to prevent — pass the leaf.
+    /// chain would refuse every message. Pass the leaf.
     ///
-    /// Requires the `crypto` feature, which supplies the X.509 parser. Without
-    /// it, [`from_cert_der`](Self::from_cert_der) and [`parse`](Self::parse)
-    /// are still available, since neither needs one.
+    /// Requires `as2` or `as4`, which bring the X.509 parser.
     #[cfg(any(feature = "as2", feature = "as4"))]
     #[cfg_attr(docsrs, doc(cfg(any(feature = "as2", feature = "as4"))))]
     pub fn from_cert_pem(cert_pem: &[u8]) -> Result<Self> {
@@ -112,11 +110,8 @@ impl CertFingerprint {
     /// # Errors
     ///
     /// [`ErrorCode::InvalidInput`] when the value does not hold exactly 64 hex
-    /// digits. **This length check is the point.** A truncated or mistyped pin
-    /// is otherwise accepted at configuration time and fails at message time as
-    /// "signer certificate fingerprint does not match expected fingerprint",
-    /// which points the operator at the counterparty instead of at their own
-    /// config.
+    /// digits, so a truncated pin fails at configuration, not at the first
+    /// message.
     pub fn parse(value: &str) -> Result<Self> {
         let normalized: String = value
             .chars()

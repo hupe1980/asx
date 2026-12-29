@@ -151,6 +151,9 @@ pub(crate) fn error_kind_for(code: ErrorCode) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendOutcome {
     Delivered,
+    /// Transmitted; the asynchronous MDN is awaited.
+    #[cfg(feature = "as2")]
+    Sent,
     PartnerError,
     Indeterminate,
     /// Failed before transmission: `config`, `transport` or `storage`.
@@ -161,6 +164,8 @@ impl SendOutcome {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Delivered => "delivered",
+            #[cfg(feature = "as2")]
+            Self::Sent => "sent",
             Self::PartnerError => "partner_error",
             Self::Indeterminate => "indeterminate",
             Self::Failed(kind) => kind,
@@ -218,8 +223,12 @@ pub(crate) fn finish_send(
         SendOutcome::Delivered => {
             span.in_scope(|| tracing::info!(target: "asx", "message sent"));
         }
+        #[cfg(feature = "as2")]
+        SendOutcome::Sent => {
+            span.in_scope(|| tracing::info!(target: "asx", "message sent"));
+        }
         SendOutcome::PartnerError => {
-            span.in_scope(|| tracing::warn!(target: "asx", { ebms.code = ebms_code.unwrap_or("") }, "partner returned an error"));
+            span.in_scope(|| tracing::warn!(target: "asx", { ebms.code = ebms_code }, "partner returned an error"));
         }
         SendOutcome::Indeterminate => {
             span.in_scope(|| tracing::error!(target: "asx", { error.kind = kind.unwrap_or("indeterminate") }, "delivery indeterminate"));
@@ -275,12 +284,13 @@ pub(crate) fn finish_receive_coded(
         }
         ReceiveOutcome::Rejected | ReceiveOutcome::Storage => {
             let kind = err.map(error_kind).unwrap_or("rejected");
-            let code = ebms_code.unwrap_or("");
             span.record("error.kind", kind);
-            if !code.is_empty() {
+            if let Some(code) = ebms_code {
                 span.record("ebms.code", code);
             }
-            span.in_scope(|| tracing::warn!(target: "asx", { error.kind = kind, ebms.code = code }, "message rejected"));
+            // Nobody is returned this error, so the event is where it is told.
+            let error = err.map(|e| e.message.as_str());
+            span.in_scope(|| tracing::warn!(target: "asx", { error.kind = kind, ebms.code = ebms_code, error }, "message rejected"));
         }
     }
     #[cfg(feature = "metrics")]
