@@ -22,7 +22,7 @@ The application installs a subscriber and a recorder, for example:
 
 ```toml
 [dependencies]
-asx = { version = "0.25", features = ["metrics"] }
+asx = { version = "0.26", features = ["metrics"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 metrics-exporter-prometheus = "0.17"
 ```
@@ -184,7 +184,7 @@ asx never builds a record whose receipt names another message. In the stored for
   "protocol": "as4", "direction": "outbound", "outcome": "delivered",
   "message_id": "c2a1f6e0-…@sender.example", "ref_to_message_id": null,
   "conversation_id": "conv-1", "local_party": "9900000000001", "partner": "9900000000002",
-  "profile": "bdew", "service": "…", "action": "…",
+  "profile": "bdew-1.2", "service": "…", "action": "…",
   "message_timestamp": "2026-10-16T09:30:11.902Z",
   "signer": { "certificate_der": "MIIB…", "fingerprint_sha256": "3f1c…" },
   "references": [ { "uri": "#body", "digest_algorithm": "http://www.w3.org/2001/04/xmlenc#sha256", "digest": "q1w2…" } ],

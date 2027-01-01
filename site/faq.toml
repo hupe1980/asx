@@ -25,6 +25,14 @@ q = "Is it ready for the Peppol G3 PKI and Message Level Status?"
 a = "Yes. The Peppol PKI 2025 (G3) certificate authorities ship with the crate, and `peppol::mls` resolves the Message Level Status answer required from 2027. See [Peppol](@/docs/as4.md#peppol)."
 
 [[faq]]
+q = "Which AS2 algorithms does asx support?"
+a = "It accepts SHA-256, SHA-384 and SHA-512 signatures (RSA, RSASSA-PSS, ECDSA) and AES-CBC or AES-GCM encryption. It sends SHA-256 with AES-256-CBC, or RSASSA-PSS with AES-128-GCM under `Profile::bdew_as2()`. SHA-1, MD5 and 3DES are refused. See [profiles](@/docs/profiles.md#as2)."
+
+[[faq]]
+q = "Can a partner send unsigned or unencrypted AS2 messages?"
+a = "No. An unsigned message does not prove who sent it, and accepting one under AES-CBC would let an attacker decrypt captured messages. Every inbound AS2 message must be signed by a pinned certificate and encrypted. See the [security model](@/docs/security.md#what-is-refused)."
+
+[[faq]]
 q = "How do I prove a message was delivered?"
 a = "`send` returns the partner's signed receipt or MDN only after verifying that it covers what you sent. `receipt.is_nrr()` confirms non-repudiation, and every completed exchange produces an [audit record](@/docs/observability.md#audit-records) with the signed evidence."
 

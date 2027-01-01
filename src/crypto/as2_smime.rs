@@ -285,6 +285,7 @@ fn verify_signed_data_inner<'a>(
     .map_err(|err| verify_failed(format!("CMS signature verification failed: {err}")))?;
 
     Ok(VerifiedSmimeEntity {
+        digest: algorithm.hash(),
         // Detached: the exact octets that were signed. Opaque: the
         // encapsulated content.
         entity: detached.map_or(Cow::Owned(encapsulated), Cow::Borrowed),
@@ -333,6 +334,9 @@ pub(crate) struct VerifiedSmimeEntity<'a> {
     /// input. Never re-serialized or normalized, or the MIC would not match
     /// the sender's.
     pub(crate) entity: Cow<'a, [u8]>,
+    /// The digest algorithm of the signature (RFC 4130 §7.4.3: the MIC's,
+    /// unless the sender asked for another).
+    pub(crate) digest: crate::crypto::cms_alg::Hash,
     /// The pinned certificate whose signature verified.
     pub(crate) signer: crate::keys::Certificate,
     /// The signer's validated path, signer first, anchor last.

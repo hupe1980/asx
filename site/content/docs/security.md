@@ -1,6 +1,6 @@
 +++
 title = "Security model"
-description = "What asx checks on every AS2 and AS4 message, in which order, and the test behind each claim."
+description = "What asx checks on every AS2 and AS4 message and in which order: signatures, revocation, TLS, limits, and the test behind each claim."
 
 [extra]
 seo_title = "AS2 and AS4 security model: verification order and limits"

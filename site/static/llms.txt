@@ -5,6 +5,7 @@
 - Install: `cargo add asx`. Default features: `as2`, `as4`, `http-client`; optional: `peppol`, `metrics`, `test-util`.
 - Entry points: `asx::as4::As4::builder(Profile)`, `asx::as2::As2::builder(Profile)`, then `send` and `inbound`.
 - Profiles: `Profile::bdew()`, `peppol()`, `edelivery()`, `entsog()`, `as2()`, `bdew_as2()`.
+- AS2 algorithms: SHA-256/384/512, RSA, RSASSA-PSS, ECDSA, AES-CBC, AES-GCM, RSA-OAEP, ECDH. SHA-1, MD5 and 3DES are refused. Inbound messages must be signed and encrypted.
 - Requires Rust 1.88 and OpenSSL 3. License: MIT OR Apache-2.0.
 - Not supported: AS4 pull, split/join, sending asynchronous AS2 MDNs, streaming receive.
 

@@ -7,7 +7,7 @@
 //! envelope, so decryption comes before authentication (RFC 4130 §2.4
 //! encrypt(sign(content))). The decryption error is uniform.
 
-use super::As2MicAlgorithm;
+use super::MicRequest;
 use super::client::{As2, Received, header_id, parse_header_id, receive_view};
 use super::mic::compute_mic;
 use super::mime::{Entity, HttpHead, Layer, Outgoing};
@@ -29,13 +29,14 @@ const PROCESSED: &str = "automatic-action/MDN-sent-automatically; processed";
 const DUPLICATE: &str =
     "automatic-action/MDN-sent-automatically; processed/warning: duplicate-document";
 
-/// The `processed/error` dispositions this side issues.
+/// The `processed/error` and `failed/failure` dispositions this side issues.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     AuthenticationFailed,
     DecryptionFailed,
     InsufficientSecurity,
     DecompressionFailed,
+    UnsupportedMic,
     Unexpected,
 }
 
@@ -54,6 +55,10 @@ impl Refusal {
             Refusal::DecompressionFailed => {
                 "automatic-action/MDN-sent-automatically; processed/error: decompression-failed"
             }
+            // RFC 4130 §7.5.3.
+            Refusal::UnsupportedMic => {
+                "automatic-action/MDN-sent-automatically; failed/failure: unsupported MIC-algorithms"
+            }
             Refusal::Unexpected => {
                 "automatic-action/MDN-sent-automatically; processed/error: unexpected-processing-error"
             }
@@ -69,6 +74,7 @@ impl Refusal {
             }
             Refusal::InsufficientSecurity => "The message must be signed and encrypted.",
             Refusal::DecompressionFailed => "The message could not be decompressed.",
+            Refusal::UnsupportedMic => "None of the required MIC algorithms is supported.",
             Refusal::Unexpected => "The message could not be processed.",
         }
     }
@@ -135,7 +141,7 @@ struct Request {
     from: Option<String>,
     to: Option<String>,
     head: HttpHead,
-    mic_algorithm: As2MicAlgorithm,
+    mic_request: MicRequest,
 }
 
 /// A decrypted, verified message.
@@ -223,9 +229,8 @@ impl As2Inbound {
             from: header(headers, "as2-from").map(|v| parse_header_id(&v)),
             to: header(headers, "as2-to").map(|v| parse_header_id(&v)),
             head: HttpHead::of(headers),
-            mic_algorithm: header(headers, "disposition-notification-options")
-                .and_then(|o| As2MicAlgorithm::requested(&o))
-                .unwrap_or(As2MicAlgorithm::Sha256),
+            mic_request: header(headers, "disposition-notification-options")
+                .map_or(MicRequest::SignatureDigest, |o| MicRequest::of(&o)),
             message_id,
         };
         let body = request.into_body();
@@ -280,6 +285,17 @@ impl As2Inbound {
                     StatusCode::BAD_REQUEST,
                     Refusal::Unexpected,
                     "empty body",
+                )
+                .await;
+        }
+        // Decided by the headers alone, so before any private-key operation.
+        if req.mic_request == MicRequest::Unsupported {
+            return self
+                .refuse(
+                    &req,
+                    StatusCode::OK,
+                    Refusal::UnsupportedMic,
+                    "signed-receipt-micalg requires an unsupported algorithm",
                 )
                 .await;
         }
@@ -551,7 +567,9 @@ impl As2Inbound {
             match refusal {
                 Refusal::AuthenticationFailed => ErrorCode::SecurityVerificationFailed,
                 Refusal::DecryptionFailed => ErrorCode::DecryptionFailed,
-                Refusal::InsufficientSecurity => ErrorCode::PolicyViolation,
+                Refusal::InsufficientSecurity | Refusal::UnsupportedMic => {
+                    ErrorCode::PolicyViolation
+                }
                 Refusal::DecompressionFailed | Refusal::Unexpected => ErrorCode::InvalidInput,
             },
             detail,
@@ -722,7 +740,7 @@ impl As2Inbound {
         )
         .await?;
         let policy = policy.clone();
-        let mic_algorithm = req.mic_algorithm;
+        let mic_request = req.mic_request;
         let limit = usize::try_from(view.max_decompressed_bytes).unwrap_or(usize::MAX);
         let session = session.clone();
         crate::runtime::spawn_crypto("as2_inbound_verify", &session.clone(), move || {
@@ -730,9 +748,7 @@ impl As2Inbound {
             let decrypted = span.in_scope(|| super::cms_keys::decrypt_content(&envelope, &cek));
             crate::telemetry::child_outcome(&span, &decrypted);
             Ok(match decrypted {
-                Ok(entity) => {
-                    authenticate(&session, &policy, &entity, tagged, mic_algorithm, limit)
-                }
+                Ok(entity) => authenticate(&session, &policy, &entity, tagged, mic_request, limit),
                 Err(_) => Err((Refusal::DecryptionFailed, DECRYPTION_FAILED.to_string())),
             })
         })
@@ -756,7 +772,7 @@ fn authenticate(
     policy: &PartnerPolicy,
     decrypted: &[u8],
     tagged: bool,
-    mic_algorithm: As2MicAlgorithm,
+    mic_request: MicRequest,
     decompress_limit: usize,
 ) -> Result<Opened, (Refusal, String)> {
     let unexpected = |err: AsxError| (Refusal::Unexpected, err.message);
@@ -804,6 +820,10 @@ fn authenticate(
             }
         })
         .map_err(unverified)?;
+    let mic_algorithm = match mic_request {
+        MicRequest::Named(algorithm) => algorithm,
+        MicRequest::SignatureDigest | MicRequest::Unsupported => verified.digest.into(),
+    };
     let (mic_base64, mic_alg) = compute_mic(&verified.entity, mic_algorithm);
 
     let mut document = Entity::parse(&verified.entity);

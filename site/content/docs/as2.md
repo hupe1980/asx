@@ -1,6 +1,6 @@
 +++
 title = "AS2"
-description = "Send AS2 (RFC 4130) messages from Rust with a verified synchronous or asynchronous MDN, and receive with MDN dispositions."
+description = "Send and receive AS2 (RFC 4130) in Rust: S/MIME signing and encryption, verified synchronous or asynchronous MDNs, MIC and dispositions."
 
 [extra]
 seo_title = "AS2 (RFC 4130) in Rust: send, receive, verify MDNs"
@@ -115,6 +115,7 @@ that of the MIME entity inside the CompressedData.
 | Unparseable, or an `AS2-Version` other than 1.0 to 1.9 (absent is accepted) | HTTP 400, with an MDN `processed/error: unexpected-processing-error` when one can be addressed | no | — |
 | Unknown sender | MDN `processed/error: authentication-failed` | no | — |
 | `AS2-To` is not the local party | MDN `processed/error: unexpected-processing-error` | no | — |
+| `signed-receipt-micalg=required` with no supported algorithm (SHA-256, SHA-384, SHA-512) | MDN `failed/failure: unsupported MIC-algorithms` | no | — |
 | Unencrypted | MDN `processed/error: insufficient-message-security` | no | — |
 | Decryption failed (one answer for every cause) | MDN `processed/error: decryption-failed` | no | — |
 | Unsigned, or signed with a refused algorithm: under AES-GCM | MDN `processed/error: insufficient-message-security` | no | — |
@@ -130,6 +131,10 @@ that of the MIME entity inside the CompressedData.
 | Handler `Err`, or a panic | MDN `processed/error: unexpected-processing-error` | yes | abandoned |
 | Handler `Ok`, then the audit record fails | HTTP 500, no MDN | yes | abandoned |
 | Handler `Ok`, then `accept` fails | HTTP 500, no MDN | yes | held until its lease expires |
+
+The MIC uses the first supported algorithm in the sender's
+`signed-receipt-micalg`, or else the digest of the message's signature
+(RFC 4130 §7.4.3).
 
 Every MDN is signed and returned synchronously, even when the sender asked
 for an asynchronous one. An unknown sender never causes a private-key

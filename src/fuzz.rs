@@ -79,6 +79,7 @@ pub fn as2_mime(entity: &[u8]) -> Option<Vec<&[u8]>> {
 pub fn mdn(entity: &[u8], signer: &Certificate) -> bool {
     parse_mdn(&Entity::parse(entity), false, |entity, _| {
         Ok(VerifiedSmimeEntity {
+            digest: crate::crypto::cms_alg::Hash::Sha256,
             entity: entity.signed_parts()?.0.into(),
             signer: signer.clone(),
             signer_path: Vec::new(),

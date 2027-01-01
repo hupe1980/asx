@@ -312,6 +312,7 @@ impl Profile {
     /// | MDN request | synchronous, signed, `signed-receipt-micalg=sha-256` (R4130 §7.3) |
     /// | MDN verification | signature by the partner pin (absent only with [`Quirk::UnsignedMdn`]); `Original-Message-ID` = sent id; MIC = computed MIC; disposition `processed` (R4130 §7.3.1, §7.4.3, §7.5) |
     /// | Inbound | signed and encrypted, else `processed/error: insufficient-message-security` (R4130 §7.5.3); duplicates answered `processed/warning: duplicate-document` (R4130 §9.3, §7.5.6) |
+    /// | MDN sent | signed with SHA-256; the MIC uses the first supported algorithm of `signed-receipt-micalg`, else the digest of the message's signature (R4130 §7.3, §7.4.3) |
     /// | Inbound async-MDN request | answered synchronously (asynchronous MDNs are not implemented) |
     /// | Senders | configured partners with pinned certificates |
     /// | Signer key | RSA >= 2048 or EC P-256/P-384 |

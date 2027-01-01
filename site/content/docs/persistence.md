@@ -3,7 +3,7 @@ title = "Persistence"
 description = "Implement a durable DedupStore for AS2 and AS4 duplicate detection and an AuditSink for evidence, and test both."
 
 [extra]
-seo_title = "AS4 duplicate detection and audit storage"
+seo_title = "AS2 and AS4 duplicate detection and audit storage"
 +++
 
 The library keeps no state between requests. Two stores are yours, each a
