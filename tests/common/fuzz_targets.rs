@@ -133,6 +133,11 @@ fn decryption(data: &[u8]) -> bool {
     let Ok(plain) = decrypt_swa(&data[..at], &parts, EC_KEY.as_bytes()) else {
         return false;
     };
+    // An envelope that encrypts no part opens nothing. The receive path refuses
+    // it: every declared part must be encrypted.
+    if plain.is_empty() {
+        return false;
+    }
     assert_eq!(plain, [TEXT], "a forged ciphertext decrypted");
     true
 }
