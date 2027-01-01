@@ -13,7 +13,7 @@ mod send_client;
 pub(crate) mod send_path;
 mod types;
 
-pub(crate) use types::{As2MicAlgorithm, As2SendPolicy, ParsedMdn};
+pub(crate) use types::{As2MicAlgorithm, As2SendPolicy, MicRequest, ParsedMdn};
 
 /// The most of an MDN this side reads.
 const MAX_AS2_MDN_BYTES: usize = 256 * 1024;

@@ -25,7 +25,7 @@ Storage, keys and deployment stay yours.
 
 ```toml
 [dependencies]
-asx = "0.25"
+asx = "0.26"
 ```
 
 Features are additive and none changes security behaviour:
@@ -171,8 +171,8 @@ checked:
 ## Design
 
 - **A profile, not knobs.** The preset fixes algorithms, packaging, header
-  values and receipt rules. Nothing loosens it, and `build()` refuses a
-  configuration it does not allow.
+  values and receipt rules, and `build()` refuses a configuration it does not
+  allow. Only a per-partner `Quirk` tolerates one absent element, on record.
 - **A verified signature is not an identity.** BDEW senders must carry their
   MP-ID in the certificate, Peppol access points their party id; other profiles
   accept configured partners only.

@@ -153,6 +153,13 @@ pub(crate) enum SignatureAlg {
 }
 
 impl SignatureAlg {
+    /// The digest the signed content was hashed with.
+    pub(crate) fn hash(self) -> Hash {
+        match self {
+            SignatureAlg::RsaPkcs1(h) | SignatureAlg::RsaPss(h) | SignatureAlg::Ecdsa(h) => h,
+        }
+    }
+
     /// Classify a `SignerInfo`'s `digestAlgorithm` and `signatureAlgorithm`.
     /// `None` for anything outside SHA-2, for PSS parameters that leave a
     /// hash at its SHA-1 default or use another MGF hash, and for a

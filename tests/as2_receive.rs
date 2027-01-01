@@ -958,3 +958,132 @@ async fn a_renewal_decrypts_messages_to_either_certificate() {
         assert_eq!(delivered.load(Ordering::SeqCst), n + 1);
     }
 }
+
+/// `entity` as opaque `SignedData` with digest `md`, by the openssl CLI (the
+/// `openssl` crate signs with the key's default digest only).
+fn openssl_signed(p: &as2_peers::Pair, entity: &[u8], md: &str) -> Vec<u8> {
+    let dir = std::env::temp_dir().join(format!("asx-as2-{}-{md}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes) in [
+        ("cert", p.a.signing.cert_pem.as_slice()),
+        ("key", p.a.signing.key_pem.as_slice()),
+        ("in", entity),
+    ] {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    let out = std::process::Command::new("openssl")
+        .current_dir(&dir)
+        .args(["cms", "-sign", "-binary", "-nodetach", "-md", md])
+        .args(["-signer", "cert", "-inkey", "key", "-in", "in"])
+        .args(["-outform", "DER", "-out", "out"])
+        .output()
+        .expect("openssl CLI");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut signed =
+        b"Content-Type: application/pkcs7-mime; smime-type=signed-data\r\n\r\n".to_vec();
+    signed.extend(std::fs::read(dir.join("out")).unwrap());
+    std::fs::remove_dir_all(&dir).unwrap();
+    signed
+}
+
+/// RFC 4130 §7.4.3: without a usable `signed-receipt-micalg` the MIC uses the
+/// digest the message was signed with; a usable one is honoured (§7.3).
+#[tokio::test]
+async fn the_mic_falls_back_to_the_digest_of_the_signature() {
+    let p = pair();
+    let entity = b"Content-Type: text/plain\r\n\r\nhello";
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let mics = [
+        (
+            "sha256",
+            "sha-256",
+            b64.encode(sha2::Sha256::digest(entity)),
+        ),
+        (
+            "sha384",
+            "sha-384",
+            b64.encode(sha2::Sha384::digest(entity)),
+        ),
+        (
+            "sha512",
+            "sha-512",
+            b64.encode(sha2::Sha512::digest(entity)),
+        ),
+    ];
+    for (md, name, digest) in &mics {
+        let body = gcm(&p.b.encryption, &openssl_signed(&p, entity, md));
+        for (case, options, expected) in [
+            ("absent", None, (name, digest)),
+            (
+                "protocol",
+                Some("signed-receipt-protocol=optional, pkcs7-signature"),
+                (name, digest),
+            ),
+            (
+                "sha1",
+                Some("signed-receipt-micalg=optional, sha1, md5"),
+                (name, digest),
+            ),
+            (
+                "named",
+                Some("signed-receipt-micalg=required, sha1, sha-384"),
+                (&mics[1].1, &mics[1].2),
+            ),
+        ] {
+            let id = format!("{md}-{case}@test");
+            let mut message = request(
+                A_ID,
+                B_ID,
+                &id,
+                "application/pkcs7-mime; smime-type=authEnveloped-data",
+                body.clone(),
+            );
+            let headers = message.headers_mut();
+            headers.remove("disposition-notification-options");
+            if let Some(options) = options {
+                headers.insert("disposition-notification-options", options.parse().unwrap());
+            }
+            let resp = post(&p, message).await;
+            assert_eq!(mdn_disposition(&resp), "processed", "{id}");
+            assert_eq!(
+                field(resp.body(), "Received-Content-MIC"),
+                Some(format!("{}, {}", expected.1, expected.0)),
+                "{id}"
+            );
+        }
+    }
+}
+
+/// RFC 4130 §7.5.3: a `required` MIC algorithm this side does not have is
+/// `failed`; the message is neither decrypted nor delivered, and its id stays
+/// free for a corrected resend.
+#[tokio::test]
+async fn a_required_unsupported_mic_algorithm_is_failed() {
+    let p = pair();
+    let (content_type, body) = raw_message(Some(&p.a.signing), Some(&p.b.encryption));
+    let message = || request(A_ID, B_ID, "mic@test", &content_type, body.clone());
+    let mut refused = message();
+    refused.headers_mut().insert(
+        "disposition-notification-options",
+        "signed-receipt-protocol=required, pkcs7-signature; signed-receipt-micalg=required, sha1, md5"
+            .parse()
+            .unwrap(),
+    );
+    let resp = post(&p, refused).await;
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(
+        mdn_disposition(&resp),
+        "failed/failure: unsupported MIC-algorithms"
+    );
+    assert_eq!(field(resp.body(), "Received-Content-MIC"), None);
+    assert_signed_by(&resp, &p.b);
+    assert_eq!(p.calls.load(Ordering::SeqCst), 0);
+
+    let resp = post(&p, message()).await;
+    assert_eq!(mdn_disposition(&resp), "processed");
+    assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+}

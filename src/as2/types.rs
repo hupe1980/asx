@@ -23,21 +23,59 @@ impl As2MicAlgorithm {
             _ => None,
         }
     }
+}
 
-    /// The first usable algorithm of a `Disposition-Notification-Options`
-    /// header's `signed-receipt-micalg` (RFC 4130 §7.3).
-    pub(crate) fn requested(options: &str) -> Option<Self> {
-        options.split(';').find_map(|param| {
+impl From<crate::crypto::cms_alg::Hash> for As2MicAlgorithm {
+    fn from(hash: crate::crypto::cms_alg::Hash) -> Self {
+        use crate::crypto::cms_alg::Hash;
+        match hash {
+            Hash::Sha256 => Self::Sha256,
+            Hash::Sha384 => Self::Sha384,
+            Hash::Sha512 => Self::Sha512,
+        }
+    }
+}
+
+/// What a sender's `Disposition-Notification-Options` ask of the MIC
+/// (`signed-receipt-micalg`, RFC 4130 §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MicRequest {
+    /// The first algorithm of the list this side supports.
+    Named(As2MicAlgorithm),
+    /// None named, or only unsupported ones marked `optional`: the digest of
+    /// the message's signature (RFC 4130 §7.4.3).
+    SignatureDigest,
+    /// Only unsupported ones, marked `required` (RFC 4130 §7.5.3).
+    Unsupported,
+}
+
+impl MicRequest {
+    pub(crate) fn of(options: &str) -> Self {
+        let Some(value) = options.split(';').find_map(|param| {
             let (name, value) = param.split_once('=')?;
             name.trim()
                 .eq_ignore_ascii_case("signed-receipt-micalg")
-                .then(|| {
-                    value
-                        .split(',')
-                        .find_map(|token| Self::parse(token.trim().trim_matches('"')))
-                })
-                .flatten()
-        })
+                .then_some(value)
+        }) else {
+            return Self::SignatureDigest;
+        };
+        let mut required = false;
+        let mut unsupported = false;
+        for token in value.split(',').map(|t| t.trim().trim_matches('"').trim()) {
+            if let Some(algorithm) = As2MicAlgorithm::parse(token) {
+                return Self::Named(algorithm);
+            }
+            if token.eq_ignore_ascii_case("required") {
+                required = true;
+            } else if !token.is_empty() && !token.eq_ignore_ascii_case("optional") {
+                unsupported = true;
+            }
+        }
+        if required && unsupported {
+            Self::Unsupported
+        } else {
+            Self::SignatureDigest
+        }
     }
 }
 
@@ -63,29 +101,34 @@ mod tests {
 
     #[test]
     fn the_requested_mic_algorithm_is_the_first_usable_one() {
+        use As2MicAlgorithm::{Sha256, Sha384, Sha512};
+        use MicRequest::{Named, SignatureDigest, Unsupported};
         for (options, expected) in [
-            (
-                "signed-receipt-micalg=required,sha-256",
-                Some(As2MicAlgorithm::Sha256),
-            ),
+            ("signed-receipt-micalg=required,sha-256", Named(Sha256)),
             (
                 "Signed-Receipt-Micalg=\"required, sha256\"; \
                  signed-receipt-protocol=required,pkcs7-signature",
-                Some(As2MicAlgorithm::Sha256),
+                Named(Sha256),
             ),
             (
                 "signed-receipt-protocol=required,pkcs7-signature; \
                  signed-receipt-micalg=required,SHA-384,sha-256",
-                Some(As2MicAlgorithm::Sha384),
+                Named(Sha384),
             ),
+            ("signed-receipt-micalg=required,sha512", Named(Sha512)),
+            ("signed-receipt-micalg=required,sha1,sha-512", Named(Sha512)),
+            ("signed-receipt-micalg=required,sha-1", Unsupported),
+            ("signed-receipt-micalg=\"Required, md5, sha1\"", Unsupported),
+            ("signed-receipt-micalg=optional,sha1,md5", SignatureDigest),
+            ("signed-receipt-micalg=sha1", SignatureDigest),
+            ("signed-receipt-micalg=required", SignatureDigest),
             (
-                "signed-receipt-micalg=required,sha512",
-                Some(As2MicAlgorithm::Sha512),
+                "signed-receipt-protocol=required,pkcs7-signature",
+                SignatureDigest,
             ),
-            ("signed-receipt-micalg=required,sha-1", None),
-            ("signed-receipt-micalg=required,md5", None),
+            ("", SignatureDigest),
         ] {
-            assert_eq!(As2MicAlgorithm::requested(options), expected, "{options}");
+            assert_eq!(MicRequest::of(options), expected, "{options}");
         }
     }
 }

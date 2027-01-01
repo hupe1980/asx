@@ -52,7 +52,7 @@ TR-03116-4 (2025). Each preset's rustdoc carries the same table.
 | Party id | the 13-digit MP-ID; type one of `urn:oasis:names:tc:ebcore:partyid-type:iso6523:0088`, `…:unregistered:BDEW`, `…:unregistered:DVGW`, `…:unregistered:BAHN` (B Kap. 2.3.1.1) | fixed type `urn:fdc:peppol.eu:2017:identifiers:ap`; id = the AP certificate's CN (P §4.5) | caller-set (E §3.4.1) | your EIC; fixed type `http://www.entsoe.eu/eic-codes/eic-party-codes-x` (G4 §2.3.1.1) |
 | Service | one of `https://www.bdew.de/as4/communication/services/{MP,FP,RD,KW,SO}` (B Kap. 2.3.1.2.1) | the process id (P §4.6) | caller-set, required, with `service_type` if it is no URI (E §3.4.4) | caller-set, required; an EDIG@S code such as `A06` gets the type `http://edigas.org/service` (G4 §2.3.1.2.1) |
 | Action | fixed `http://docs.oasis-open.org/ebxml-msg/as4/200902/action` (B Kap. 2.3.1.2.2) | the document type id (P §4.6) | caller-set (E §3.4.4) | caller-set |
-| Roles | fixed initiator / responder (B Kap. 2.3.1.2.3) | fixed, same (P §4.5) | default, same; `roles` sets others (E §3.4.4) | fixed, same (G4 §2.3.1.2.3) |
+| Roles | fixed initiator / responder (B Kap. 2.3.1.2.3) | fixed, same (P §4.5) | default, same; `roles` sets others (E §3.4.4) | default, same; `roles` sets others, such as `ZSH` and `ZSO` (G4 §2.3.1.2.3) |
 | ConversationId | always empty; setting one fails (B Kap. 2.3.1.2.4) | caller-set | caller-set | always empty; setting one fails (G4 §2.3.1.3) |
 | AgreementRef | `https://www.bdew.de/as4/communication/agreement`, no `pmode`/`type` (B Kap. 2.3.2) | `urn:fdc:peppol.eu:2017:agreements:tia:ap_provider` (P §4.3) | `Partner::agreement`, optional (E §3.2.2) | `Partner::agreement`, required (G4 §2.3.2) |
 | Message properties | none | `originalSender`, `finalRecipient` from the envelope, no others (P §4.5) | `four_corner`, `property`, `typed_property` (E §3.2.2, §4.1.2) | `property`, `typed_property` |
@@ -101,6 +101,7 @@ and an unknown status `Transport`; nothing is sent.
 | MDN verification | signed by a pinned partner certificate (absent only with `Quirk::UnsignedMdn`); `Original-Message-ID` = the sent id; MIC = the computed MIC; disposition `processed`, warnings allowed (R4130 §7.3.1, §7.4.3, §7.5) |
 | Inbound | must be signed and encrypted, else `processed/error: insufficient-message-security` (R4130 §7.5.3); compressed accepted |
 | Decryption keys | selected by the CMS recipient (issuer and serial or SKI); a renewal (two certificates over one key) acts as one key; two matching recipient infos are refused |
+| MDN sent | signed with SHA-256; the MIC uses the first supported algorithm of `signed-receipt-micalg`, else the digest of the message's signature (R4130 §7.3, §7.4.3) |
 | Inbound duplicates | `(AS2-From, Message-ID)` claimed; a duplicate is answered `processed/warning: duplicate-document` (R4130 §9.3, §7.5.6) |
 | Inbound asynchronous-MDN request | answered synchronously |
 | Senders | configured partners with pinned certificates |

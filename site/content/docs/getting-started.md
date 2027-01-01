@@ -15,7 +15,7 @@ verifies.
 
 ```toml
 [dependencies]
-asx = "0.25"
+asx = "0.26"
 ```
 
 Features are additive and none changes what is checked:

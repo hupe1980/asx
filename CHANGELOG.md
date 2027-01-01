@@ -11,6 +11,20 @@ follow the [SemVer policy](#semver-policy).
 
 ## [Unreleased]
 
+## [0.26.0] — 2027-01-01
+
+Corrects the MIC digest in AS2 MDNs. No API change.
+
+### Wire / crypto
+
+- **AS2 MIC digest.** When the sender names no supported
+  `signed-receipt-micalg`, the MDN's MIC uses the digest of the message's
+  signature (RFC 4130 §7.4.3). It was always SHA-256, which a partner signing
+  with SHA-384 or SHA-512 could report as a mismatch.
+- **AS2 `signed-receipt-micalg=required`** with only unsupported algorithms
+  (SHA-1, MD5) is answered `failed/failure: unsupported MIC-algorithms`
+  (§7.5.3) and not delivered. It was answered `processed` with a SHA-256 MIC.
+
 ## [0.25.0] — 2026-12-29
 
 Closes a padding oracle in AS2, checks revocation before a send, sends the
@@ -516,7 +530,7 @@ Before 1.0, a **minor** version (`0.x` → `0.x+1`) is the breaking one.
 | A tightened security default | minor |
 | New API, bug fix, documentation, performance | patch |
 
-`asx = "0.25"` receives patches only. Read the wire / crypto entries before
+`asx = "0.26"` receives patches only. Read the wire / crypto entries before
 moving to the next minor version.
 
 `test-util` (`asx::testkit`) is exempt: it is for tests, and its API may change

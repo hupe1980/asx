@@ -25,7 +25,7 @@ repo = "https://github.com/hupe1980/asx"
 crate = "https://crates.io/crates/asx"
 api_docs = "https://docs.rs/asx"
 # Shown in the page footer and the JSON-LD `softwareVersion`.
-version = "0.25.0"
+version = "0.26.0"
 
 # The reading order of the sidebar and of the previous/next links.
 [[extra.nav]]
